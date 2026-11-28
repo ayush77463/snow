@@ -187,6 +187,11 @@ class SnowCoreServer:
         self.session_router.relay_enabled = self.relay_enabled
         self.screen_stream_manager: Optional[Any] = None
         self._relay_autostart_task: Optional[asyncio.Task[Any]] = None
+        self._relay_connecting: bool = False
+        self._relay_last_error: Optional[str] = None
+        self._relay_permanent_error: bool = False
+        self._relay_supervisor_wake: Optional[asyncio.Event] = None
+        self._relay_reconnect_delays: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 30.0)
         self._resync_task: Optional[asyncio.Task[Any]] = None
         self._is_paused: bool = False
         self._paused_state: dict[str, Any] = {}
@@ -1859,12 +1864,18 @@ class SnowCoreServer:
     def get_relay_status(self) -> dict[str, Any]:
         """Query live relay client connection state and active tunnels."""
         connected = bool(self.relay_client and getattr(self.relay_client, "_is_connected", False))
+        task_active = bool(
+            self._relay_autostart_task is not None and not self._relay_autostart_task.done()
+        )
+        connecting = bool(self.relay_enabled and not connected and (self._relay_connecting or task_active))
         tunnels = list(self.relay_client._tunnels.keys()) if self.relay_client else []
         return {
             "success": True,
-            "status": "SUCCESS",
+            "status": "CONNECTED" if connected else ("CONNECTING" if connecting else "SUCCESS"),
             "enabled": self.relay_enabled,
             "connected": connected,
+            "connecting": connecting,
+            "last_error": None if connected else self._relay_last_error,
             "relay_url": self.relay_url,
             "group_id": self.relay_group_id,
             "active_tunnels": tunnels,
@@ -2116,6 +2127,197 @@ class SnowCoreServer:
             logger.debug("Non-fatal hub rendezvous cancel failure: %s", exc)
             return False
 
+    async def _cancel_relay_supervisor_task(self) -> None:
+        """Stop the supervised relay reconnect loop if running outside current task."""
+        current_task = asyncio.current_task()
+        task = getattr(self, "_relay_autostart_task", None)
+        if task is not None and task is not current_task:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._relay_autostart_task = None
+
+    def _spawn_relay_supervisor(self, connect_immediately: bool) -> None:
+        """Ensure supervised background relay reconnect loop is running when relay is enabled."""
+        if not self.relay_enabled or self._shutdown_event.is_set():
+            return
+        current_task = asyncio.current_task()
+        existing = getattr(self, "_relay_autostart_task", None)
+        if existing is not None and not existing.done():
+            if existing is not current_task and self._relay_supervisor_wake is not None:
+                self._relay_supervisor_wake.set()
+            return
+        self._relay_autostart_task = asyncio.create_task(
+            self._relay_supervisor_loop(connect_immediately=connect_immediately),
+            name="snow_core_relay_supervisor",
+        )
+
+    async def _connect_relay_once(self) -> tuple[bool, bool]:
+        """Execute a single outbound relay connect attempt.
+
+        Returns:
+            (connected, permanent_error): when permanent_error is True (e.g. missing TLS cert or URL),
+            reconnect supervisor should not spin endlessly.
+        """
+        self._relay_connecting = True
+        try:
+            if self.relay_client:
+                try:
+                    await self.relay_client.disconnect()
+                except Exception:
+                    pass
+                self.relay_client = None
+                self.session_router.relay_client = None
+
+            # Zero-config Render Hub fallback when relay_url is unset
+            if not (self.relay_url or "").strip():
+                from snow.core.config import resolve_default_hub_url
+                default_hub = resolve_default_hub_url(db_manager=self.db_manager)
+                ws_default, _ = self._normalize_relay_ws_and_http_urls(default_hub)
+                if ws_default:
+                    self.relay_url = ws_default
+
+            if not (self.relay_url or "").strip():
+                self._relay_last_error = "Missing relay_url for Remote Access."
+                logger.warning("Relay enabled but missing relay_url.")
+                return False, True
+
+            resolved_ws_url, hub_http_base = self._normalize_relay_ws_and_http_urls(self.relay_url)
+            self.relay_url = resolved_ws_url
+
+            hub_token = ""
+            network_id = ""
+            if not (self.relay_ticket or "").strip():
+                ok_hub, hub_token, network_id, err_hub = await self._acquire_relay_hub_session(hub_http_base)
+                if not ok_hub or not hub_token:
+                    self._relay_last_error = err_hub or f"Render Hub session acquisition failed ({hub_http_base})."
+                    logger.warning("Render Hub session acquisition failed (%s): %s", hub_http_base, err_hub)
+                    return False, False
+
+            cert_path, key_path = self._resolve_tls_cert_and_key_paths()
+            if not os.path.exists(cert_path) or not os.path.exists(key_path):
+                self._relay_last_error = f"TLS certificate or key file not found: cert={cert_path}, key={key_path}"
+                logger.warning(
+                    "Relay enabled but TLS certificate or key file not found: cert=%s, key=%s",
+                    cert_path,
+                    key_path,
+                )
+                return False, True
+
+            from snow.network.relay_client import RelayTunnelClient
+            local_dev_id = (
+                getattr(self.device_identity, "device_id", "desktop-core")
+                if hasattr(self, "device_identity") and self.device_identity
+                else "desktop-core"
+            )
+
+            shared_net_id = str(network_id or "").strip().upper() or self._get_shared_active_network_id()
+            dev_snow = ""
+            if not (self.relay_ticket or "").strip():
+                try:
+                    dev_snow = str(self._load_instance_device_key().snow_id or "").strip().upper()
+                except Exception:
+                    dev_snow = ""
+            if not dev_snow:
+                dev_snow = str(getattr(self.device_identity, "snow_id", "") or "").strip().upper()
+
+            if (self.relay_ticket or "").strip():
+                legacy_group = (
+                    self.relay_group_id
+                    if getattr(self, "relay_group_id", "") not in ("", "default_group", "local-network")
+                    else ""
+                )
+                resolved_group_id = shared_net_id or legacy_group or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
+            else:
+                resolved_group_id = shared_net_id or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
+
+            self.relay_group_id = resolved_group_id
+
+            def _on_relay_drop(reason: Optional[str]) -> None:
+                if not self.relay_enabled or self._shutdown_event.is_set():
+                    return
+                self._relay_last_error = reason or "Relay connection dropped; reconnecting."
+                self.session_router.relay_client = None
+                if self._relay_supervisor_wake is not None:
+                    self._relay_supervisor_wake.set()
+
+            client = RelayTunnelClient(
+                relay_url=self.relay_url,
+                device_id=local_dev_id,
+                group_id=resolved_group_id,
+                ticket=self.relay_ticket,
+                cert_path=cert_path,
+                key_path=key_path,
+                hub_token=hub_token,
+                network_id=shared_net_id,
+                snow_id=dev_snow,
+                on_disconnected=_on_relay_drop,
+            )
+
+            if self.db_manager:
+                for p in self.db_manager.list_paired_devices():
+                    if p.cert_fingerprint:
+                        client.set_peer_pinned_fingerprint(p.device_id, p.cert_fingerprint)
+
+            async def _relay_request_dispatcher(source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
+                return await self._handle_incoming_relay_request(source_id, req)
+
+            client.request_dispatcher = _relay_request_dispatcher
+            client.media_frame_handler = self._handle_incoming_relay_media_frame
+
+            connected = await client.connect()
+            if connected:
+                self.relay_client = client
+                self.session_router.relay_client = client
+                self._relay_last_error = None
+                logger.info("Outbound relay tunnel client connected and registered with router (group=%s).", resolved_group_id)
+                return True, False
+
+            self._relay_last_error = f"Failed connecting to relay at {self.relay_url}"
+            logger.warning("Failed connecting to relay at %s", self.relay_url)
+            return False, False
+        finally:
+            self._relay_connecting = False
+
+    async def _relay_supervisor_loop(self, connect_immediately: bool = True) -> None:
+        """Supervised background reconnect loop for outbound Remote Access relay."""
+        if self._relay_supervisor_wake is None:
+            self._relay_supervisor_wake = asyncio.Event()
+        wake = self._relay_supervisor_wake
+        delays = tuple(self._relay_reconnect_delays) or (2.0, 5.0, 10.0, 20.0, 30.0)
+        attempt = 0
+        try:
+            while self.relay_enabled and not self._shutdown_event.is_set():
+                if self.relay_client and getattr(self.relay_client, "_is_connected", False):
+                    attempt = 0
+                    wake.clear()
+                    await wake.wait()
+                    continue
+
+                if connect_immediately:
+                    ok, permanent = await self._connect_relay_once()
+                    if permanent or not self.relay_enabled or self._shutdown_event.is_set():
+                        break
+                    if ok:
+                        attempt = 0
+                        continue
+
+                connect_immediately = True
+                wait_s = delays[min(attempt, len(delays) - 1)]
+                attempt += 1
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._relay_connecting = False
+
     async def configure_relay(
         self,
         enabled: bool,
@@ -2147,7 +2349,8 @@ class SnowCoreServer:
                 pass
 
         if not self.relay_enabled:
-            # Drain and disconnect active relay client
+            self._relay_last_error = None
+            await self._cancel_relay_supervisor_task()
             if self.relay_client:
                 try:
                     await self.relay_client.disconnect()
@@ -2157,100 +2360,13 @@ class SnowCoreServer:
                 self.session_router.relay_client = None
             return self.get_relay_status()
 
-        # Disconnect existing relay client if already running
-        if self.relay_client:
-            try:
-                await self.relay_client.disconnect()
-            except Exception:
-                pass
-            self.relay_client = None
-
-        # Zero-config Render Hub fallback when relay_url is unset
-        if not (self.relay_url or "").strip():
-            from snow.core.config import resolve_default_hub_url
-            default_hub = resolve_default_hub_url(db_manager=self.db_manager)
-            ws_default, _ = self._normalize_relay_ws_and_http_urls(default_hub)
-            if ws_default:
-                self.relay_url = ws_default
-
-        if not (self.relay_url or "").strip():
-            logger.warning("Relay enabled but missing relay_url.")
-            return self.get_relay_status()
-
-        resolved_ws_url, hub_http_base = self._normalize_relay_ws_and_http_urls(self.relay_url)
-        self.relay_url = resolved_ws_url
-
-        hub_token = ""
-        network_id = ""
-        if not (self.relay_ticket or "").strip():
-            ok_hub, hub_token, network_id, err_hub = await self._acquire_relay_hub_session(hub_http_base)
-            if not ok_hub or not hub_token:
-                logger.warning("Render Hub session acquisition failed (%s): %s", hub_http_base, err_hub)
-                return self.get_relay_status()
-
-        cert_path, key_path = self._resolve_tls_cert_and_key_paths()
-
-        if not os.path.exists(cert_path) or not os.path.exists(key_path):
-            logger.warning(
-                "Relay enabled but TLS certificate or key file not found: cert=%s, key=%s",
-                cert_path,
-                key_path,
-            )
-            return self.get_relay_status()
-
-        from snow.network.relay_client import RelayTunnelClient
-        local_dev_id = getattr(self.device_identity, "device_id", "desktop-core") if hasattr(self, "device_identity") and self.device_identity else "desktop-core"
-
-        shared_net_id = str(network_id or "").strip().upper() or self._get_shared_active_network_id()
-        dev_snow = ""
-        try:
-            dev_snow = str(self._load_instance_device_key().snow_id or "").strip().upper()
-        except Exception:
-            dev_snow = str(getattr(self.device_identity, "snow_id", "") or "").strip().upper()
-
-        if (self.relay_ticket or "").strip():
-            legacy_group = (
-                self.relay_group_id
-                if getattr(self, "relay_group_id", "") not in ("", "default_group", "local-network")
-                else ""
-            )
-            resolved_group_id = shared_net_id or legacy_group or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
-        else:
-            resolved_group_id = shared_net_id or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
-
-        self.relay_group_id = resolved_group_id
-
-        client = RelayTunnelClient(
-            relay_url=self.relay_url,
-            device_id=local_dev_id,
-            group_id=resolved_group_id,
-            ticket=self.relay_ticket,
-            cert_path=cert_path,
-            key_path=key_path,
-            hub_token=hub_token,
-            network_id=shared_net_id,
-        )
-
-        # Pin fingerprints for all paired devices
-        if self.db_manager:
-            for p in self.db_manager.list_paired_devices():
-                if p.cert_fingerprint:
-                    client.set_peer_pinned_fingerprint(p.device_id, p.cert_fingerprint)
-
-        # Wire incoming request and E2E media frame handlers
-        async def _relay_request_dispatcher(source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
-            return await self._handle_incoming_relay_request(source_id, req)
-
-        client.request_dispatcher = _relay_request_dispatcher
-        client.media_frame_handler = self._handle_incoming_relay_media_frame
-
-        connected = await client.connect()
-        if connected:
-            self.relay_client = client
-            self.session_router.relay_client = client
-            logger.info("Outbound relay tunnel client connected and registered with router (group=%s).", resolved_group_id)
-        else:
-            logger.warning("Failed connecting to relay at %s", self.relay_url)
+        await self._cancel_relay_supervisor_task()
+        self._relay_last_error = None
+        self._relay_permanent_error = False
+        connected, permanent = await self._connect_relay_once()
+        self._relay_permanent_error = permanent
+        if not permanent and self.relay_enabled and not self._shutdown_event.is_set():
+            self._spawn_relay_supervisor(connect_immediately=not connected)
 
         return self.get_relay_status()
 
@@ -2562,9 +2678,20 @@ class SnowCoreServer:
                     try:
                         await self.configure_relay(enabled=True)
                     except asyncio.CancelledError:
-                        pass
+                        return
                     except Exception as bg_exc:
+                        self._relay_last_error = str(bg_exc)
                         logger.debug("Deferred Render Hub relay auto-start error: %s", bg_exc)
+                    if (
+                        self.relay_enabled
+                        and not self._shutdown_event.is_set()
+                        and not self._relay_permanent_error
+                    ):
+                        await self._relay_supervisor_loop(
+                            connect_immediately=not (
+                                self.relay_client and getattr(self.relay_client, "_is_connected", False)
+                            )
+                        )
 
                 self._relay_autostart_task = asyncio.create_task(_autostart_relay())
             else:
@@ -2746,6 +2873,14 @@ class SnowCoreServer:
         Idempotent: Safe to call multiple times; redundant invocations exit immediately.
         """
         if not self._is_running:
+            self._shutdown_event.set()
+            await self._cancel_relay_supervisor_task()
+            if getattr(self, "relay_client", None):
+                try:
+                    await self.relay_client.disconnect()
+                except Exception:
+                    pass
+                self.relay_client = None
             logger.debug("%s is already stopped or not running; stop() ignored.", self.config.app_name)
             return
 

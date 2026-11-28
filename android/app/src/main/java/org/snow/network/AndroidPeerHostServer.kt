@@ -72,7 +72,8 @@ data class PeerAuthEvent(
     val peerPort: Int = AndroidPeerHostManager.DEFAULT_HOST_PORT,
     val networkId: String? = null,
     val authToken: String? = null,
-    val isNewPairing: Boolean = false
+    val isNewPairing: Boolean = false,
+    val peerCertFingerprint: String? = null
 )
 
 /**
@@ -351,6 +352,252 @@ class AndroidPeerHostServer(
         }
     }
 
+    private data class PairExecutionResult(
+        val responsePayload: Map<String, Any?>? = null,
+        val error: SnowError? = null,
+        val peerId: String? = null,
+        val peerName: String? = null,
+        val peerType: String = "android",
+        val peerSnowId: String? = null,
+        val peerCertFingerprint: String? = null,
+        val sessionId: String? = null,
+        val transferPort: Int = AndroidPeerHostManager.DEFAULT_MEDIA_PORT,
+        val peerPort: Int = AndroidPeerHostManager.DEFAULT_HOST_PORT,
+        val resolvedNetworkId: String? = null
+    )
+
+    private fun normalizePeerFingerprint(raw: Any?): String? {
+        val clean = (raw as? String)?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase() ?: return null
+        return if (clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) clean else null
+    }
+
+    /**
+     * Execute a `pair_request` map directly (used for both WebSocket peers and standby Render Hub relay).
+     * Never honors client-supplied `host_owner_approved` or `trust_tier`.
+     */
+    fun handlePairRequestMap(
+        data: Map<String, Any?>,
+        remoteHost: String? = null
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val outcome = executePairRequest(data, remoteHost)
+        return outcome.responsePayload to outcome.error
+    }
+
+    private fun executePairRequest(
+        data: Map<String, Any?>,
+        remoteHost: String?,
+        onBeforeNotifyPeerAuthenticated: ((PairExecutionResult) -> Unit)? = null
+    ): PairExecutionResult {
+        val rawHandshakeToken = data["handshake_token"] as? String
+        val presentedNetworkId = (data["network_id"] as? String)?.trim()?.uppercase()
+        val pin = (data["pin"] as? String) ?: (data["pairing_pin"] as? String)
+        val peerId = (data["device_id"] as? String)?.trim()
+        val peerName = (data["device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerId ?: "Android Peer"
+
+        if (peerId.isNullOrBlank()) {
+            return PairExecutionResult(
+                error = SnowError(
+                    code = ErrorCode.INVALID_PAYLOAD,
+                    message = "Missing valid device_id in pairing request."
+                )
+            )
+        }
+
+        var detailedPinResult: PinVerificationResult? = null
+        // Mutual exclusion matching Desktop Core: when handshake_token is supplied, verify ONLY it.
+        val isAuthorized = if (rawHandshakeToken != null) {
+            handshakeTokenVerifier?.invoke(rawHandshakeToken, presentedNetworkId) == true
+        } else if (pinDetailedVerifier != null) {
+            if (pin != null) {
+                detailedPinResult = pinDetailedVerifier.invoke(pin)
+                detailedPinResult.status == PinVerificationStatus.SUCCESS
+            } else {
+                false
+            }
+        } else {
+            pin != null && pinVerifier != null && pinVerifier.invoke(pin)
+        }
+
+        if (!isAuthorized) {
+            val (errCode, errMsg) = when {
+                rawHandshakeToken != null -> ErrorCode.UNAUTHORIZED to "Invalid, expired, or already used QR handshake token."
+                detailedPinResult != null -> when (detailedPinResult.status) {
+                    PinVerificationStatus.EXPIRED -> ErrorCode.PIN_EXPIRED to detailedPinResult.message.ifBlank {
+                        "Pairing PIN expired. Generate a fresh QR code or PIN on host."
+                    }
+                    PinVerificationStatus.LOCKED -> ErrorCode.PAIRING_LOCKED to detailedPinResult.message.ifBlank {
+                        "Pairing temporarily locked due to repeated invalid PIN attempts."
+                    }
+                    PinVerificationStatus.INVALID_PIN -> ErrorCode.INVALID_PIN to detailedPinResult.message.ifBlank {
+                        "Invalid pairing PIN (${detailedPinResult.remainingAttempts} attempts remaining)."
+                    }
+                    PinVerificationStatus.SUCCESS -> ErrorCode.UNAUTHORIZED to "Pairing rejected."
+                }
+                else -> ErrorCode.UNAUTHORIZED to "Invalid or expired pairing PIN."
+            }
+            SafeLog.w(TAG, "Peer pairing rejected for device_id=$peerId code=$errCode")
+            return PairExecutionResult(error = SnowError(errCode, errMsg), peerId = peerId)
+        }
+
+        val newToken = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "")
+        tokenStorage.saveTokenForDevice(peerId, newToken)
+        val newSessionId = UUID.randomUUID().toString()
+        val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
+        val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+        val peerCertFp = normalizePeerFingerprint(data["cert_fingerprint"])
+        val cleanRemoteHost = remoteHost?.trim()?.takeIf { it.isNotBlank() }
+        val reqTransferPort = (data["transfer_port"] as? Number)?.toInt()
+            ?: (data["media_port"] as? Number)?.toInt()
+            ?: if (peerType == "windows" || peerType == "pc" || peerType == "desktop") 8766 else AndroidPeerHostManager.DEFAULT_MEDIA_PORT
+        val reqPeerPort = (data["host_port"] as? Number)?.toInt()
+            ?: (data["peer_port"] as? Number)?.toInt()
+            ?: if (peerType == "windows" || peerType == "pc" || peerType == "desktop") 8765 else AndroidPeerHostManager.DEFAULT_HOST_PORT
+
+        val hostNetId = currentHostNetworkId()
+        val rawClientNet = (data["client_network_id"] as? String)?.trim()?.uppercase()
+        val clientNetId = rawClientNet?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
+        val decision = (data["network_decision"] as? String)?.trim()?.lowercase()
+        val reqTxId = (data["merge_tx_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        // Never honor client-supplied host_owner_approved or trust_tier in incoming pair_request.
+        val assignedTier = "peer"
+
+        var relationship = "member"
+        var netAction = "FORMED"
+        var networkConflict = false
+        var outMergeTxId: String? = null
+        var respNetworkId: String?
+        var effectiveHostNetworkId = hostNetId
+        var pairedNetId: String?
+
+        if (hostNetId == null && clientNetId == null) {
+            val formedId = AndroidPeerHostManager.generateCanonicalNetworkId()
+            effectiveHostNetworkId = formedId
+            dynamicHostNetworkId = formedId
+            respNetworkId = formedId
+            pairedNetId = formedId
+            netAction = "FORMED"
+        } else if (hostNetId != null && clientNetId == null) {
+            respNetworkId = hostNetId
+            pairedNetId = hostNetId
+            netAction = "JOINED"
+        } else if (hostNetId == null && clientNetId != null) {
+            effectiveHostNetworkId = clientNetId
+            dynamicHostNetworkId = clientNetId
+            respNetworkId = clientNetId
+            pairedNetId = clientNetId
+            netAction = "ADOPTED"
+        } else if (hostNetId == clientNetId) {
+            respNetworkId = hostNetId
+            pairedNetId = hostNetId
+            netAction = "SAME_NETWORK"
+        } else {
+            val safeHostNet = hostNetId!!
+            val safeClientNet = clientNetId!!
+            val survivingCandidate = (data["surviving_network_id"] as? String)?.trim()?.uppercase()
+            val surviving = if (survivingCandidate == safeHostNet || survivingCandidate == safeClientNet) {
+                survivingCandidate!!
+            } else {
+                safeHostNet
+            }
+            if (decision == "keep_separate") {
+                relationship = "external_network"
+                netAction = "KEEP_SEPARATE"
+                networkConflict = false
+                respNetworkId = safeHostNet
+                pairedNetId = safeClientNet
+            } else {
+                val txId = reqTxId ?: nextMergeTxId()
+                outMergeTxId = txId
+                relationship = "external_network"
+                networkConflict = true
+                netAction = "DECISION_REQUIRED"
+                respNetworkId = safeHostNet
+                pairedNetId = safeClientNet
+
+                fallbackMergeProposals[txId] ?: InMemoryMergeProposal(
+                    txId = txId,
+                    sourceNetworkId = safeHostNet,
+                    targetNetworkId = safeClientNet,
+                    survivingNetworkId = surviving,
+                    sourceOwnerDeviceId = localDeviceId,
+                    targetOwnerDeviceId = peerId
+                ).also { fallbackMergeProposals[txId] = it }
+            }
+        }
+
+        onNetworkNegotiated?.invoke(
+            NetworkNegotiationOutcome(
+                peerDeviceId = peerId,
+                peerDeviceName = peerName,
+                relationship = relationship,
+                networkAction = netAction,
+                networkConflict = networkConflict,
+                effectiveHostNetworkId = effectiveHostNetworkId,
+                peerNetworkId = pairedNetId,
+                mergeTxId = outMergeTxId,
+                survivingNetworkId = respNetworkId
+            )
+        )
+
+        val respPayload = mutableMapOf<String, Any?>(
+            "status" to "success",
+            "action" to "pair_response",
+            "session_id" to newSessionId,
+            "device_id" to localDeviceId,
+            "server_device_id" to localDeviceId,
+            "device_type" to "android",
+            "device_name" to (android.os.Build.MODEL ?: "Android Peer"),
+            "auth_token" to newToken,
+            "trust_tier" to assignedTier,
+            "permission_profile" to dispatcher.activePermissionProfile,
+            "relationship" to relationship,
+            "network_action" to netAction,
+            "network_conflict" to networkConflict,
+            "manifest" to manifestProvider()
+        )
+        if (!hostSnowId.isNullOrBlank()) respPayload["snow_id"] = hostSnowId
+        if (!respNetworkId.isNullOrBlank()) respPayload["network_id"] = respNetworkId
+        if (!hostNetId.isNullOrBlank()) respPayload["host_network_id"] = hostNetId
+        if (!clientNetId.isNullOrBlank()) respPayload["client_network_id"] = clientNetId
+        if (!outMergeTxId.isNullOrBlank()) respPayload["merge_tx_id"] = outMergeTxId
+
+        val resolvedNetId = respNetworkId ?: pairedNetId ?: effectiveHostNetworkId ?: hostNetId
+        val result = PairExecutionResult(
+            responsePayload = respPayload,
+            peerId = peerId,
+            peerName = peerName,
+            peerType = peerType,
+            peerSnowId = peerSnowId,
+            peerCertFingerprint = peerCertFp,
+            sessionId = newSessionId,
+            transferPort = reqTransferPort,
+            peerPort = reqPeerPort,
+            resolvedNetworkId = resolvedNetId
+        )
+        onBeforeNotifyPeerAuthenticated?.invoke(result)
+        try {
+            onPeerAuthenticated?.invoke(
+                PeerAuthEvent(
+                    peerDeviceId = peerId,
+                    peerDeviceName = peerName,
+                    peerDeviceType = peerType,
+                    peerSnowId = peerSnowId,
+                    peerHost = cleanRemoteHost,
+                    transferPort = reqTransferPort,
+                    peerPort = reqPeerPort,
+                    networkId = resolvedNetId,
+                    authToken = newToken,
+                    isNewPairing = true,
+                    peerCertFingerprint = peerCertFp
+                )
+            )
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "onPeerAuthenticated callback error (pair): ${e.message}")
+        }
+        SafeLog.i(TAG, "Peer paired (${if (rawHandshakeToken != null) "QR handshake" else "PIN"}): device_id=$peerId session=$newSessionId netAction=$netAction")
+        return result
+    }
+
     private fun handleIncomingMessage(conn: WebSocket, rawMessage: String) {
         if (rawMessage.length > MAX_FRAME_SIZE) {
             val err = SnowMessage.createError(
@@ -398,238 +645,38 @@ class AndroidPeerHostServer(
         val data = message.payload?.get("data") as? Map<String, Any?> ?: emptyMap()
 
         if (action == "pair_request") {
-            val rawHandshakeToken = data["handshake_token"] as? String
-            val presentedNetworkId = (data["network_id"] as? String)?.trim()?.uppercase()
-            val pin = (data["pin"] as? String) ?: (data["pairing_pin"] as? String)
-            val peerId = (data["device_id"] as? String)?.trim()
-            val peerName = (data["device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerId ?: "Android Peer"
-
-            if (peerId.isNullOrBlank()) {
-                val err = SnowMessage.createError(
-                    code = ErrorCode.INVALID_PAYLOAD,
-                    message = "Missing valid device_id in pairing request.",
-                    correlationId = message.id
-                )
-                conn.send(JsonSerialization.toJson(err))
-                conn.close(1008, "Invalid pairing request")
-                return
-            }
-
-            var detailedPinResult: PinVerificationResult? = null
-            // Mutual exclusion matching Desktop Core: when handshake_token is supplied, verify ONLY it.
-            val isAuthorized = if (rawHandshakeToken != null) {
-                handshakeTokenVerifier?.invoke(rawHandshakeToken, presentedNetworkId) == true
-            } else if (pinDetailedVerifier != null) {
-                if (pin != null) {
-                    detailedPinResult = pinDetailedVerifier.invoke(pin)
-                    detailedPinResult.status == PinVerificationStatus.SUCCESS
-                } else {
-                    false
-                }
-            } else {
-                pin != null && pinVerifier != null && pinVerifier.invoke(pin)
-            }
-
-            if (isAuthorized) {
-                val newToken = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "")
-                tokenStorage.saveTokenForDevice(peerId, newToken)
-                val newSessionId = UUID.randomUUID().toString()
-                val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
-                val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
-                val remoteHost = runCatching { conn.remoteSocketAddress?.address?.hostAddress }.getOrNull()?.takeIf { it.isNotBlank() }
-                val reqTransferPort = (data["transfer_port"] as? Number)?.toInt()
-                    ?: (data["media_port"] as? Number)?.toInt()
-                    ?: if (peerType == "windows" || peerType == "pc" || peerType == "desktop") 8766 else AndroidPeerHostManager.DEFAULT_MEDIA_PORT
-                val reqPeerPort = (data["host_port"] as? Number)?.toInt()
-                    ?: (data["peer_port"] as? Number)?.toInt()
-                    ?: if (peerType == "windows" || peerType == "pc" || peerType == "desktop") 8765 else AndroidPeerHostManager.DEFAULT_HOST_PORT
+            val remoteHost = runCatching { conn.remoteSocketAddress?.address?.hostAddress }.getOrNull()?.takeIf { it.isNotBlank() }
+            val outcome = executePairRequest(data, remoteHost) { res ->
                 session.isAuthenticated = true
-                session.peerDeviceId = peerId
-                session.sessionId = newSessionId
-                session.peerDeviceName = peerName
-                session.peerDeviceType = peerType
-                session.peerSnowId = peerSnowId
+                session.peerDeviceId = res.peerId
+                session.sessionId = res.sessionId
+                session.peerDeviceName = res.peerName
+                session.peerDeviceType = res.peerType
+                session.peerSnowId = res.peerSnowId
                 session.peerHost = remoteHost
-                session.transferPort = reqTransferPort
-                session.peerPort = reqPeerPort
-
-                val hostNetId = currentHostNetworkId()
-                val rawClientNet = (data["client_network_id"] as? String)?.trim()?.uppercase()
-                val clientNetId = rawClientNet?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
-                val decision = (data["network_decision"] as? String)?.trim()?.lowercase()
-                val reqTxId = (data["merge_tx_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
-                val clientMergeApproved = (data["client_merge_approved"] as? Boolean) == true
-                val hostOwnerApproved = (data["host_owner_approved"] as? Boolean) == true
-                val assignedTier = ((data["trust_tier"] as? String) ?: "owner").trim().lowercase()
-
-                var relationship = "member"
-                var netAction = "FORMED"
-                var networkConflict = false
-                var outMergeTxId: String? = null
-                var respNetworkId: String?
-                var effectiveHostNetworkId = hostNetId
-                var pairedNetId: String?
-
-                if (hostNetId == null && clientNetId == null) {
-                    val formedId = AndroidPeerHostManager.generateCanonicalNetworkId()
-                    effectiveHostNetworkId = formedId
-                    dynamicHostNetworkId = formedId
-                    respNetworkId = formedId
-                    pairedNetId = formedId
-                    netAction = "FORMED"
-                } else if (hostNetId != null && clientNetId == null) {
-                    respNetworkId = hostNetId
-                    pairedNetId = hostNetId
-                    netAction = "JOINED"
-                } else if (hostNetId == null && clientNetId != null) {
-                    effectiveHostNetworkId = clientNetId
-                    dynamicHostNetworkId = clientNetId
-                    respNetworkId = clientNetId
-                    pairedNetId = clientNetId
-                    netAction = "ADOPTED"
-                } else if (hostNetId == clientNetId) {
-                    respNetworkId = hostNetId
-                    pairedNetId = hostNetId
-                    netAction = "SAME_NETWORK"
-                } else {
-                    val safeHostNet = hostNetId!!
-                    val safeClientNet = clientNetId!!
-                    val survivingCandidate = (data["surviving_network_id"] as? String)?.trim()?.uppercase()
-                    val surviving = if (survivingCandidate == safeHostNet || survivingCandidate == safeClientNet) {
-                        survivingCandidate!!
-                    } else {
-                        safeHostNet
-                    }
-                    if (decision == "keep_separate") {
-                        relationship = "external_network"
-                        netAction = "KEEP_SEPARATE"
-                        networkConflict = false
-                        respNetworkId = safeHostNet
-                        pairedNetId = safeClientNet
-                    } else {
-                        val txId = reqTxId ?: nextMergeTxId()
-                        outMergeTxId = txId
-                        relationship = "external_network"
-                        networkConflict = true
-                        netAction = "DECISION_REQUIRED"
-                        respNetworkId = safeHostNet
-                        pairedNetId = safeClientNet
-
-                        val existing = fallbackMergeProposals[txId] ?: InMemoryMergeProposal(
-                            txId = txId,
-                            sourceNetworkId = safeHostNet,
-                            targetNetworkId = safeClientNet,
-                            survivingNetworkId = surviving,
-                            sourceOwnerDeviceId = localDeviceId,
-                            targetOwnerDeviceId = peerId
-                        ).also { fallbackMergeProposals[txId] = it }
-
-                        if (decision == "merge" && assignedTier == "owner" && clientMergeApproved) {
-                            existing.targetApproved = true
-                            if (hostOwnerApproved) {
-                                existing.sourceApproved = true
-                                existing.status = "COMMITTED"
-                                relationship = "member"
-                                networkConflict = false
-                                effectiveHostNetworkId = existing.survivingNetworkId
-                                dynamicHostNetworkId = existing.survivingNetworkId
-                                respNetworkId = existing.survivingNetworkId
-                                pairedNetId = existing.survivingNetworkId
-                                netAction = "MERGED"
-                            } else {
-                                netAction = "MERGE_APPROVAL_REQUIRED"
-                            }
-                        }
-                    }
-                }
-
-                onNetworkNegotiated?.invoke(
-                    NetworkNegotiationOutcome(
-                        peerDeviceId = peerId,
-                        peerDeviceName = peerName,
-                        relationship = relationship,
-                        networkAction = netAction,
-                        networkConflict = networkConflict,
-                        effectiveHostNetworkId = effectiveHostNetworkId,
-                        peerNetworkId = pairedNetId,
-                        mergeTxId = outMergeTxId,
-                        survivingNetworkId = respNetworkId
-                    )
-                )
-
-                val respPayload = mutableMapOf<String, Any?>(
-                    "status" to "success",
-                    "action" to "pair_response",
-                    "session_id" to newSessionId,
-                    "device_id" to localDeviceId,
-                    "server_device_id" to localDeviceId,
-                    "device_type" to "android",
-                    "device_name" to (android.os.Build.MODEL ?: "Android Peer"),
-                    "auth_token" to newToken,
-                    "trust_tier" to assignedTier,
-                    "permission_profile" to dispatcher.activePermissionProfile,
-                    "relationship" to relationship,
-                    "network_action" to netAction,
-                    "network_conflict" to networkConflict,
-                    "manifest" to manifestProvider()
-                )
-                if (!hostSnowId.isNullOrBlank()) respPayload["snow_id"] = hostSnowId
-                if (!respNetworkId.isNullOrBlank()) respPayload["network_id"] = respNetworkId
-                if (!hostNetId.isNullOrBlank()) respPayload["host_network_id"] = hostNetId
-                if (!clientNetId.isNullOrBlank()) respPayload["client_network_id"] = clientNetId
-                if (!outMergeTxId.isNullOrBlank()) respPayload["merge_tx_id"] = outMergeTxId
+                session.transferPort = res.transferPort
+                session.peerPort = res.peerPort
+                session.networkId = res.resolvedNetworkId
 
                 val resp = SnowMessage.createResponse(
                     correlationId = message.id,
-                    payload = respPayload
+                    payload = res.responsePayload ?: emptyMap()
                 )
                 conn.send(JsonSerialization.toJson(resp))
-                val resolvedNetId = respNetworkId ?: pairedNetId ?: effectiveHostNetworkId ?: hostNetId
-                session.networkId = resolvedNetId
-                try {
-                    onPeerAuthenticated?.invoke(
-                        PeerAuthEvent(
-                            peerDeviceId = peerId,
-                            peerDeviceName = peerName,
-                            peerDeviceType = session.peerDeviceType ?: "android",
-                            peerSnowId = session.peerSnowId,
-                            peerHost = session.peerHost,
-                            transferPort = session.transferPort,
-                            peerPort = session.peerPort,
-                            networkId = resolvedNetId,
-                            authToken = newToken,
-                            isNewPairing = true
-                        )
-                    )
-                } catch (e: Exception) {
-                    SafeLog.w(TAG, "onPeerAuthenticated callback error (pair): ${e.message}")
-                }
-                SafeLog.i(TAG, "Peer paired (${if (rawHandshakeToken != null) "QR handshake" else "PIN"}): device_id=$peerId session=$newSessionId netAction=$netAction")
-            } else {
-                val (errCode, errMsg) = when {
-                    rawHandshakeToken != null -> ErrorCode.UNAUTHORIZED to "Invalid, expired, or already used QR handshake token."
-                    detailedPinResult != null -> when (detailedPinResult.status) {
-                        PinVerificationStatus.EXPIRED -> ErrorCode.PIN_EXPIRED to detailedPinResult.message.ifBlank {
-                            "Pairing PIN expired. Generate a fresh QR code or PIN on host."
-                        }
-                        PinVerificationStatus.LOCKED -> ErrorCode.PAIRING_LOCKED to detailedPinResult.message.ifBlank {
-                            "Pairing temporarily locked due to repeated invalid PIN attempts."
-                        }
-                        PinVerificationStatus.INVALID_PIN -> ErrorCode.INVALID_PIN to detailedPinResult.message.ifBlank {
-                            "Invalid pairing PIN (${detailedPinResult.remainingAttempts} attempts remaining)."
-                        }
-                        PinVerificationStatus.SUCCESS -> ErrorCode.UNAUTHORIZED to "Pairing rejected."
-                    }
-                    else -> ErrorCode.UNAUTHORIZED to "Invalid or expired pairing PIN."
-                }
+            }
+            if (outcome.error != null) {
                 val err = SnowMessage.createError(
-                    code = errCode,
-                    message = errMsg,
+                    code = outcome.error.code,
+                    message = outcome.error.message,
                     correlationId = message.id
                 )
                 conn.send(JsonSerialization.toJson(err))
-                conn.close(1008, "Pairing unauthorized")
-                SafeLog.w(TAG, "Peer pairing rejected for device_id=$peerId code=$errCode")
+                val closeReason = if (outcome.error.code == ErrorCode.INVALID_PAYLOAD) {
+                    "Invalid pairing request"
+                } else {
+                    "Pairing unauthorized"
+                }
+                conn.close(1008, closeReason)
             }
         } else if (action == "auth_request") {
             val presentedToken = data["auth_token"] as? String
@@ -668,6 +715,7 @@ class AndroidPeerHostServer(
                 val peerName = (data["device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerId
                 val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
                 val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+                val peerCertFp = normalizePeerFingerprint(data["cert_fingerprint"])
                 val presentedNetId = (data["network_id"] as? String)?.trim()?.uppercase()?.takeIf {
                     AndroidPeerHostManager.isValidCanonicalNetworkId(it)
                 }
@@ -721,7 +769,8 @@ class AndroidPeerHostServer(
                             peerPort = reqPeerPort,
                             networkId = liveNetId,
                             authToken = storedToken ?: presentedToken,
-                            isNewPairing = false
+                            isNewPairing = false,
+                            peerCertFingerprint = peerCertFp
                         )
                     )
                 } catch (e: Exception) {

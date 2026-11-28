@@ -238,8 +238,9 @@ class AndroidPeerHostManager(
     private var configuredSnowId: String? = null
     private var configuredNetworkId: String? = null
     private var configuredLocalDeviceId: String = ""
-    private var provisionalRendezvousNetworkId: String? = null
     private var onHostNetworkUpdatedCallback: ((String?) -> Unit)? = null
+    @Volatile
+    var onRendezvousSlotOpened: (() -> Unit)? = null
     private val mergeProposals = java.util.concurrent.ConcurrentHashMap<String, MergeProposalRecord>()
     private var failedPinAttempts: Int = 0
     private var lockoutUntilMillis: Long = 0L
@@ -418,16 +419,32 @@ class AndroidPeerHostManager(
     }
 
     @Synchronized
+    fun hasActivePairingCredential(): Boolean {
+        val now = clockMillis()
+        val hasPin = getCurrentEphemeralPinInfo() != null
+        val hasHtok = currentHandshakeToken?.let { !it.isConsumed && now <= it.expiresAtMillis } == true
+        return hasPin || hasHtok
+    }
+
+    fun handleRelayedPairRequest(
+        data: Map<String, Any?>,
+        remoteSourceId: String? = null
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val srv = server ?: return null to SnowError(
+            ErrorCode.UNAUTHORIZED,
+            "Android Peer Host is not active to process pairing requests."
+        )
+        return srv.handlePairRequestMap(data, remoteHost = remoteSourceId)
+    }
+
+    @Synchronized
     private fun resolveRendezvousNetworkId(): String {
         val current = configuredNetworkId?.trim()?.uppercase(Locale.ROOT)
-        if (current != null && isValidCanonicalNetworkId(current)) {
-            return current
+        return if (current != null && isValidCanonicalNetworkId(current)) {
+            current
+        } else {
+            ""
         }
-        val existing = provisionalRendezvousNetworkId
-        if (existing != null && isValidCanonicalNetworkId(existing)) {
-            return existing
-        }
-        return generateCanonicalNetworkId().also { provisionalRendezvousNetworkId = it }
     }
 
     private fun scheduleRendezvousSlotRegistration(pin: String, handshakeToken: String?) {
@@ -439,6 +456,11 @@ class AndroidPeerHostManager(
         val hubUrl = hubHttpUrlProvider?.invoke()?.trim()?.trimEnd('/')
         if (customRegistrar == null && hubUrl.isNullOrBlank()) {
             return
+        }
+        try {
+            onRendezvousSlotOpened?.invoke()
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "onRendezvousSlotOpened callback error: ${e.message}")
         }
 
         val netId = resolveRendezvousNetworkId()
@@ -507,7 +529,7 @@ class AndroidPeerHostManager(
                 put("snow_id", devKey.snowId)
                 put("public_key", devKey.publicKeyB64)
                 put("device_id", deviceId)
-                put("network_id", networkId)
+                if (networkId.isNotBlank()) put("network_id", networkId)
             }
             val challengeReq = Request.Builder()
                 .url("$hubBase/v1/hub/challenge")
@@ -544,7 +566,7 @@ class AndroidPeerHostManager(
                 put("public_key", devKey.publicKeyB64)
                 put("signature", signature)
                 put("device_id", deviceId)
-                put("network_id", networkId)
+                if (networkId.isNotBlank()) put("network_id", networkId)
             }
             val sessionReq = Request.Builder()
                 .url("$hubBase/v1/hub/session")
@@ -561,7 +583,7 @@ class AndroidPeerHostManager(
             if (hubToken.isEmpty()) return
 
             val openJson = JSONObject().apply {
-                put("network_id", networkId)
+                if (networkId.isNotBlank()) put("network_id", networkId)
                 put("host_device_id", deviceId)
                 put("host_snow_id", snowId)
                 if (!certFingerprintHex.isNullOrBlank()) put("cert_fingerprint", certFingerprintHex)

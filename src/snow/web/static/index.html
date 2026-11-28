@@ -813,6 +813,7 @@
                             <button id="btn-mcp-copy-url" class="btn btn-sm btn-tonal btn-radius-md">Copy Link</button>
                             <button id="btn-mcp-tunnel-show-qr" class="btn btn-sm btn-tonal btn-radius-md">Show QR</button>
                         </div>
+                        <span id="mcp-tunnel-detail" class="text-xs text-muted">Remote AI Link is off.</span>
                     </div>
 
                     <div class="ai-settings-layout">
@@ -985,7 +986,10 @@
                                         <h3 class="card-title">Authorized AI Clients</h3>
                                         <span id="oauth-clients-count-badge" class="chip chip-sm chip-neutral mono">0</span>
                                     </div>
-                                    <button id="btn-refresh-oauth-clients" class="btn btn-xs btn-tonal btn-radius-md" type="button">Refresh</button>
+                                    <div class="flex items-center gap-2">
+                                        <button id="btn-revoke-all-oauth-clients" class="btn btn-xs btn-danger btn-radius-md d-none" type="button">Revoke All</button>
+                                        <button id="btn-refresh-oauth-clients" class="btn btn-xs btn-tonal btn-radius-md" type="button">Refresh</button>
+                                    </div>
                                 </div>
                                 <div id="oauth-clients-list-container" class="flex flex-col gap-2"></div>
                                 <div id="oauth-clients-empty-state" class="empty-state" style="padding: 18px 12px;">

@@ -1447,36 +1447,39 @@ class SnowRelayServer:
             "last_seen": route.get("last_seen"),
         })
 
+    def _resolve_network_mcp_candidate(self, network_id: str) -> tuple[Optional[str], Optional[dict], str, int]:
+        """Resolve an active MCP host route for a canonical network coordinator with failover across all online MCP hosts."""
+        coord = self._network_coordinators.get(network_id)
+        now = time.time()
+        if coord:
+            candidates: List[_NetworkHostEntry] = []
+            if coord.primary_device_id and coord.primary_device_id in coord.hosts:
+                candidates.append(coord.hosts[coord.primary_device_id])
+            for did, h in coord.hosts.items():
+                if did != coord.primary_device_id:
+                    candidates.append(h)
+            for h in candidates:
+                if h.network_id == network_id and h.is_online(now) and h.mcp_tunnel and h.ws is not None:
+                    return (
+                        network_id,
+                        {
+                            "network_id": network_id,
+                            "device_id": h.device_id,
+                            "ws": h.ws,
+                            "mcp_tunnel": True,
+                            "epoch": coord.epoch,
+                        },
+                        "",
+                        200,
+                    )
+        return None, None, f"No online MCP host available for network '{network_id}'.", 503
+
     def _resolve_mcp_target_route(self, request: web.Request) -> tuple[Optional[str], Optional[dict], str, int]:
         """Resolve which active authenticated MCP reverse-tunnel should receive this HTTP request."""
         path_target = (request.match_info.get("snow_id") or "").strip().upper()
         if path_target:
             if is_valid_network_id(path_target):
-                coord = self._network_coordinators.get(path_target)
-                now = time.time()
-                if coord:
-                    # Prefer current primary coordinator if online with MCP tunnel; otherwise fail over cleanly
-                    candidates: List[_NetworkHostEntry] = []
-                    if coord.primary_device_id and coord.primary_device_id in coord.hosts:
-                        candidates.append(coord.hosts[coord.primary_device_id])
-                    for did, h in coord.hosts.items():
-                        if did != coord.primary_device_id:
-                            candidates.append(h)
-                    for h in candidates:
-                        if h.network_id == path_target and h.is_online(now) and h.mcp_tunnel and h.ws is not None:
-                            return (
-                                path_target,
-                                {
-                                    "network_id": path_target,
-                                    "device_id": h.device_id,
-                                    "ws": h.ws,
-                                    "mcp_tunnel": True,
-                                    "epoch": coord.epoch,
-                                },
-                                "",
-                                200,
-                            )
-                return None, None, f"No online MCP host available for network '{path_target}'.", 503
+                return self._resolve_network_mcp_candidate(path_target)
 
             if is_valid_snow_id(path_target):
                 route = self._snow_routes.get(path_target)
@@ -1496,13 +1499,7 @@ class SnowRelayServer:
             if not is_valid_snow_id(header_or_query_id) and not is_valid_network_id(header_or_query_id):
                 return None, None, "Invalid SNOW ID format.", 400
             if is_valid_network_id(header_or_query_id):
-                coord = self._network_coordinators.get(header_or_query_id)
-                now = time.time()
-                if coord and coord.primary_device_id and coord.primary_device_id in coord.hosts:
-                    prim = coord.hosts[coord.primary_device_id]
-                    if prim.is_online(now) and prim.mcp_tunnel and prim.ws is not None:
-                        return header_or_query_id, {"device_id": prim.device_id, "ws": prim.ws, "mcp_tunnel": True}, "", 200
-                return None, None, f"No online MCP host available for network '{header_or_query_id}'.", 503
+                return self._resolve_network_mcp_candidate(header_or_query_id)
             route = self._snow_routes.get(header_or_query_id)
             ws = route.get("ws") if route else None
             if not route or not route.get("mcp_tunnel") or ws is None or ws.closed:
@@ -1999,17 +1996,22 @@ class SnowRelayServer:
 
                     mtype = data.get("type")
                     if mtype == "ping":
+                        now_hb = time.time()
+                        if raw_hello_snow_id and raw_hello_snow_id in self._snow_routes:
+                            self._snow_routes[raw_hello_snow_id]["last_seen"] = now_hb
                         if authed_network_id and authed_network_id in self._network_coordinators:
                             c = self._network_coordinators[authed_network_id]
                             h_entry = c.hosts.get(device_id)
                             if h_entry:
-                                now_hb = time.time()
                                 h_entry.last_heartbeat = now_hb
                                 h_entry.lease_expires_at = now_hb + self.config.host_lease_seconds
                         await ws.send_json({"type": "pong", "time": data.get("time")})
                         continue
 
                     if mtype == "heartbeat":
+                        now_hb = time.time()
+                        if raw_hello_snow_id and raw_hello_snow_id in self._snow_routes:
+                            self._snow_routes[raw_hello_snow_id]["last_seen"] = now_hb
                         if authed_network_id and authed_network_id in self._network_coordinators:
                             c = self._network_coordinators[authed_network_id]
                             try:

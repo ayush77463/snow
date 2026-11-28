@@ -284,8 +284,22 @@ fun SettingsScreen(
             val activeMcpUrl = permanentDeviceMcpUrl.ifBlank {
                 remoteAiLinkUrl.orEmpty()
             }
-            @Suppress("UNUSED_VARIABLE")
-            val ignoredMcpError = androidMcpError
+            val cleanMcpError = androidMcpError?.trim()?.takeIf { it.isNotBlank() }
+            val isConnecting = androidRemoteMcpEnabled && !androidMcpConnected && cleanMcpError == null
+            val mcpStatusHint = if (androidRemoteMcpEnabled && !androidMcpConnected) {
+                val lowerErr = cleanMcpError?.lowercase().orEmpty()
+                when {
+                    lowerErr.isEmpty() -> "Connecting to Render Hub..."
+                    "timed out" in lowerErr || "timeout" in lowerErr -> "Hub waking up — retrying connection automatically."
+                    "corrupt" in lowerErr || "cryptographic identity" in lowerErr -> "Device identity requires recovery."
+                    "rejected" in lowerErr || "unauthorized" in lowerErr || "401" in lowerErr || "403" in lowerErr ->
+                        "Hub authentication expired — retrying session."
+                    "invalid render hub url" in lowerErr -> "Invalid Render Hub URL configured."
+                    else -> "Hub unreachable — retrying automatically."
+                }
+            } else {
+                null
+            }
             SnowSectionHeader(title = "Remote AI Link")
             SnowCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -307,11 +321,13 @@ fun SettingsScreen(
                             val statusBadgeType = when {
                                 !androidRemoteMcpEnabled -> SnowBadgeType.STANDBY
                                 androidMcpConnected -> SnowBadgeType.CONNECTED
-                                else -> SnowBadgeType.STANDBY
+                                isConnecting -> SnowBadgeType.PROCESSING
+                                else -> SnowBadgeType.ERROR
                             }
                             val statusLabel = when {
                                 !androidRemoteMcpEnabled -> "OFF"
                                 androidMcpConnected -> "ACTIVE"
+                                isConnecting -> "CONNECTING"
                                 else -> "OFFLINE"
                             }
                             SnowStatusBadge(text = statusLabel, type = statusBadgeType)
@@ -326,6 +342,14 @@ fun SettingsScreen(
                                 uncheckedTrackColor = colors.surfaceElevated
                             ),
                             modifier = Modifier.scale(0.85f)
+                        )
+                    }
+
+                    if (!mcpStatusHint.isNullOrBlank()) {
+                        Text(
+                            text = mcpStatusHint,
+                            style = SnowTypography.bodySmall,
+                            color = if (isConnecting) colors.textSecondary else Color(0xFFEF4444)
                         )
                     }
 

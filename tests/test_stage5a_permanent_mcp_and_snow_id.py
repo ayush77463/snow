@@ -152,9 +152,21 @@ class TestPermanentTunnelConfig(unittest.TestCase):
 class TestNonDestructivePauseGateway(AioHTTPTestCase):
     """Verify non-destructive pause HTTP 503 response on /mcp endpoints."""
 
+    def setUp(self) -> None:
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from snow.security.db import DatabaseManager
+
+        self._tmp_dir = tempfile.mkdtemp(prefix="snow_test_5a_pause_")
+        self._db = DatabaseManager(db_path=Path(self._tmp_dir) / "pause.db")
+        self.addCleanup(shutil.rmtree, self._tmp_dir, True)
+        super().setUp()
+
     async def get_application(self) -> web.Application:
         mock_bridge = MagicMock()
         mock_bridge.is_paused = False
+        mock_bridge.capability_engine = MagicMock(db_manager=self._db)
         self.gateway = RemoteMcpGateway(
             host="127.0.0.1",
             port=8771,

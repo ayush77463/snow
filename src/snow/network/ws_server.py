@@ -61,26 +61,10 @@ logger = logging.getLogger(__name__)
 
 
 def parse_remote_address(addr: Any, default_port: int = 8765) -> tuple[str, int]:
-    """Parse remote address from tuple, string, or IPv6 into (host, port)."""
-    if not addr:
-        return ("127.0.0.1", default_port)
-    if isinstance(addr, tuple):
-        host = str(addr[0]) if len(addr) > 0 else "127.0.0.1"
-        port = int(addr[1]) if len(addr) > 1 and isinstance(addr[1], (int, str)) and str(addr[1]).isdigit() else default_port
-        return (host, port)
-    if isinstance(addr, str):
-        addr_str = addr.strip()
-        if addr_str.startswith("[") and "]" in addr_str:
-            host_part, _, rest = addr_str[1:].partition("]")
-            port = int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else default_port
-            return (host_part, port)
-        if ":" in addr_str and addr_str.count(":") == 1:
-            h, _, p = addr_str.partition(":")
-            if p.isdigit():
-                return (h, int(p))
-            return (h, default_port)
-        return (addr_str, default_port)
-    return ("127.0.0.1", default_port)
+    """Parse remote address from tuple, tuple-string, host:port, or IPv6 into (host, port)."""
+    from snow.security.db import parse_host_and_port
+
+    return parse_host_and_port(addr, default_port=default_port)
 
 
 class SnowWebSocketServer:
@@ -2504,6 +2488,43 @@ class SnowWebSocketServer:
             trust_tier=device_record.trust_tier,
         )
         self.db_manager.update_last_seen(device_id)
+
+        # Persist enriched client metadata sent in authenticated auth_request
+        auth_name = str(data.get("device_name") or "").strip()
+        auth_platform = str(
+            data.get("device_type")
+            or data.get("platform")
+            or ((data.get("manifest") or {}).get("platform") if isinstance(data.get("manifest"), dict) else "")
+            or ""
+        ).strip().lower()
+        auth_fp = str(data.get("cert_fingerprint") or "").replace(":", "").replace(" ", "").strip().upper()
+        if len(auth_fp) == 64 and all(ch in "0123456789ABCDEF" for ch in auth_fp):
+            if hasattr(self.db_manager, "update_device_cert_fingerprint"):
+                try:
+                    self.db_manager.update_device_cert_fingerprint(device_id, auth_fp)
+                except Exception:
+                    pass
+        if (auth_name and auth_name != device_id) or auth_platform:
+            if hasattr(self.db_manager, "update_device_identity_metadata"):
+                try:
+                    self.db_manager.update_device_identity_metadata(
+                        device_id=device_id,
+                        device_name=auth_name if (auth_name and auth_name != device_id) else None,
+                        platform=auth_platform or None,
+                    )
+                except Exception:
+                    pass
+        try:
+            from snow.security.identity import generate_snow_id, is_valid_snow_id
+            auth_snow = str(data.get("snow_id") or "").strip().upper()
+            if is_valid_snow_id(auth_snow) and hasattr(self.db_manager, "set_setting"):
+                self.db_manager.set_setting(f"device_snow_id:{device_id}", auth_snow)
+                legacy_alias = generate_snow_id(seed=device_id).upper()
+                if legacy_alias != auth_snow:
+                    self.db_manager.set_setting(f"device_legacy_snow_id:{device_id}", legacy_alias)
+        except Exception:
+            pass
+
         self.db_manager.log_audit_event(
             event_type="AUTH_SUCCESS",
             device_id=device_id,
@@ -2825,21 +2846,16 @@ class SnowWebSocketServer:
 
                         if decision == "merge" and assigned_tier == "owner" and bool(data.get("client_merge_approved")):
                             try:
+                                # Never honor peer-supplied host_owner_approved in pair_request;
+                                # conflicting merges remain pending until local host owner approves
+                                # via authenticated local resolve_network_merge.
                                 self.db_manager.approve_network_merge(merge_tx_id, client_device_id)
-                                if bool(data.get("host_owner_approved")):
-                                    self.db_manager.approve_network_merge(merge_tx_id, self.device_identity.device_id)
-                                    self.db_manager.commit_network_merge(merge_tx_id)
-                                    paired_net_id = surviving
-                                    paired_rel = "member"
-                                    network_conflict = False
-                                    resp_network_id = surviving
-                                    net_action = "MERGED"
-                                else:
-                                    net_action = "MERGE_APPROVAL_REQUIRED"
+                                net_action = "MERGE_APPROVAL_REQUIRED"
                             except Exception as merge_exc:
                                 logger.warning("Merge pre-approval skipped (%s); keeping external until resolved", merge_exc)
                                 net_action = "MERGE_APPROVAL_REQUIRED"
 
+                pair_host, pair_port = parse_remote_address(getattr(client, "remote_address", None))
                 self.db_manager.insert_paired_device(
                     device_id=client_device_id,
                     device_name=client_device_name,
@@ -2847,6 +2863,8 @@ class SnowWebSocketServer:
                     trust_tier=assigned_tier,
                     platform=client_platform,
                     cert_fingerprint=client_cert_fp,
+                    last_known_host=pair_host or None,
+                    last_known_port=pair_port or 8765,
                     network_id=paired_net_id,
                     relationship=paired_rel,
                 )

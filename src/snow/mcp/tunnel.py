@@ -27,12 +27,46 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import uuid
 
 from snow.core.config import resolve_default_hub_url, validate_hub_url
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_active_network_id(db_manager: Optional[Any] = None) -> str:
+    """Resolve the authoritative active canonical SNW-NET ID from SQLite DB, or '' when standalone."""
+    from snow.security.identity import is_valid_network_id
+
+    if db_manager is not None and hasattr(db_manager, "get_active_network"):
+        try:
+            active_net = db_manager.get_active_network()
+            if isinstance(active_net, dict):
+                cand = str(active_net.get("network_id") or "").strip().upper()
+                if is_valid_network_id(cand):
+                    return cand
+            return ""
+        except Exception:
+            pass
+
+    try:
+        from snow.security.db import DEFAULT_DB_FILENAME, DatabaseManager
+
+        env_dir = os.getenv("SNOW_DATA_DIR")
+        base_dir = Path(env_dir.strip()) if env_dir and env_dir.strip() else (Path.home() / ".snow")
+        db_file = base_dir / DEFAULT_DB_FILENAME
+        if not db_file.is_file():
+            return ""
+        mgr = DatabaseManager(db_path=db_file)
+        active_net = mgr.get_active_network()
+        if isinstance(active_net, dict):
+            cand = str(active_net.get("network_id") or "").strip().upper()
+            if is_valid_network_id(cand):
+                return cand
+    except Exception:
+        pass
+    return ""
 
 ALLOWED_TUNNEL_PORT: int = 8771
 ALLOWED_RELAY_TUNNEL_PORT: int = 8770
@@ -333,6 +367,8 @@ class _TunnelInstance:
         timeout: float = 12.0,
         token: Optional[str] = None,
         recovery_takeover: bool = False,
+        db_manager: Optional[Any] = None,
+        on_url_changed: Optional[Callable[[Optional[str]], Any]] = None,
     ) -> dict[str, Any]:
         """Start a public tunnel exposing this instance's verified port."""
         target_port = port if port is not None else self.target_port
@@ -756,12 +792,27 @@ class _TunnelInstance:
                             pass
                         setattr(self, fwd_attr, None)
 
-                net_ident = None
-                if not ticket:
-                    try:
-                        net_ident = load_or_create_network_key_identity()
-                    except NetworkIdentityError:
-                        net_ident = None
+                # Align primary device forwarder strictly with SQLite active_net ('' when standalone),
+                # never diverging to legacy network_key.json so Render preserves Core's data-plane socket.
+                active_net_id = _resolve_active_network_id(db_manager=db_manager)
+                public_device_url = f"{base_url}/u/{dev_key.snow_id}"
+
+                def _on_fwd_status(is_conn: bool, err_msg: Optional[str]) -> None:
+                    if is_conn:
+                        self._last_error = None
+                        if on_url_changed is not None:
+                            try:
+                                on_url_changed(public_device_url)
+                            except Exception:
+                                pass
+                    else:
+                        if err_msg:
+                            self._last_error = err_msg
+                        if on_url_changed is not None:
+                            try:
+                                on_url_changed(None)
+                            except Exception:
+                                pass
 
                 # Primary permanent per-device forwarder (URL never changes on network join/merge/dissolve)
                 device_forwarder = RelayMcpForwarder(
@@ -772,51 +823,62 @@ class _TunnelInstance:
                     device_key_identity=dev_key if not ticket else None,
                     hub_http_url=base_url,
                     device_id=dev_ident.device_id,
-                    network_id=net_ident.network_id if net_ident else "",
+                    network_id=active_net_id,
                     device_name=dev_ident.device_name,
                     auto_reconnect=True,
                     recovery_takeover=recovery_takeover,
+                    on_status_change=_on_fwd_status,
                 )
+                self._mcp_forwarder = device_forwarder
+                self._device_snow_id = dev_key.snow_id
+                self._provider = "render"
+                self._background_active = True
+                self._public_url = public_device_url
+
                 ok, err = await device_forwarder.start(timeout=timeout)
                 if not ok:
                     self._last_error = err or "Failed connecting Render reverse MCP tunnel."
                     return {
                         "success": False,
                         "status": "RELAY_CONNECT_FAILED",
+                        "reconnecting": True,
                         "error": self._last_error,
                     }
 
                 # Optional backward-compatible legacy /u/SNW-NET-XXXXXXXX/mcp alias forwarder
+                # ONLY when legacy network_key.json already exists on disk (never auto-create).
                 legacy_net_fwd = None
                 legacy_net_url = None
-                if net_ident is not None and not ticket:
-                    legacy_net_fwd = RelayMcpForwarder(
-                        relay_ws_url=relay_ws_url,
-                        snow_id=str(tunnel_cfg.get("snow_id") or dev_key.snow_id).strip().upper(),
-                        local_gateway_url=f"http://127.0.0.1:{target_port}",
-                        network_key_identity=net_ident,
-                        hub_http_url=base_url,
-                        device_id=f"{dev_ident.device_id}:net",
-                        device_name=dev_ident.device_name,
-                        auto_reconnect=True,
-                        recovery_takeover=recovery_takeover,
-                    )
-                    net_ok, net_err = await legacy_net_fwd.start(timeout=timeout)
-                    if net_ok:
-                        legacy_net_url = f"{base_url}/u/{net_ident.network_id}/mcp"
-                    else:
-                        logger.debug("Optional legacy network MCP alias registration skipped: %s", net_err)
-                        await legacy_net_fwd.stop()
-                        legacy_net_fwd = None
+                env_dir = os.getenv("SNOW_DATA_DIR")
+                key_dir = Path(env_dir.strip()) if env_dir and env_dir.strip() else (Path.home() / ".snow")
+                if not ticket and (key_dir / "network_key.json").is_file():
+                    try:
+                        net_ident = load_or_create_network_key_identity(data_dir=key_dir)
+                    except NetworkIdentityError:
+                        net_ident = None
+                    if net_ident is not None:
+                        legacy_net_fwd = RelayMcpForwarder(
+                            relay_ws_url=relay_ws_url,
+                            snow_id=str(tunnel_cfg.get("snow_id") or dev_key.snow_id).strip().upper(),
+                            local_gateway_url=f"http://127.0.0.1:{target_port}",
+                            network_key_identity=net_ident,
+                            hub_http_url=base_url,
+                            device_id=f"{dev_ident.device_id}:net",
+                            device_name=dev_ident.device_name,
+                            auto_reconnect=True,
+                            recovery_takeover=recovery_takeover,
+                        )
+                        net_ok, net_err = await legacy_net_fwd.start(timeout=timeout)
+                        if net_ok:
+                            legacy_net_url = f"{base_url}/u/{net_ident.network_id}/mcp"
+                        else:
+                            logger.debug("Optional legacy network MCP alias registration skipped: %s", net_err)
+                            await legacy_net_fwd.stop()
+                            legacy_net_fwd = None
 
-                self._mcp_forwarder = device_forwarder
                 self._legacy_network_forwarder = legacy_net_fwd
-                self._device_snow_id = dev_key.snow_id
                 self._legacy_network_url = legacy_net_url
                 self._last_error = None
-                self._provider = "render"
-                self._background_active = True
-                self._public_url = f"{base_url}/u/{dev_key.snow_id}"
                 self._started_at = time.time()
                 return {
                     "success": True,
@@ -824,7 +886,7 @@ class _TunnelInstance:
                     "purpose": self.purpose,
                     "provider": "render",
                     "snow_id": dev_key.snow_id,
-                    "network_id": net_ident.network_id if net_ident else "",
+                    "network_id": active_net_id,
                     "public_url": self._public_url,
                     "mcp_endpoint": f"{self._public_url}/mcp",
                     "legacy_network_url": legacy_net_url,
@@ -863,15 +925,22 @@ class _TunnelInstance:
         else:
             mcp_ep = None
 
+        reconnecting = bool(
+            self._provider == "render"
+            and self._mcp_forwarder is not None
+            and not is_active
+            and getattr(self._mcp_forwarder, "is_reconnecting", False)
+        )
         return {
             "active": is_active,
+            "reconnecting": reconnecting,
             "purpose": self.purpose,
             "provider": self._provider if is_active else None,
             "public_url": self._public_url if is_active else None,
             "mcp_endpoint": mcp_ep if is_active else None,
             "device_snow_id": self._device_snow_id,
             "legacy_network_url": self._legacy_network_url if is_active else None,
-            "last_error": self._last_error or (getattr(self._mcp_forwarder, "last_error", None) if self._mcp_forwarder else None),
+            "last_error": None if is_active else (self._last_error or (getattr(self._mcp_forwarder, "last_error", None) if self._mcp_forwarder else None)),
             "target_port": self.target_port,
             "pid": pid,
         }
@@ -917,6 +986,8 @@ class TunnelManager:
         timeout: float = 12.0,
         token: Optional[str] = None,
         recovery_takeover: bool = False,
+        db_manager: Optional[Any] = None,
+        on_url_changed: Optional[Callable[[Optional[str]], Any]] = None,
     ) -> dict[str, Any]:
         """Start a public tunnel exposing Remote MCP Gateway (port 8771).
 
@@ -938,6 +1009,8 @@ class TunnelManager:
             timeout=timeout,
             token=token,
             recovery_takeover=recovery_takeover,
+            db_manager=db_manager,
+            on_url_changed=on_url_changed,
         )
 
     async def start_relay_tunnel(

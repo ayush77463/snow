@@ -72,6 +72,30 @@ class PairingFlow(
     private val isSubmitting = AtomicBoolean(false)
     private var lastSubmitTimeMs: Long = 0L
     internal var localNetworkIdProvider: (() -> String?)? = null
+    internal var localSnowIdProvider: (() -> String?)? = null
+    internal var localPeerHostFingerprintProvider: (() -> String?)? = null
+    internal var localTransferPortProvider: (() -> Int)? = null
+
+    private fun normalizeSha256Hex(raw: String?): String? {
+        val clean = raw?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase() ?: return null
+        return if (clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) clean else null
+    }
+
+    private fun appendLocalPeerMetadata(requestData: MutableMap<String, Any>) {
+        requestData["device_type"] = "android"
+        requestData["transfer_port"] = localTransferPortProvider?.invoke()?.takeIf { it in 1..65535 } ?: 8769
+        localSnowIdProvider?.invoke()?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { cleanSnowId ->
+            requestData["snow_id"] = cleanSnowId
+        }
+        normalizeSha256Hex(localPeerHostFingerprintProvider?.invoke())?.let { cleanFp ->
+            requestData["cert_fingerprint"] = cleanFp
+        }
+        localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
+            it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
+        }?.let { cleanClientNet ->
+            requestData["client_network_id"] = cleanClientNet
+        }
+    }
 
     /**
      * Validate whether a string is a valid 6-digit decimal PIN.
@@ -146,11 +170,7 @@ class PairingFlow(
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
             "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
         )
-        localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
-            it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
-        }?.let { cleanClientNet ->
-            requestData["client_network_id"] = cleanClientNet
-        }
+        appendLocalPeerMetadata(requestData)
 
         client.sendRequest(
             action = "pair_request",
@@ -212,11 +232,7 @@ class PairingFlow(
         if (!networkId.isNullOrBlank()) {
             requestData["network_id"] = networkId.trim().uppercase()
         }
-        localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
-            it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
-        }?.let { cleanClientNet ->
-            requestData["client_network_id"] = cleanClientNet
-        }
+        appendLocalPeerMetadata(requestData)
 
         client.sendRequest(
             action = "pair_request",
@@ -254,13 +270,14 @@ class PairingFlow(
         val manifestMap = DeviceNode.buildAndroidManifest(null).toMap()
         val host = client.currentTargetHost
         val isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
-        val requestData = mapOf(
+        val requestData = mutableMapOf<String, Any>(
             "device_id" to identity.deviceId,
             "device_name" to identity.deviceName,
             "manifest" to manifestMap,
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
             "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
         )
+        appendLocalPeerMetadata(requestData)
 
         client.sendRequest(
             action = "pair_request",

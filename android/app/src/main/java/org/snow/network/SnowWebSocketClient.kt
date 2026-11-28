@@ -230,6 +230,56 @@ class SnowWebSocketClient(
     @Volatile
     var handshakeMode: ConnectionHandshakeMode = ConnectionHandshakeMode.STANDARD_OR_AUTO
     var targetDeviceLookupByEndpoint: ((String, Int) -> String?)? = null
+    var localSnowIdProvider: (() -> String?)? = null
+    var localPeerHostFingerprintProvider: (() -> String?)? = null
+    var localTransferPortProvider: (() -> Int)? = null
+
+    private fun resolveLocalSnowId(): String? {
+        localSnowIdProvider?.invoke()?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { return it }
+        val ctx = context ?: return null
+        return try {
+            org.snow.security.DeviceKeyManager(ctx).getOrCreate().snowId.trim().uppercase()
+                .takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveLocalPeerHostFingerprint(): String? {
+        val raw = localPeerHostFingerprintProvider?.invoke() ?: run {
+            val ctx = context ?: return@run null
+            try {
+                org.snow.security.AndroidSelfSignedCertGenerator.loadExistingOrThrow(
+                    org.snow.security.EncryptedFilePeerHostCertStorage(ctx)
+                )?.fingerprint
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        val clean = raw?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase() ?: return null
+        return if (clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) clean else null
+    }
+
+    private fun buildAuthRequestData(
+        devId: String,
+        token: String,
+        manifestMap: Map<String, Any?>,
+        routeHint: String
+    ): Map<String, Any> {
+        val data = mutableMapOf<String, Any>(
+            "device_id" to devId,
+            "device_name" to (identity?.deviceName?.takeIf { it.isNotBlank() } ?: "Android Device"),
+            "device_type" to "android",
+            "transfer_port" to (localTransferPortProvider?.invoke()?.takeIf { it in 1..65535 } ?: 8769),
+            "auth_token" to token,
+            "manifest" to manifestMap,
+            "connection_mode" to routeHint,
+            "transport_mode" to routeHint
+        )
+        resolveLocalSnowId()?.let { data["snow_id"] = it }
+        resolveLocalPeerHostFingerprint()?.let { data["cert_fingerprint"] = it }
+        return data
+    }
 
     var requestDispatcher: (suspend (action: String, data: Map<String, Any?>?) -> Pair<Map<String, Any?>?, SnowError?>)? = null
     val currentTargetHost: String get() = targetHost
@@ -1409,12 +1459,11 @@ class SnowWebSocketClient(
                 expectedGeneration = generation,
                 expectedSocket = socketRef,
                 action = "auth_request",
-                data = mapOf(
-                    "device_id" to devId,
-                    "auth_token" to token,
-                    "manifest" to manifestMap,
-                    "connection_mode" to routeHint,
-                    "transport_mode" to routeHint
+                data = buildAuthRequestData(
+                    devId = devId,
+                    token = token,
+                    manifestMap = manifestMap,
+                    routeHint = routeHint
                 )
             ) { response ->
                 if (!isCurrentGeneration(generation, socketRef)) {
@@ -1912,12 +1961,11 @@ class SnowWebSocketClient(
             }
             val req = SnowMessage.createRequest(
                 action = "auth_request",
-                data = mapOf(
-                    "device_id" to devId,
-                    "auth_token" to authToken,
-                    "manifest" to manifestMap,
-                    "connection_mode" to routeHint,
-                    "transport_mode" to routeHint
+                data = buildAuthRequestData(
+                    devId = devId,
+                    token = authToken,
+                    manifestMap = manifestMap,
+                    routeHint = routeHint
                 )
             )
             authReqId = req.id

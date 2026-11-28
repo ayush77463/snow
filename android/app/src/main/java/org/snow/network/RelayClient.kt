@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -52,7 +53,9 @@ class RelayClient @JvmOverloads constructor(
     val bootstrapToken: String = "",
     val hubToken: String = "",
     val networkId: String = "",
-    val usePublicCaForOuterRelay: Boolean = false
+    val usePublicCaForOuterRelay: Boolean = false,
+    val snowId: String = "",
+    val heartbeatIntervalMs: Long = 20_000L
 ) {
     companion object {
         private const val TAG = "RelayClient"
@@ -65,26 +68,38 @@ class RelayClient @JvmOverloads constructor(
          * Prefers Ed25519 hubToken or rendezvous bootstrapToken over legacy static HMAC tickets.
          */
         @JvmStatic
+        @JvmOverloads
         fun buildHelloPayload(
             deviceId: String,
             groupId: String,
             ticket: String = "",
             bootstrapToken: String = "",
             hubToken: String = "",
-            networkId: String = ""
+            networkId: String = "",
+            snowId: String = ""
         ): JSONObject {
             return JSONObject().apply {
                 put("type", "hello")
-                val effectiveNetId = networkId.trim().ifEmpty { groupId.trim() }
+                val cleanNetId = networkId.trim().uppercase()
+                val cleanGroupId = groupId.trim()
+                val cleanSnowId = snowId.trim().uppercase()
                 when {
                     hubToken.isNotBlank() -> {
                         put("hub_token", hubToken.trim())
-                        if (effectiveNetId.isNotEmpty()) put("network_id", effectiveNetId)
+                        if (cleanNetId.isNotEmpty()) {
+                            put("network_id", cleanNetId)
+                        } else if (cleanGroupId.isNotEmpty() && !cleanGroupId.equals("default_group", ignoreCase = true)) {
+                            put("network_id", cleanGroupId)
+                        }
+                        if (cleanSnowId.isNotEmpty()) put("snow_id", cleanSnowId)
                         put("device_id", deviceId)
                     }
                     bootstrapToken.isNotBlank() -> {
                         put("bootstrap_token", bootstrapToken.trim())
-                        if (effectiveNetId.isNotEmpty()) put("network_id", effectiveNetId)
+                        if (cleanNetId.isNotEmpty()) {
+                            put("network_id", cleanNetId)
+                        }
+                        if (cleanSnowId.isNotEmpty()) put("snow_id", cleanSnowId)
                         put("device_id", deviceId)
                     }
                     else -> {
@@ -109,11 +124,22 @@ class RelayClient @JvmOverloads constructor(
         private set
 
     var requestDispatcher: (suspend (action: String, data: Map<String, Any?>?) -> Pair<Map<String, Any?>?, SnowError?>)? = null
+    var pairingRequestDispatcher: (suspend (action: String, data: Map<String, Any?>?, sourcePeerId: String) -> Pair<Map<String, Any?>?, SnowError?>)? = null
+    var standbyPairingAllowedProvider: (() -> Boolean)? = null
     var mediaFrameHandler: ((sourceId: String, meta: Map<String, Any?>, jpegBytes: ByteArray) -> Unit)? = null
     var onTunnelEstablished: (() -> Unit)? = null
     var onTunnelFailed: ((String) -> Unit)? = null
     var webSocketFactory: ((Request, WebSocketListener) -> WebSocket)? = null
     private val pendingRequests = ConcurrentHashMap<String, (SnowMessage) -> Unit>()
+
+    private data class StandbyPeerTunnel(
+        val peerId: String,
+        val tunnel: E2eRelayTunnel,
+        val unpinnedPairingOnly: Boolean,
+        val isServerRole: Boolean
+    )
+
+    private val standbyTunnels = ConcurrentHashMap<String, StandbyPeerTunnel>()
 
     fun isSessionAndTunnelVerified(): Boolean =
         _reachabilityState.value == ReachabilityState.ONLINE_RELAYED && _tunnelEstablished.value
@@ -122,6 +148,7 @@ class RelayClient @JvmOverloads constructor(
     private var shouldReconnect = false
     private var reconnectAttempts = 0
     private var reconnectJob: Job? = null
+    private var heartbeatJob: Job? = null
 
     val isServer: Boolean = !isClientMode
 
@@ -211,13 +238,85 @@ class RelayClient @JvmOverloads constructor(
         return sslContext
     }
 
+    private fun cancelHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
+    private fun startHeartbeat(ws: WebSocket) {
+        cancelHeartbeat()
+        val interval = heartbeatIntervalMs.coerceAtLeast(500L)
+        heartbeatJob = scope.launch {
+            while (isActive && webSocket === ws) {
+                delay(interval)
+                if (!isActive || webSocket !== ws) break
+                val sent = try {
+                    ws.send(
+                        JSONObject().apply {
+                            put("type", "ping")
+                            put("time", System.currentTimeMillis())
+                        }.toString()
+                    )
+                } catch (_: Exception) {
+                    false
+                }
+                if (!sent) break
+            }
+        }
+    }
+
+    private fun createStandbyTunnelSslContext(
+        pinnedFp: String?,
+        allowUnpinnedPairing: Boolean
+    ): SSLContext {
+        val trustManager: javax.net.ssl.X509TrustManager = when {
+            pinnedFp != null -> object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(
+                    chain: Array<out java.security.cert.X509Certificate>?,
+                    authType: String?
+                ) {
+                    verifyPinnedPeerChain(chain, pinnedFp)
+                }
+
+                override fun checkServerTrusted(
+                    chain: Array<out java.security.cert.X509Certificate>?,
+                    authType: String?
+                ) {
+                    verifyPinnedPeerChain(chain, pinnedFp)
+                }
+
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
+            }
+            allowUnpinnedPairing -> object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(
+                    chain: Array<out java.security.cert.X509Certificate>?,
+                    authType: String?
+                ) {}
+
+                override fun checkServerTrusted(
+                    chain: Array<out java.security.cert.X509Certificate>?,
+                    authType: String?
+                ) {}
+
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
+            }
+            else -> throw SecurityException("Peer is not pinned and standby pairing is inactive.")
+        }
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(keyManagers, arrayOf(trustManager), java.security.SecureRandom())
+        return sslContext
+    }
+
     fun connect() {
-        if (_reachabilityState.value == ReachabilityState.ONLINE_RELAYED && _tunnelEstablished.value) {
+        if (_reachabilityState.value == ReachabilityState.ONLINE_RELAYED &&
+            (_tunnelEstablished.value || targetPeerId.isBlank())
+        ) {
             return
         }
 
         shouldReconnect = true
         reconnectJob?.cancel()
+        cancelHeartbeat()
         _tunnelEstablished.value = false
         lastErrorMessage = null
 
@@ -226,17 +325,22 @@ class RelayClient @JvmOverloads constructor(
         } catch (_: Exception) {}
         webSocket = null
         tunnel = null
+        standbyTunnels.clear()
 
         _reachabilityState.value = ReachabilityState.CONNECTED_SESSION
 
         try {
-            val innerSslContext = createTunnelSslContext(isServer)
-            val expectedFp = resolveExpectedPeerFingerprint()
-            tunnel = E2eRelayTunnel(
-                sslContext = innerSslContext,
-                isServer = isServer,
-                expectedPeerFingerprint = expectedFp
-            )
+            tunnel = if (targetPeerId.isNotBlank()) {
+                val innerSslContext = createTunnelSslContext(isServer)
+                val expectedFp = resolveExpectedPeerFingerprint()
+                E2eRelayTunnel(
+                    sslContext = innerSslContext,
+                    isServer = isServer,
+                    expectedPeerFingerprint = expectedFp
+                )
+            } else {
+                null
+            }
 
             val req = Request.Builder()
                 .url(relayUrl)
@@ -258,6 +362,7 @@ class RelayClient @JvmOverloads constructor(
     fun disconnect() {
         shouldReconnect = false
         reconnectJob?.cancel()
+        cancelHeartbeat()
         _tunnelEstablished.value = false
         _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
         try {
@@ -265,6 +370,7 @@ class RelayClient @JvmOverloads constructor(
         } catch (_: Exception) {}
         webSocket = null
         tunnel = null
+        standbyTunnels.clear()
     }
 
     @Synchronized
@@ -298,10 +404,16 @@ class RelayClient @JvmOverloads constructor(
         return ok
     }
 
-    fun sendRelayMessage(message: SnowMessage): Boolean {
-        val tun = tunnel ?: return false
+    @JvmOverloads
+    fun sendRelayMessage(
+        message: SnowMessage,
+        targetOverride: String = targetPeerId,
+        tunnelOverride: E2eRelayTunnel? = null
+    ): Boolean {
+        val tun = tunnelOverride ?: tunnel ?: return false
         val ws = webSocket ?: return false
-        if (!tun.handshakeDone) return false
+        val cleanTarget = targetOverride.trim()
+        if (cleanTarget.isEmpty() || !tun.handshakeDone) return false
 
         return try {
             val plaintext = JsonSerialization.toJson(message).toByteArray(Charsets.UTF_8)
@@ -310,7 +422,7 @@ class RelayClient @JvmOverloads constructor(
 
             val frame = JSONObject().apply {
                 put("type", "relay_frame")
-                put("target", targetPeerId)
+                put("target", cleanTarget)
                 put("payload_b64", payloadB64)
             }
             ws.send(frame.toString())
@@ -356,7 +468,8 @@ class RelayClient @JvmOverloads constructor(
                 ticket = ticket,
                 bootstrapToken = bootstrapToken,
                 hubToken = hubToken,
-                networkId = networkId
+                networkId = networkId,
+                snowId = snowId
             )
             webSocket.send(hello.toString())
         }
@@ -371,9 +484,10 @@ class RelayClient @JvmOverloads constructor(
                             reconnectAttempts = 0
                             SafeLog.i(TAG, "Relay authenticated successfully as [$deviceId]")
                             _reachabilityState.value = ReachabilityState.ONLINE_RELAYED
+                            startHeartbeat(webSocket)
 
                             val tun = tunnel
-                            if (tun != null) {
+                            if (tun != null && targetPeerId.isNotBlank()) {
                                 if (isClientMode) {
                                     val (_, outBytes) = tun.driveHandshake()
                                     if (outBytes.isNotEmpty()) {
@@ -385,6 +499,7 @@ class RelayClient @JvmOverloads constructor(
                                 }
                             }
                         } else {
+                            cancelHeartbeat()
                             val err = data.optString("error").ifBlank { "Relay hello authentication failed" }
                             lastErrorMessage = err
                             SafeLog.w(TAG, "Relay hello authentication failed: $err")
@@ -394,6 +509,7 @@ class RelayClient @JvmOverloads constructor(
                             disconnect()
                         }
                     }
+                    "pong" -> Unit
                     "relay_frame" -> {
                         val source = data.optString("source")
                         val payloadB64 = data.optString("payload_b64")
@@ -422,6 +538,8 @@ class RelayClient @JvmOverloads constructor(
             val msg = t.message?.takeIf { it.isNotBlank() } ?: "Relay WebSocket failure"
             lastErrorMessage = msg
             SafeLog.w(TAG, "Relay WebSocket failure: $msg")
+            cancelHeartbeat()
+            standbyTunnels.clear()
             _tunnelEstablished.value = false
             _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
             onTunnelFailed?.invoke(msg)
@@ -430,6 +548,8 @@ class RelayClient @JvmOverloads constructor(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             SafeLog.i(TAG, "Relay WebSocket closed: code=$code, reason=$reason")
+            cancelHeartbeat()
+            standbyTunnels.clear()
             _tunnelEstablished.value = false
             _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
             if (code != 1000) {
@@ -441,13 +561,137 @@ class RelayClient @JvmOverloads constructor(
         }
     }
 
+    private fun handleDecryptedMediaBytes(source: String, decrypted: ByteArray) {
+        var sepIdx = -1
+        for (i in MEDIA_FRAME_MAGIC.size until decrypted.size) {
+            if (decrypted[i] == 0.toByte()) {
+                sepIdx = i
+                break
+            }
+        }
+        if (sepIdx > MEDIA_FRAME_MAGIC.size && sepIdx + 1 < decrypted.size) {
+            val headerStr = String(decrypted, MEDIA_FRAME_MAGIC.size, sepIdx - MEDIA_FRAME_MAGIC.size, Charsets.UTF_8)
+            val jpegBytes = decrypted.copyOfRange(sepIdx + 1, decrypted.size)
+            if (jpegBytes.size <= MAX_RELAY_MEDIA_FRAME_BYTES) {
+                val metaObj = JSONObject(headerStr)
+                val metaMap = mutableMapOf<String, Any?>()
+                val keys = metaObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    metaMap[k] = metaObj.opt(k)
+                }
+                mediaFrameHandler?.invoke(source, metaMap, jpegBytes)
+            }
+        }
+    }
+
+    private fun handleStandbyRelayBytes(ws: WebSocket, source: String, rawBytes: ByteArray) {
+        val cleanSource = source.trim()
+        if (cleanSource.isEmpty()) return
+
+        val pinnedFp = certPinStorage?.getPinnedFingerprintForDevice(cleanSource)
+            ?.replace(":", "")
+            ?.replace(" ", "")
+            ?.trim()
+            ?.uppercase()
+            ?.takeIf { it.length == 64 }
+        val allowStandby = standbyPairingAllowedProvider?.invoke() == true
+        if (pinnedFp == null && !allowStandby) {
+            SafeLog.w(TAG, "Ignoring relay bytes from unpinned peer [$cleanSource] while standby pairing inactive.")
+            return
+        }
+
+        if (rawBytes.contentEquals(TUNNEL_INIT_SIGNAL)) {
+            val entry = try {
+                StandbyPeerTunnel(
+                    peerId = cleanSource,
+                    tunnel = E2eRelayTunnel(
+                        sslContext = createStandbyTunnelSslContext(pinnedFp, allowUnpinnedPairing = allowStandby),
+                        isServer = false,
+                        expectedPeerFingerprint = pinnedFp
+                    ),
+                    unpinnedPairingOnly = (pinnedFp == null),
+                    isServerRole = false
+                )
+            } catch (e: Exception) {
+                SafeLog.w(TAG, "Failed opening standby client tunnel to [$cleanSource]: ${e.message}")
+                return
+            }
+            standbyTunnels[cleanSource] = entry
+            val (_, outBytes) = entry.tunnel.driveHandshake()
+            if (outBytes.isNotEmpty()) {
+                sendRelayFrame(ws, cleanSource, outBytes)
+            }
+            return
+        }
+
+        val entry = standbyTunnels.getOrPut(cleanSource) {
+            try {
+                StandbyPeerTunnel(
+                    peerId = cleanSource,
+                    tunnel = E2eRelayTunnel(
+                        sslContext = createStandbyTunnelSslContext(pinnedFp, allowUnpinnedPairing = allowStandby),
+                        isServer = true,
+                        expectedPeerFingerprint = pinnedFp
+                    ),
+                    unpinnedPairingOnly = (pinnedFp == null),
+                    isServerRole = true
+                )
+            } catch (e: Exception) {
+                SafeLog.w(TAG, "Failed opening standby server tunnel from [$cleanSource]: ${e.message}")
+                return
+            }
+        }
+
+        try {
+            entry.tunnel.feedNetworkData(rawBytes)
+            if (!entry.tunnel.handshakeDone) {
+                val (_, outBytes) = entry.tunnel.driveHandshake()
+                if (outBytes.isNotEmpty()) {
+                    sendRelayFrame(ws, cleanSource, outBytes)
+                }
+            }
+            if (entry.tunnel.handshakeDone) {
+                val decrypted = entry.tunnel.decryptApplicationData()
+                if (decrypted.isNotEmpty()) {
+                    if (decrypted.size > MEDIA_FRAME_MAGIC.size &&
+                        decrypted.copyOfRange(0, MEDIA_FRAME_MAGIC.size).contentEquals(MEDIA_FRAME_MAGIC)
+                    ) {
+                        if (entry.unpinnedPairingOnly) {
+                            SafeLog.w(TAG, "Blocked media frame on unpinned pairing-only tunnel from [$cleanSource].")
+                            return
+                        }
+                        handleDecryptedMediaBytes(cleanSource, decrypted)
+                        return
+                    }
+                    val rawJson = String(decrypted, Charsets.UTF_8)
+                    val message = JsonSerialization.fromJson(rawJson)
+                    handleDecryptedMessage(
+                        source = cleanSource,
+                        message = message,
+                        replyTunnel = entry.tunnel,
+                        unpinnedPairingOnly = entry.unpinnedPairingOnly
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "Standby E2E tunnel error for [$cleanSource]: ${e.message}")
+            standbyTunnels.remove(cleanSource)
+        }
+    }
+
     private fun handleIncomingRelayBytes(ws: WebSocket, source: String, rawBytes: ByteArray) {
+        val primaryTun = tunnel
+        if (primaryTun == null || targetPeerId.isBlank() || !source.equals(targetPeerId, ignoreCase = true)) {
+            handleStandbyRelayBytes(ws, source, rawBytes)
+            return
+        }
+
         // Check for out-of-band tunnel init signal
         if (rawBytes.contentEquals(TUNNEL_INIT_SIGNAL)) {
             if (isClientMode) {
-                val existing = tunnel
-                val tun = if (existing != null && existing.handshakeDone) {
-                    existing
+                val tun = if (primaryTun.handshakeDone) {
+                    primaryTun
                 } else {
                     E2eRelayTunnel(
                         createTunnelSslContext(isServerRole = false),
@@ -469,7 +713,7 @@ class RelayClient @JvmOverloads constructor(
             return
         }
 
-        val tun = tunnel ?: return
+        val tun = primaryTun
         try {
             val wasDone = tun.handshakeDone
             tun.feedNetworkData(rawBytes)
@@ -495,27 +739,7 @@ class RelayClient @JvmOverloads constructor(
                     if (decrypted.size > MEDIA_FRAME_MAGIC.size &&
                         decrypted.copyOfRange(0, MEDIA_FRAME_MAGIC.size).contentEquals(MEDIA_FRAME_MAGIC)
                     ) {
-                        var sepIdx = -1
-                        for (i in MEDIA_FRAME_MAGIC.size until decrypted.size) {
-                            if (decrypted[i] == 0.toByte()) {
-                                sepIdx = i
-                                break
-                            }
-                        }
-                        if (sepIdx > MEDIA_FRAME_MAGIC.size && sepIdx + 1 < decrypted.size) {
-                            val headerStr = String(decrypted, MEDIA_FRAME_MAGIC.size, sepIdx - MEDIA_FRAME_MAGIC.size, Charsets.UTF_8)
-                            val jpegBytes = decrypted.copyOfRange(sepIdx + 1, decrypted.size)
-                            if (jpegBytes.size <= MAX_RELAY_MEDIA_FRAME_BYTES) {
-                                val metaObj = JSONObject(headerStr)
-                                val metaMap = mutableMapOf<String, Any?>()
-                                val keys = metaObj.keys()
-                                while (keys.hasNext()) {
-                                    val k = keys.next()
-                                    metaMap[k] = metaObj.opt(k)
-                                }
-                                mediaFrameHandler?.invoke(source, metaMap, jpegBytes)
-                            }
-                        }
+                        handleDecryptedMediaBytes(source, decrypted)
                         return
                     }
                     val rawJson = String(decrypted, Charsets.UTF_8)
@@ -532,7 +756,28 @@ class RelayClient @JvmOverloads constructor(
         }
     }
 
-    private fun handleDecryptedMessage(source: String, message: SnowMessage) {
+    private fun handleDecryptedMessage(
+        source: String,
+        message: SnowMessage,
+        replyTunnel: E2eRelayTunnel? = null,
+        unpinnedPairingOnly: Boolean = false
+    ) {
+        val payloadMap = message.payload
+        val action = payloadMap?.get("action") as? String
+        if (unpinnedPairingOnly) {
+            if (message.type != MessageType.REQUEST || action != "pair_request") {
+                if (message.id.isNotBlank()) {
+                    val errReply = SnowMessage.createError(
+                        code = ErrorCode.UNAUTHORIZED,
+                        message = "Authentication required: complete pairing first.",
+                        correlationId = message.id
+                    )
+                    sendRelayMessage(errReply, targetOverride = source, tunnelOverride = replyTunnel)
+                }
+                return
+            }
+        }
+
         if (message.type == MessageType.RESPONSE || message.type == MessageType.ERROR) {
             val corrId = message.correlationId
             val cb = if (!corrId.isNullOrBlank()) pendingRequests.remove(corrId) else null
@@ -541,12 +786,39 @@ class RelayClient @JvmOverloads constructor(
                 return
             }
         }
-        val payloadMap = message.payload
-        val action = payloadMap?.get("action") as? String
+
         @Suppress("UNCHECKED_CAST")
         val data = payloadMap?.get("data") as? Map<String, Any?>
-        val dispatcher = requestDispatcher
+        val pairingDisp = pairingRequestDispatcher
+        if (action == "pair_request" && pairingDisp != null) {
+            scope.launch {
+                val (respPayload, error) = try {
+                    pairingDisp.invoke(action, data, source)
+                } catch (e: Exception) {
+                    Pair(null, SnowError(ErrorCode.INTERNAL_ERROR, "Error handling pairing request: ${e.message}"))
+                }
+                val replyMessage = if (error != null) {
+                    SnowMessage.createError(
+                        code = error.code,
+                        message = error.message,
+                        correlationId = message.id
+                    )
+                } else {
+                    val respData = mutableMapOf<String, Any?>("action" to action)
+                    if (respPayload != null) {
+                        respData["data"] = respPayload
+                    }
+                    SnowMessage.createResponse(
+                        correlationId = message.id,
+                        payload = respData
+                    )
+                }
+                sendRelayMessage(replyMessage, targetOverride = source, tunnelOverride = replyTunnel)
+            }
+            return
+        }
 
+        val dispatcher = requestDispatcher
         if (action != null && dispatcher != null) {
             scope.launch {
                 val (respPayload, error) = try {
@@ -571,7 +843,7 @@ class RelayClient @JvmOverloads constructor(
                         payload = respData
                     )
                 }
-                sendRelayMessage(replyMessage)
+                sendRelayMessage(replyMessage, targetOverride = source, tunnelOverride = replyTunnel)
             }
         }
     }

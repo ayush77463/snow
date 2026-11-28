@@ -333,32 +333,33 @@ class TestBatch4WebAndTray(unittest.TestCase):
 
     def test_web_server_camera_etag_304(self) -> None:
         from snow.web.server import SnowWebServer
-        from aiohttp import web
         from aiohttp.test_utils import make_mocked_request
 
-        server = SnowWebServer(host="127.0.0.1", port=8769, auto_open_browser=False)
-        self.assertIsNotNone(server.db_manager)
-
-        # Mock camera file
+        # Mock camera file and isolate DB/storage roots from real user directories
         with tempfile.TemporaryDirectory() as tmp_dir:
-            photo = Path(tmp_dir) / "android_photo_test.jpg"
-            photo.write_bytes(b"FAKE_JPEG_IMAGE_DATA_12345")
+            with patch.dict(os.environ, {"SNOW_DATA_DIR": tmp_dir}):
+                server = SnowWebServer(host="127.0.0.1", port=8769, auto_open_browser=False)
+                self.assertIsNotNone(server.db_manager)
 
-            with patch("snow.capabilities.windows.screenshot.DEFAULT_CAPTURES_DIR", Path(tmp_dir)):
-                req = make_mocked_request("GET", "/api/camera/latest")
-                resp = asyncio.run(server.handle_api_camera_latest(req))
-                self.assertEqual(resp.status, 200)
-                etag = resp.headers.get("ETag")
-                self.assertIsNotNone(etag)
+                photo = Path(tmp_dir) / "android_photo_test.jpg"
+                photo.write_bytes(b"FAKE_JPEG_IMAGE_DATA_12345")
 
-                # Request again with If-None-Match matching etag -> should return 304
-                req2 = make_mocked_request(
-                    "GET",
-                    "/api/camera/latest",
-                    headers={"If-None-Match": etag},
-                )
-                resp2 = asyncio.run(server.handle_api_camera_latest(req2))
-                self.assertEqual(resp2.status, 304)
+                with patch("snow.capabilities.windows.screenshot.DEFAULT_CAPTURES_DIR", Path(tmp_dir)), \
+                     patch.object(server, "_get_configured_transfer_dirs", return_value=(Path(tmp_dir), Path(tmp_dir))):
+                    req = make_mocked_request("GET", "/api/camera/latest")
+                    resp = asyncio.run(server.handle_api_camera_latest(req))
+                    self.assertEqual(resp.status, 200)
+                    etag = resp.headers.get("ETag")
+                    self.assertIsNotNone(etag)
+
+                    # Request again with If-None-Match matching etag -> should return 304
+                    req2 = make_mocked_request(
+                        "GET",
+                        "/api/camera/latest",
+                        headers={"If-None-Match": etag},
+                    )
+                    resp2 = asyncio.run(server.handle_api_camera_latest(req2))
+                    self.assertEqual(resp2.status, 304)
 
     def test_web_server_status_lan_and_usb_flags(self) -> None:
         from snow.web.server import SnowWebServer

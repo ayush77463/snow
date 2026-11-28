@@ -3132,14 +3132,15 @@
                 detail.textContent = `Remote relay access active via ${res.public_url}.`;
             }
         } else if (isEnabledConnecting) {
+            const errText = res?.last_error ? String(res.last_error).trim() : "";
             if (badge) {
-                badge.textContent = "Connecting";
+                badge.textContent = errText ? "Reconnecting" : "Connecting...";
                 badge.className = "chip chip-sm chip-amber";
             }
             if (detail) {
-                detail.textContent = res.public_url
-                    ? `Establishing Render Hub connection (${res.public_url})...`
-                    : "Establishing Render Hub connection...";
+                detail.textContent = errText
+                    ? `Retrying Render Hub connection (${errText})`
+                    : (res.public_url ? `Establishing Render Hub connection (${res.public_url})...` : "Establishing Render Hub connection...");
             }
         } else {
             if (badge) {
@@ -3147,8 +3148,9 @@
                 badge.className = "chip chip-sm chip-neutral";
             }
             if (detail) {
+                const errText = (isCoreOnline && res?.last_error) ? String(res.last_error).trim() : "";
                 detail.textContent = isCoreOnline
-                    ? "Off-network relay is stopped."
+                    ? (errText ? `Off-network relay offline (${errText})` : "Off-network relay is stopped.")
                     : "Core offline — Remote Access disabled.";
             }
         }
@@ -4367,6 +4369,10 @@
             await withButtonLoading(e.currentTarget, "Refreshing...", loadAuthorizedOAuthClients);
         });
 
+        document.getElementById("btn-revoke-all-oauth-clients")?.addEventListener("click", () => {
+            openOAuthRevokeAllConfirmModal();
+        });
+
         // Recovery Modals Openers
         document.getElementById("btn-recovery-open-export")?.addEventListener("click", () => {
             clearRevealedRecoveryKey();
@@ -4601,10 +4607,12 @@
         const container = document.getElementById("oauth-clients-list-container");
         const emptyState = document.getElementById("oauth-clients-empty-state");
         const badge = document.getElementById("oauth-clients-count-badge");
+        const btnRevokeAll = document.getElementById("btn-revoke-all-oauth-clients");
         const res = await apiRequest("/api/mcp/oauth/clients");
         const clients = (res && res.success && Array.isArray(res.clients)) ? res.clients : [];
 
         if (badge) badge.textContent = String(clients.length);
+        if (btnRevokeAll) btnRevokeAll.classList.toggle("d-none", clients.length === 0);
         if (!container) return;
         container.innerHTML = "";
         if (clients.length === 0) {
@@ -4658,6 +4666,7 @@
             apiRequest("/api/identity/device"),
         ]);
         const statusBadge = document.getElementById("mcp-tunnel-status");
+        const detailEl = document.getElementById("mcp-tunnel-detail");
         const chkTunnel = document.getElementById("chk-mcp-tunnel-toggle");
         const btnCopy = document.getElementById("btn-mcp-copy-url");
         const btnShowQr = document.getElementById("btn-mcp-tunnel-show-qr");
@@ -4682,6 +4691,8 @@
         const configuredRenderRoute = (statusOk ? statusRes.configured_render_url : "") || devIdRes?.permanent_mcp_url || "";
         const isPrefEnabled = Boolean(statusOk && statusRes.enabled === true);
         const isActive = Boolean(statusOk && statusRes.active === true);
+        const isReconnecting = Boolean(statusOk && statusRes.reconnecting === true);
+        const lastError = statusOk && statusRes.last_error ? String(statusRes.last_error).trim() : "";
         const rawPublic = statusOk ? (statusRes.mcp_endpoint || statusRes.public_url) : "";
         const activeEndpointPreview = (isActive && rawPublic)
             ? (statusRes.mcp_endpoint || `${String(statusRes.public_url).replace(/\/$/, "")}/mcp`)
@@ -4709,15 +4720,32 @@
                 statusBadge.textContent = "Active • 60 Tools Ready";
                 statusBadge.className = "chip chip-emerald";
             }
+            if (detailEl) {
+                detailEl.textContent = activeEndpointPreview
+                    ? `Connected via Render Hub (${activeEndpointPreview})`
+                    : "Connected to Render Hub.";
+            }
         } else if (isPrefEnabled) {
             if (statusBadge) {
-                statusBadge.textContent = statusRes?.last_error ? "Reconnecting" : "Starting...";
+                statusBadge.textContent = lastError
+                    ? "Reconnecting"
+                    : (isReconnecting ? "Connecting..." : "Starting...");
                 statusBadge.className = "chip chip-amber";
+            }
+            if (detailEl) {
+                detailEl.textContent = lastError
+                    ? `Retrying Render Hub connection (${lastError})`
+                    : (isReconnecting ? "Connecting to Render Hub..." : "Starting Remote AI Link...");
             }
         } else {
             if (statusBadge) {
                 statusBadge.textContent = "Off";
                 statusBadge.className = "chip chip-neutral";
+            }
+            if (detailEl) {
+                detailEl.textContent = lastError
+                    ? `Remote AI Link off (${lastError})`
+                    : "Remote AI Link is off.";
             }
         }
 
@@ -5006,11 +5034,21 @@
     let pendingOAuthRevokeClient = null;
 
     function openOAuthRevokeConfirmModal(clientId, clientName) {
-        pendingOAuthRevokeClient = { clientId, clientName };
+        pendingOAuthRevokeClient = { clientId, clientName, revokeAll: false };
         const modal = document.getElementById("oauth-revoke-modal");
         const msgEl = document.getElementById("oauth-revoke-message");
         if (msgEl) {
             msgEl.textContent = `Revoking ${clientName} (${clientId}) immediately invalidates all issued access tokens, refresh tokens, and token families.`;
+        }
+        modal?.classList.remove("d-none");
+    }
+
+    function openOAuthRevokeAllConfirmModal() {
+        pendingOAuthRevokeClient = { revokeAll: true };
+        const modal = document.getElementById("oauth-revoke-modal");
+        const msgEl = document.getElementById("oauth-revoke-message");
+        if (msgEl) {
+            msgEl.textContent = "Revoking ALL authorized AI clients immediately removes every client registration and invalidates all active OAuth access and refresh tokens.";
         }
         modal?.classList.remove("d-none");
     }
@@ -5047,21 +5085,27 @@
         document.getElementById("btn-close-oauth-revoke")?.addEventListener("click", closeOAuthRevoke);
         document.getElementById("btn-oauth-revoke-cancel")?.addEventListener("click", closeOAuthRevoke);
         document.getElementById("btn-oauth-revoke-confirm")?.addEventListener("click", async (e) => {
-            if (!pendingOAuthRevokeClient?.clientId) return;
+            if (!pendingOAuthRevokeClient) return;
             const target = pendingOAuthRevokeClient;
             await withButtonLoading(e.currentTarget, "Revoking...", async () => {
-                const res = await apiRequest("/api/mcp/oauth/clients/revoke", "POST", {
-                    client_id: target.clientId,
-                    confirm: true,
-                });
+                const res = target.revokeAll
+                    ? await apiRequest("/api/mcp/oauth/clients/revoke-all", "POST", { confirm: true })
+                    : await apiRequest("/api/mcp/oauth/clients/revoke", "POST", {
+                        client_id: target.clientId,
+                        confirm: true,
+                    });
                 closeOAuthRevoke();
                 if (res && res.success) {
-                    showNotificationToast(`Revoked OAuth client ${target.clientName}.`, "warning");
-                    await loadAuthorizedOAuthClients();
-                    await loadAiTunnelStatus();
+                    const msg = target.revokeAll
+                        ? `Revoked ${Number(res.revoked_count || 0)} OAuth client(s).`
+                        : `Revoked OAuth client ${target.clientName}.`;
+                    showNotificationToast(msg, "warning");
                 } else {
                     showNotificationToast(res?.error || "Failed revoking OAuth client", "error");
                 }
+                await loadAuthorizedOAuthClients();
+                await loadApprovals();
+                await loadAiTunnelStatus();
             });
         });
 

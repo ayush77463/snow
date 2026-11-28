@@ -5405,11 +5405,25 @@ class SnowWebServer:
             }
 
         # 3. Start public tunnel (transient network failures never clear remote_ai_link_enabled)
+        def _sync_tunnel_url(pub_url: Optional[str]) -> None:
+            if pub_url:
+                self._remote_ai_link_last_error = None
+            else:
+                st_now = self.tunnel_manager.get_status(port=self.gateway_port)
+                if st_now.get("last_error"):
+                    self._remote_ai_link_last_error = str(st_now["last_error"])
+            if self._mcp_gateway_instance:
+                self._mcp_gateway_instance.set_public_url(pub_url)
+
+        cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
+        db_mgr = getattr(self, "db_manager", None) or getattr(cap_eng, "db_manager", None)
         res = await self.tunnel_manager.start_tunnel(
             provider=resolved_provider,
             port=self.gateway_port,
             custom_url=custom_url,
             recovery_takeover=recovery_takeover,
+            db_manager=db_mgr,
+            on_url_changed=_sync_tunnel_url,
         )
 
         # 4. Synchronize live public URL into RemoteMcpGateway instance
@@ -5475,6 +5489,12 @@ class SnowWebServer:
         from snow.mcp.tunnel import is_remote_ai_link_enabled
 
         status = self.tunnel_manager.get_status()
+        is_enabled = is_remote_ai_link_enabled()
+        is_active = bool(status.get("active", False))
+        if is_active:
+            self._remote_ai_link_last_error = None
+            if self._mcp_gateway_instance and status.get("public_url"):
+                self._mcp_gateway_instance.set_public_url(status["public_url"])
         configured_render_url = ""
         legacy_network_url = ""
         device_snow_id = ""
@@ -5493,17 +5513,24 @@ class SnowWebServer:
             device_snow_id = dev_key.snow_id
             if hub_url and device_snow_id:
                 configured_render_url = f"{hub_url.rstrip('/')}/u/{device_snow_id}/mcp"
-            net_ident = load_or_create_network_key_identity()
-            if hub_url and net_ident and getattr(net_ident, "network_id", ""):
-                legacy_network_url = f"{hub_url.rstrip('/')}/u/{net_ident.network_id}/mcp"
+            key_dir = Path(os.getenv("SNOW_DATA_DIR").strip()) if (os.getenv("SNOW_DATA_DIR") or "").strip() else (Path.home() / ".snow")
+            if (key_dir / "network_key.json").is_file():
+                net_ident = load_or_create_network_key_identity(data_dir=key_dir)
+                if hub_url and net_ident and getattr(net_ident, "network_id", ""):
+                    legacy_network_url = f"{hub_url.rstrip('/')}/u/{net_ident.network_id}/mcp"
         except Exception as exc:
             logger.debug("Unable to resolve configured Render Hub route: %s", exc)
+        is_reconnecting = bool(status.get("reconnecting", False))
+        autostart_running = bool(
+            self._remote_ai_autostart_task is not None and not self._remote_ai_autostart_task.done()
+        )
         return web.json_response(
             {
                 "success": True,
                 **status,
-                "enabled": is_remote_ai_link_enabled(),
-                "last_error": None if status.get("active") else (self._remote_ai_link_last_error or status.get("last_error")),
+                "enabled": is_enabled,
+                "connecting": bool(is_enabled and not is_active and (is_reconnecting or autostart_running)),
+                "last_error": None if is_active else (status.get("last_error") or self._remote_ai_link_last_error),
                 "device_snow_id": device_snow_id,
                 "configured_render_url": configured_render_url,
                 "legacy_network_url": legacy_network_url,
@@ -5730,11 +5757,14 @@ class SnowWebServer:
         core_relay_url = str(core_cfg.get("relay_url") or "").strip()
 
         if core_enabled or core_connected:
+            is_connecting = bool(core_cfg.get("connecting", False) or (core_enabled and not core_connected))
             return web.json_response({
                 "success": True,
                 **tm_status,
                 "active": core_connected,
                 "enabled": core_enabled,
+                "connecting": is_connecting,
+                "last_error": None if core_connected else core_cfg.get("last_error"),
                 "provider": "render",
                 "public_url": core_relay_url or tm_status.get("public_url"),
                 "relay_url": core_relay_url,
@@ -5795,17 +5825,37 @@ class SnowWebServer:
         res = self._mcp_gateway_instance.reject_authorization(req_id)
         return web.json_response(res)
 
+    def _resolve_oauth_db_manager(self) -> Any:
+        """Resolve SQLite DatabaseManager reliably even when Remote MCP Gateway is stopped."""
+        from snow.security.db import DatabaseManager
+
+        cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
+        daemon_mgr = getattr(getattr(self, "bridge", None), "daemon_manager", None)
+        core_srv = getattr(daemon_mgr, "_core_server", None) or getattr(self.bridge, "core_server", None)
+        gateway = getattr(self, "_mcp_gateway_instance", None) or getattr(self, "remote_gateway", None)
+        gw_oauth = getattr(gateway, "oauth_server", None)
+        db_mgr = (
+            getattr(self, "db_manager", None)
+            or getattr(cap_eng, "db_manager", None)
+            or getattr(core_srv, "db_manager", None)
+            or getattr(gw_oauth, "db_manager", None)
+        )
+        if db_mgr is None:
+            db_mgr = DatabaseManager()
+            self.db_manager = db_mgr
+        return db_mgr
+
     async def _resolve_oauth_server_and_owner(self) -> tuple[Any, str]:
-        """Resolve local canonical device SNOW ID and backing OAuthServer instance."""
+        """Resolve local canonical device SNOW ID and backing OAuthServer / DatabaseManager."""
         from snow.mcp.oauth import OAuthServer
         from snow.security.identity import load_or_create_device_key_identity
 
-        cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
-        db_mgr = getattr(self, "db_manager", None) or getattr(cap_eng, "db_manager", None)
+        db_mgr = self._resolve_oauth_db_manager()
         gateway = getattr(self, "_mcp_gateway_instance", None) or getattr(self, "remote_gateway", None)
-        oauth_srv = getattr(gateway, "oauth_server", None)
-        if oauth_srv is None and db_mgr is not None:
-            oauth_srv = OAuthServer(db_manager=db_mgr)
+        gw_oauth = getattr(gateway, "oauth_server", None)
+        if gw_oauth is not None and getattr(gw_oauth, "db_manager", None) is None:
+            gw_oauth.db_manager = db_mgr
+        oauth_srv = gw_oauth or OAuthServer(db_manager=db_mgr)
         dev_key = load_or_create_device_key_identity()
         return oauth_srv, dev_key.snow_id.upper()
 
@@ -5827,7 +5877,10 @@ class SnowWebServer:
                 status=403,
             )
 
-        clients = oauth_srv.list_clients(owner_snow_id=local_snow_id) if oauth_srv is not None else []
+        db_mgr = self._resolve_oauth_db_manager()
+        clients = db_mgr.list_oauth_clients(owner_snow_id=local_snow_id) if db_mgr is not None else (
+            oauth_srv.list_clients(owner_snow_id=local_snow_id) if oauth_srv is not None else []
+        )
         gateway = getattr(self, "_mcp_gateway_instance", None) or getattr(self, "remote_gateway", None)
         return web.json_response({
             "success": True,
@@ -5854,6 +5907,9 @@ class SnowWebServer:
                 status=400,
             )
 
+        if body.get("revoke_all") is True:
+            return await self._revoke_all_oauth_clients_impl(body)
+
         client_id = str(body.get("client_id") or "").strip()
         if not client_id:
             return web.json_response({"success": False, "status": "MISSING_CLIENT_ID", "error": "Field 'client_id' is required."}, status=400)
@@ -5874,11 +5930,21 @@ class SnowWebServer:
                 status=403,
             )
 
-        if oauth_srv is None:
+        db_mgr = self._resolve_oauth_db_manager()
+        if db_mgr is None and oauth_srv is None:
             return web.json_response({"success": False, "status": "OAUTH_UNAVAILABLE", "error": "OAuth store is unavailable."}, status=503)
 
         try:
-            revoked = oauth_srv.revoke_client(client_id, owner_snow_id=local_snow_id)
+            revoked = db_mgr.revoke_oauth_client(client_id, owner_snow_id=local_snow_id) if db_mgr is not None else {
+                "found": False
+            }
+            if oauth_srv is not None:
+                if hasattr(oauth_srv, "_cimd_cache") and isinstance(oauth_srv._cimd_cache, dict):
+                    oauth_srv._cimd_cache.pop(client_id, None)
+                if getattr(oauth_srv, "db_manager", None) is not db_mgr:
+                    gw_rev = oauth_srv.revoke_client(client_id, owner_snow_id=local_snow_id)
+                    if gw_rev.get("found") and not revoked.get("found"):
+                        revoked = gw_rev
         except PermissionError as pex:
             return web.json_response({"success": False, "status": "FORBIDDEN", "error": str(pex)}, status=403)
         except ValueError as vex:
@@ -5896,6 +5962,71 @@ class SnowWebServer:
             "device_snow_id": local_snow_id,
             **revoked,
         })
+
+    async def _revoke_all_oauth_clients_impl(self, body: dict[str, Any]) -> web.Response:
+        try:
+            oauth_srv, local_snow_id = await self._resolve_oauth_server_and_owner()
+        except Exception as exc:
+            return web.json_response({"success": False, "status": "IDENTITY_ERROR", "error": str(exc)}, status=409)
+
+        req_owner = str(body.get("device_snow_id") or "").strip().upper()
+        if req_owner and req_owner != local_snow_id:
+            return web.json_response(
+                {
+                    "success": False,
+                    "status": "FORBIDDEN",
+                    "error": f"Device identity mismatch: '{req_owner}' is not authorized to revoke '{local_snow_id}' clients.",
+                },
+                status=403,
+            )
+
+        db_mgr = self._resolve_oauth_db_manager()
+        clients = db_mgr.list_oauth_clients(owner_snow_id=local_snow_id) if db_mgr is not None else []
+        revoked_count = 0
+        tokens_revoked = 0
+        for item in clients:
+            cid = str(item.get("client_id") or "").strip()
+            if not cid:
+                continue
+            try:
+                res = db_mgr.revoke_oauth_client(cid, owner_snow_id=local_snow_id)
+                if res.get("found"):
+                    revoked_count += 1
+                    tokens_revoked += int(res.get("tokens_revoked") or 0)
+            except Exception:
+                pass
+        if oauth_srv is not None:
+            if hasattr(oauth_srv, "_cimd_cache") and isinstance(oauth_srv._cimd_cache, dict):
+                oauth_srv._cimd_cache.clear()
+            if getattr(oauth_srv, "db_manager", None) is not db_mgr and hasattr(oauth_srv, "revoke_all_on_recovery"):
+                try:
+                    oauth_srv.revoke_all_on_recovery()
+                except Exception:
+                    pass
+        return web.json_response({
+            "success": True,
+            "status": "ALL_CLIENTS_REVOKED",
+            "device_snow_id": local_snow_id,
+            "revoked_count": revoked_count,
+            "tokens_revoked": tokens_revoked,
+        })
+
+    async def handle_api_mcp_oauth_clients_revoke_all(self, request: web.Request) -> web.Response:
+        """Revoke all authorized OAuth 2.1 clients and invalidate all active tokens."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            return web.json_response(
+                {
+                    "success": False,
+                    "status": "CONFIRMATION_REQUIRED",
+                    "error": "Explicit owner confirmation (confirm=true) is required to revoke all AI clients.",
+                },
+                status=400,
+            )
+        return await self._revoke_all_oauth_clients_impl(body)
 
     # =========================================================================
     # Additional Native Capability Endpoints (Phase 4 Stage 4B)
@@ -6465,6 +6596,10 @@ class SnowWebServer:
         app.router.add_post("/api/mcp/oauth/reject", self.handle_api_mcp_oauth_reject)
         app.router.add_get("/api/mcp/oauth/clients", self.handle_api_mcp_oauth_clients)
         app.router.add_post("/api/mcp/oauth/clients/revoke", self.handle_api_mcp_oauth_clients_revoke)
+        app.router.add_post("/api/mcp/oauth/clients/revoke-all", self.handle_api_mcp_oauth_clients_revoke_all)
+        app.router.add_get("/api/oauth/clients", self.handle_api_mcp_oauth_clients)
+        app.router.add_post("/api/oauth/clients/revoke", self.handle_api_mcp_oauth_clients_revoke)
+        app.router.add_post("/api/oauth/clients/revoke-all", self.handle_api_mcp_oauth_clients_revoke_all)
 
         # Relay Tunnel Management (Phase 4 Stage 4A)
         app.router.add_post("/api/relay/tunnel/start", self.handle_api_relay_tunnel_start)

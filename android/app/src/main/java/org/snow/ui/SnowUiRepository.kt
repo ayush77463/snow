@@ -1412,6 +1412,22 @@ class SnowUiRepository private constructor(private val appContext: Context) {
 
     init {
         pairingFlow.localNetworkIdProvider = { getEffectiveNetworkId() }
+        pairingFlow.localSnowIdProvider = {
+            _permanentDeviceSnowId.value.takeIf { it.isNotBlank() }
+                ?: runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull()
+        }
+        pairingFlow.localPeerHostFingerprintProvider = {
+            _peerHostState.value.certFingerprint.takeIf { it.isNotBlank() && it != "--" }
+                ?: runCatching {
+                    org.snow.security.AndroidSelfSignedCertGenerator.loadOrCreate(
+                        activePeerHostCertStorage
+                    ).fingerprint
+                }.getOrNull()
+        }
+        pairingFlow.localTransferPortProvider = {
+            serviceRef?.peerHostManager?.activeMediaPort?.takeIf { it in 1..65535 }
+                ?: org.snow.network.AndroidPeerHostManager.DEFAULT_MEDIA_PORT
+        }
         loadSavedDevices()
         refreshPhoneTelemetry()
         refreshPermanentIdentityState()
@@ -1476,6 +1492,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         val existingTok = activeTokenStorage.getTokenForDevice(cleanId)
         if (existingTok.isNullOrBlank() && !event.authToken.isNullOrBlank()) {
             activeTokenStorage.saveTokenForDevice(cleanId, event.authToken)
+        }
+        val cleanPeerFp = event.peerCertFingerprint?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase()
+        if (cleanPeerFp != null && cleanPeerFp.length == 64 && cleanPeerFp.all { it in '0'..'9' || it in 'A'..'F' }) {
+            if (activeCertPinStorage.getPinnedFingerprintForDevice(cleanId) == null) {
+                activeCertPinStorage.pinFingerprintForDevice(cleanId, cleanPeerFp)
+            }
         }
         val isPhone = event.peerDeviceType.equals("android", ignoreCase = true) ||
             event.peerDeviceType.equals("phone", ignoreCase = true)
@@ -5679,8 +5701,26 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 "device_id" to identity.deviceId,
                 "device_name" to identity.deviceName,
                 "device_type" to "android",
+                "transfer_port" to (
+                    serviceRef?.peerHostManager?.activeMediaPort?.takeIf { it in 1..65535 }
+                        ?: org.snow.network.AndroidPeerHostManager.DEFAULT_MEDIA_PORT
+                    ),
                 "manifest" to org.snow.network.DeviceNode.buildAndroidManifest(appContext).toMap()
             )
+            (_permanentDeviceSnowId.value.takeIf { it.isNotBlank() }
+                ?: runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull())?.let { localSnow ->
+                pairReqData["snow_id"] = localSnow
+            }
+            val localFp = _peerHostState.value.certFingerprint
+                .takeIf { it.isNotBlank() && it != "--" }
+                ?: runCatching {
+                    org.snow.security.AndroidSelfSignedCertGenerator.loadOrCreate(activePeerHostCertStorage).fingerprint
+                }.getOrNull()
+            localFp?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase()
+                ?.takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'A'..'F' } }
+                ?.let { cleanFp ->
+                    pairReqData["cert_fingerprint"] = cleanFp
+                }
             if (!handshakeToken.isNullOrBlank()) {
                 pairReqData["handshake_token"] = handshakeToken.trim()
             } else if (!pin.isNullOrBlank()) {

@@ -25,7 +25,9 @@ import hashlib
 import ipaddress
 import json
 import os
+from pathlib import Path
 import secrets
+import shutil
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -34,6 +36,7 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase
 
 from snow.security.context import ExecutionPrincipal
+from snow.security.db import DatabaseManager
 from snow.mcp.bridge import SnowMcpBridge
 from snow.mcp.expose import ExposeManager
 from snow.mcp.oauth import (
@@ -54,8 +57,13 @@ class TestPhase28BCimdAndSsrf(unittest.TestCase):
     """Unit tests for CIMD resolution, SSRF defense, and DNS rebinding prevention."""
 
     def setUp(self):
-        self.server = OAuthServer()
+        self.temp_dir = tempfile.mkdtemp(prefix="snow_test_28b_cimd_")
+        self.db_manager = DatabaseManager(db_path=Path(self.temp_dir) / "cimd.db")
+        self.server = OAuthServer(db_manager=self.db_manager)
         self.server._cimd_cache.clear()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_ssrf_ip_restriction_ipv4(self):
         """Verify strict rejection of private, loopback, and metadata IPv4 addresses."""
@@ -181,8 +189,18 @@ class TestPhase28BCimdAndSsrf(unittest.TestCase):
 class TestPhase28BRemoteMcpGateway(AioHTTPTestCase):
     """Integration test suite for Phase 28B Public Remote MCP Gateway."""
 
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.mkdtemp(prefix="snow_test_28b_gw_")
+        self.db_manager = DatabaseManager(db_path=Path(self.temp_dir) / "gateway.db")
+        super().setUp()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
     async def get_application(self) -> web.Application:
         self.mock_bridge = AsyncMock(spec=SnowMcpBridge)
+        self.mock_bridge.capability_engine = MagicMock(db_manager=self.db_manager)
         self.mock_bridge.windows_system_info = AsyncMock(return_value={
             "success": True,
             "status": "SUCCESS",

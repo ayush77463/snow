@@ -12,6 +12,7 @@ CRITICAL ARCHITECTURAL DIRECTIVES:
 """
 
 from contextlib import contextmanager
+import ast
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -20,6 +21,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
@@ -38,6 +40,73 @@ VALID_TRUST_TIERS = ("owner", "peer")
 VALID_CONNECTION_MODES = ("auto", "local_only", "remote_only")
 VALID_DEVICE_RELATIONSHIPS = ("member", "external_network")
 VALID_MERGE_STATUSES = ("PENDING", "COMMITTED", "REJECTED", "EXPIRED", "ROLLED_BACK")
+
+_TUPLE_ADDR_RE = re.compile(r"^\(\s*['\"]?([^'\",)]+)['\"]?\s*(?:,\s*(\d+)(?:\s*,\s*[^)]*)?)?\)$")
+
+
+def parse_host_and_port(addr: Any, default_port: int = 8765) -> tuple[str, int]:
+    """Parse remote address from tuple, list, tuple-string, or IPv6/host:port into (host, port)."""
+    if not addr:
+        return ("127.0.0.1", default_port)
+    if isinstance(addr, (tuple, list)):
+        if len(addr) > 0:
+            host_raw = addr[0]
+            port = (
+                int(addr[1])
+                if len(addr) > 1 and isinstance(addr[1], (int, str)) and str(addr[1]).isdigit()
+                else default_port
+            )
+            host, parsed_port = parse_host_and_port(host_raw, port) if isinstance(host_raw, (tuple, list)) or (
+                isinstance(host_raw, str) and host_raw.strip().startswith("(")
+            ) else (str(host_raw or "").strip(), port)
+            return (host or "127.0.0.1", parsed_port)
+        return ("127.0.0.1", default_port)
+    if isinstance(addr, str):
+        addr_str = addr.strip()
+        if not addr_str or addr_str.lower() in ("none", "null"):
+            return ("127.0.0.1", default_port)
+        if addr_str.startswith("(") and addr_str.endswith(")"):
+            try:
+                evaluated = ast.literal_eval(addr_str)
+                if isinstance(evaluated, (tuple, list)):
+                    return parse_host_and_port(evaluated, default_port)
+            except Exception:
+                pass
+            m = _TUPLE_ADDR_RE.match(addr_str)
+            if m:
+                host_part = m.group(1).strip().strip("'\"")
+                port_part = int(m.group(2)) if m.group(2) and m.group(2).isdigit() else default_port
+                return (host_part or "127.0.0.1", port_part)
+        if addr_str.startswith("[") and "]" in addr_str:
+            host_part, _, rest = addr_str[1:].partition("]")
+            port = int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else default_port
+            return (host_part.strip(), port)
+        if ":" in addr_str and addr_str.count(":") == 1:
+            h, _, p = addr_str.partition(":")
+            if p.isdigit():
+                return (h.strip(), int(p))
+            return (h.strip(), default_port)
+        return (addr_str.strip("'\""), default_port)
+    return ("127.0.0.1", default_port)
+
+
+def normalize_host_address(raw_host: Any) -> Optional[str]:
+    """Normalize a host value so Python tuple strings are never persisted into SQLite."""
+    if raw_host is None:
+        return None
+    if isinstance(raw_host, str):
+        cleaned_raw = raw_host.strip()
+        if not cleaned_raw or cleaned_raw.lower() in ("none", "null"):
+            return None
+        if not (cleaned_raw.startswith("(") and cleaned_raw.endswith(")")) and not cleaned_raw.startswith("["):
+            if ":" in cleaned_raw and cleaned_raw.count(":") == 1:
+                host_only, _, port_only = cleaned_raw.partition(":")
+                if port_only.isdigit() and host_only.strip():
+                    return host_only.strip()
+            return cleaned_raw.strip("'\"")
+    host, _ = parse_host_and_port(raw_host)
+    clean = (host or "").strip().strip("'\"")
+    return clean or None
 
 
 def current_utc_timestamp() -> str:
@@ -673,10 +742,41 @@ class DatabaseManager:
                         conn.execute("DELETE FROM network_identity;")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
+            # Always sanitize any legacy tuple-formatted last_known_host rows on startup
+            self._sanitize_paired_device_hosts(conn)
+
+    @staticmethod
+    def _sanitize_paired_device_hosts(conn: sqlite3.Connection) -> int:
+        """Normalize any tuple-formatted last_known_host strings persisted in paired_devices."""
+        fixed = 0
+        try:
+            rows = conn.execute(
+                "SELECT device_id, last_known_host FROM paired_devices WHERE last_known_host IS NOT NULL;"
+            ).fetchall()
+            for row in rows:
+                raw_host = row["last_known_host"]
+                if not isinstance(raw_host, str):
+                    continue
+                stripped = raw_host.strip()
+                if stripped.startswith("(") or "'" in stripped or '"' in stripped or (
+                    ":" in stripped and stripped.count(":") == 1 and stripped.partition(":")[2].isdigit()
+                ):
+                    clean_host = normalize_host_address(raw_host)
+                    if clean_host != raw_host:
+                        conn.execute(
+                            "UPDATE paired_devices SET last_known_host = ? WHERE device_id = ?;",
+                            (clean_host, row["device_id"]),
+                        )
+                        fixed += 1
+        except Exception as exc:
+            logger.debug("Non-fatal paired_devices host sanitization warning: %s", exc)
+        return fixed
+
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> PairedDeviceRecord:
         """Convert a database row into an immutable PairedDeviceRecord."""
         keys = row.keys()
+        raw_host = row["last_known_host"] if "last_known_host" in keys else None
         return PairedDeviceRecord(
             device_id=row["device_id"],
             device_name=row["device_name"],
@@ -686,7 +786,7 @@ class DatabaseManager:
             trust_tier=row["trust_tier"] if "trust_tier" in keys else "peer",
             platform=row["platform"] if "platform" in keys else "android",
             reachability_profile=row["reachability_profile"] if "reachability_profile" in keys else "ACTIVE_SESSION_PEER",
-            last_known_host=row["last_known_host"] if "last_known_host" in keys else None,
+            last_known_host=normalize_host_address(raw_host),
             last_known_port=row["last_known_port"] if "last_known_port" in keys else 8765,
             capabilities_json=row["capabilities_json"] if "capabilities_json" in keys else "{}",
             role=row["role"] if "role" in keys else "member",
@@ -763,6 +863,7 @@ class DatabaseManager:
         now = current_utc_timestamp()
         p_time = pairing_timestamp or now
         ls_time = last_seen_timestamp or now
+        clean_last_known_host = normalize_host_address(last_known_host)
 
         query = """
             INSERT INTO paired_devices (
@@ -783,7 +884,7 @@ class DatabaseManager:
                     trust_tier,
                     platform,
                     reachability_profile,
-                    last_known_host,
+                    clean_last_known_host,
                     last_known_port,
                     capabilities_json,
                     connection_mode,
@@ -804,7 +905,7 @@ class DatabaseManager:
             trust_tier=trust_tier,
             platform=platform,
             reachability_profile=reachability_profile,
-            last_known_host=last_known_host,
+            last_known_host=clean_last_known_host,
             last_known_port=last_known_port,
             capabilities_json=capabilities_json,
             connection_mode=connection_mode,
@@ -870,12 +971,42 @@ class DatabaseManager:
         """Alias for list_paired_devices."""
         return self.list_paired_devices()
 
-    def update_device_endpoint(self, device_id: str, host: str, port: int) -> bool:
-        """Update last known host and port for a paired device."""
+    def update_device_endpoint(self, device_id: str, host: Any, port: int) -> bool:
+        """Update last known host and port for a paired device, normalizing tuple formats."""
+        clean_host = normalize_host_address(host)
+        if not clean_host:
+            return False
         now = current_utc_timestamp()
         query = "UPDATE paired_devices SET last_known_host = ?, last_known_port = ?, last_seen_timestamp = ? WHERE device_id = ?;"
         with self._get_connection() as conn:
-            cursor = conn.execute(query, (host, port, now, device_id))
+            cursor = conn.execute(query, (clean_host, port, now, device_id))
+            return cursor.rowcount > 0
+
+    def update_device_identity_metadata(
+        self,
+        device_id: str,
+        device_name: Optional[str] = None,
+        platform: Optional[str] = None,
+    ) -> bool:
+        """Update non-empty friendly device_name and/or platform for a paired device."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if device_name and str(device_name).strip():
+            updates.append("device_name = ?")
+            params.append(str(device_name).strip())
+        if platform and str(platform).strip():
+            updates.append("platform = ?")
+            params.append(str(platform).strip().lower())
+        if not updates:
+            return False
+        updates.append("last_seen_timestamp = ?")
+        params.append(current_utc_timestamp())
+        params.append(device_id)
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                f"UPDATE paired_devices SET {', '.join(updates)} WHERE device_id = ?;",
+                params,
+            )
             return cursor.rowcount > 0
 
     def update_device_manifest(self, device_id: str, capabilities_json: str) -> bool:

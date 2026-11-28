@@ -73,7 +73,8 @@ class AndroidMcpRelayForwarder(
         .build(),
     private val webSocketFactory: ((Request, WebSocketListener) -> WebSocket)? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val onStateChanged: ((RelayMcpForwarderState) -> Unit)? = null
+    private val onStateChanged: ((RelayMcpForwarderState) -> Unit)? = null,
+    private val heartbeatIntervalMs: Long = 20_000L
 ) {
     companion object {
         private const val TAG = "AndroidMcpRelayFwd"
@@ -99,6 +100,9 @@ class AndroidMcpRelayForwarder(
 
     @Volatile
     private var reconnectJob: Job? = null
+
+    @Volatile
+    private var heartbeatJob: Job? = null
 
     @Volatile
     private var reconnectAttempts = 0
@@ -159,6 +163,35 @@ class AndroidMcpRelayForwarder(
         }
     }
 
+    private fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
+    private fun startHeartbeatLoop(ws: WebSocket, gen: Long) {
+        stopHeartbeat()
+        val interval = heartbeatIntervalMs.coerceAtLeast(500L)
+        heartbeatJob = scope.launch {
+            while (isActive && !manuallyStopped.get() && gen == generationCounter.get()) {
+                delay(interval)
+                if (!isActive || manuallyStopped.get() || gen != generationCounter.get()) break
+                val alive = synchronized(lock) { activeWebSocket === ws && isConnected }
+                if (!alive) break
+                val sent = try {
+                    ws.send(
+                        JSONObject().apply {
+                            put("type", "ping")
+                            put("time", System.currentTimeMillis())
+                        }.toString()
+                    )
+                } catch (_: Exception) {
+                    false
+                }
+                if (!sent) break
+            }
+        }
+    }
+
     fun stop() {
         val wsToClose: WebSocket?
         synchronized(lock) {
@@ -166,6 +199,7 @@ class AndroidMcpRelayForwarder(
             generationCounter.incrementAndGet()
             isConnecting = false
             isConnected = false
+            stopHeartbeat()
             reconnectJob?.cancel()
             reconnectJob = null
             connectJob?.cancel()
@@ -278,6 +312,7 @@ class AndroidMcpRelayForwarder(
                     "ping" -> {
                         webSocket.send(JSONObject().put("type", "pong").toString())
                     }
+                    "pong" -> Unit
                     "mcp_http_request" -> {
                         scope.launch {
                             handleHttpForwardEnvelope(webSocket, gen, obj, devKey.snowId)
@@ -348,6 +383,7 @@ class AndroidMcpRelayForwarder(
             isConnected = true
             reconnectAttempts = 0
         }
+        startHeartbeatLoop(ws, gen)
 
         val endpointUrl = "$cleanHub/u/${devKey.snowId}/mcp"
         SafeLog.i(TAG, "Android Native MCP tunnel connected at $endpointUrl (gen=$gen)")
@@ -521,6 +557,7 @@ class AndroidMcpRelayForwarder(
             activeWebSocket = null
             isConnecting = false
             isConnected = false
+            stopHeartbeat()
             shouldRetry = !manuallyStopped.get() && autoReconnect && enabledProvider() && code != 4003
         }
         val errText = if (code == 1000) null else "Hub tunnel closed (code=$code): $reason"
@@ -543,6 +580,7 @@ class AndroidMcpRelayForwarder(
         synchronized(lock) {
             isConnecting = false
             isConnected = false
+            stopHeartbeat()
         }
         SafeLog.w(TAG, "Android MCP forwarder attempt failed: $errorMessage")
         emitState(

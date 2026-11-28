@@ -294,35 +294,40 @@ def ensure_tls_certificate(
     cert_path: Path,
     key_path: Path,
     active_ips: Optional[List[str]] = None,
-    regenerate_if_ip_missing: bool = True,
+    regenerate_if_ip_missing: bool = False,
 ) -> CertificateInfo:
     """Ensure a valid TLS certificate and matching private key exist.
 
-    If either file does not exist, generates a fresh certificate and key.
-    If both exist, loads and validates them.
-    If regenerate_if_ip_missing is True and any active IP is missing from SAN,
-    rotates the certificate. Otherwise, logs an explicit warning.
+    If either file does not exist, is corrupt/mismatched, or expires within 30 days
+    (based on ``not_valid_after_utc``), generates a fresh certificate and key.
+    Otherwise preserves the existing certificate and key (and pinned SHA-256
+    fingerprint) across DHCP / hotspot IP changes so paired peers never lose trust.
     """
     if cert_path.exists() and key_path.exists():
         try:
             info = load_certificate_info(cert_path, key_path)
-            # Check if active IPs are covered in SAN
+            expires_at = info.not_valid_after
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= datetime.now(timezone.utc) + timedelta(days=30):
+                logger.warning(
+                    "TLS certificate at %s is expired or within 30 days of expiration (%s). Regenerating certificate...",
+                    cert_path,
+                    expires_at.isoformat(),
+                )
+                return generate_self_signed_cert(cert_path, key_path, active_ips=active_ips)
+
+            # Never rotate valid, non-expired certificates just because local IPs changed:
+            # paired peers authenticate via pinned SHA-256 fingerprint, not IP SANs.
             if active_ips:
                 missing_ips = [ip for ip in active_ips if ip not in info.san_entries]
                 if missing_ips:
-                    if regenerate_if_ip_missing:
-                        logger.warning(
-                            "Certificate SAN missing active IP(s) %s. Regenerating certificate...",
-                            missing_ips,
-                        )
-                        return generate_self_signed_cert(cert_path, key_path, active_ips=active_ips)
-                    else:
-                        logger.warning(
-                            "Active IP(s) %s not present in existing certificate SAN entries (%s). "
-                            "Clients connecting to these IPs may encounter hostname verification errors.",
-                            missing_ips,
-                            info.san_entries,
-                        )
+                    logger.debug(
+                        "Preserving valid TLS certificate %s (fingerprint=%s) across IP change; uncached IPs=%s",
+                        cert_path,
+                        info.fingerprint_sha256,
+                        missing_ips,
+                    )
             return info
         except Exception as exc:
             logger.error("Failed to load existing TLS certificate: %s. Re-generating...", exc)

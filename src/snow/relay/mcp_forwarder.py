@@ -12,7 +12,7 @@ import asyncio
 import base64
 import logging
 import random
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import aiohttp
 
@@ -50,9 +50,10 @@ class RelayMcpForwarder:
         lan_endpoints: Optional[list[str]] = None,
         device_name: str = "",
         auto_reconnect: bool = False,
-        reconnect_base_delay: float = 1.0,
+        reconnect_base_delay: float = 2.0,
         reconnect_max_delay: float = 30.0,
         recovery_takeover: bool = False,
+        on_status_change: Optional[Callable[[bool, Optional[str]], Any]] = None,
     ) -> None:
         self.relay_ws_url = relay_ws_url
         self.device_key_identity = device_key_identity
@@ -71,6 +72,7 @@ class RelayMcpForwarder:
         self.reconnect_base_delay = max(0.05, float(reconnect_base_delay))
         self.reconnect_max_delay = max(self.reconnect_base_delay, float(reconnect_max_delay))
         self.recovery_takeover = bool(recovery_takeover)
+        self.on_status_change = on_status_change
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -91,6 +93,25 @@ class RelayMcpForwarder:
         self.is_primary: bool = False
         self.primary_device_id: Optional[str] = None
         self.last_error: Optional[str] = None
+
+    @property
+    def is_reconnecting(self) -> bool:
+        """Return True while background reconnect loop is actively pending."""
+        return bool(
+            self.auto_reconnect
+            and not self._manual_stopped
+            and not self.is_connected
+            and self._reconnect_task is not None
+            and not self._reconnect_task.done()
+        )
+
+    def _emit_status_change(self, connected: bool, err: Optional[str]) -> None:
+        cb = getattr(self, "on_status_change", None)
+        if cb is not None:
+            try:
+                cb(connected, err)
+            except Exception:
+                pass
 
     @staticmethod
     def _derive_http_url(ws_url: str) -> str:
@@ -225,6 +246,7 @@ class RelayMcpForwarder:
                     hello_payload["recovery_takeover"] = True
                 if self.network_id:
                     hello_payload["network_id"] = self.network_id
+                    hello_payload["register_network_coordinator"] = True
             elif self.network_key_identity is not None and not self.ticket:
                 ok_hub, token, err_hub = await self._authenticate_with_hub(timeout)
                 if not ok_hub:
@@ -268,12 +290,22 @@ class RelayMcpForwarder:
             self.last_error = None
             self._loop_task = asyncio.create_task(self._serve_loop(), name=f"snow_relay_mcp_forwarder_{self.snow_id}")
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name=f"snow_relay_mcp_heartbeat_{self.snow_id}")
+            self._emit_status_change(True, None)
             return True, ""
         except Exception as exc:
             err = f"Failed connecting to relay: {exc}"
             self.last_error = err
             await self._cleanup_connection_unlocked()
+            self._emit_status_change(False, err)
             return False, err
+
+    def _schedule_reconnect_unlocked(self) -> None:
+        if self.auto_reconnect and not self._manual_stopped:
+            if self._reconnect_task is None or self._reconnect_task.done():
+                self._reconnect_task = asyncio.create_task(
+                    self._reconnect_loop(),
+                    name=f"snow_relay_mcp_reconnect_{self.snow_id}",
+                )
 
     async def start(self, timeout: float = 10.0) -> tuple[bool, str]:
         """Connect to the relay WebSocket and complete hello registration."""
@@ -284,7 +316,11 @@ class RelayMcpForwarder:
             if self._reconnect_task and not self._reconnect_task.done():
                 self._reconnect_task.cancel()
                 self._reconnect_task = None
-            return await self._connect_once(timeout=timeout)
+            ok, err = await self._connect_once(timeout=timeout)
+            if not ok:
+                self._emit_status_change(False, err)
+                self._schedule_reconnect_unlocked()
+            return ok, err
 
     async def _cleanup_connection_unlocked(self) -> None:
         self._running = False
@@ -319,11 +355,22 @@ class RelayMcpForwarder:
         self._session = None
 
     async def _reconnect_loop(self) -> None:
+        schedule = (
+            [2.0, 5.0, 10.0, 20.0, 30.0]
+            if self.reconnect_base_delay >= 1.5
+            else []
+        )
+        attempt = 0
         delay = self.reconnect_base_delay
         try:
             while not self._manual_stopped and self.auto_reconnect:
-                jitter = random.uniform(0.0, min(0.5, delay * 0.25))
-                await asyncio.sleep(delay + jitter)
+                wait_base = (
+                    schedule[min(attempt, len(schedule) - 1)]
+                    if schedule
+                    else min(self.reconnect_max_delay, delay)
+                )
+                jitter = random.uniform(0.0, min(0.5, wait_base * 0.25))
+                await asyncio.sleep(wait_base + jitter)
                 if self._manual_stopped or not self.auto_reconnect:
                     break
                 async with self._ensure_lock():
@@ -332,6 +379,7 @@ class RelayMcpForwarder:
                     ok, _ = await self._connect_once(timeout=10.0)
                     if ok:
                         break
+                attempt += 1
                 delay = min(self.reconnect_max_delay, delay * 2.0)
         except asyncio.CancelledError:
             pass
@@ -395,9 +443,8 @@ class RelayMcpForwarder:
         finally:
             self.is_connected = False
             self.is_primary = False
-            if self.auto_reconnect and not self._manual_stopped:
-                if self._reconnect_task is None or self._reconnect_task.done():
-                    self._reconnect_task = asyncio.create_task(self._reconnect_loop(), name=f"snow_relay_mcp_reconnect_{self.snow_id}")
+            self._emit_status_change(False, self.last_error or "Relay connection closed.")
+            self._schedule_reconnect_unlocked()
 
     async def _forward_single_request(self, payload: dict[str, Any]) -> None:
         req_id = payload.get("request_id")

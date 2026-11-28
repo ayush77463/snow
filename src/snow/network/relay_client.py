@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 import aiohttp
@@ -49,6 +50,9 @@ class RelayTunnelClient:
         hub_token: Optional[str] = None,
         bootstrap_token: Optional[str] = None,
         network_id: Optional[str] = None,
+        snow_id: Optional[str] = None,
+        on_disconnected: Optional[Callable[[Optional[str]], Any]] = None,
+        heartbeat_interval_seconds: float = 20.0,
     ) -> None:
         self.relay_url = relay_url
         self.device_id = device_id
@@ -57,13 +61,18 @@ class RelayTunnelClient:
         self.hub_token = hub_token
         self.bootstrap_token = bootstrap_token
         self.network_id = network_id
+        self.snow_id = str(snow_id or "").strip().upper()
         self.cert_path = cert_path
         self.key_path = key_path
+        self.on_disconnected = on_disconnected
+        self.heartbeat_interval_seconds = max(1.0, float(heartbeat_interval_seconds))
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._is_connected: bool = False
+        self._manual_disconnect: bool = False
         self._receive_task: Optional[asyncio.Task] = None
+        self._heartbeat_task: Optional[asyncio.Task] = None
 
         # peer_id -> TlsMemoryBioTunnel
         self._tunnels: Dict[str, TlsMemoryBioTunnel] = {}
@@ -104,17 +113,24 @@ class RelayTunnelClient:
                 timeout=timeout,
             )
             # Send hello frame
+            self._manual_disconnect = False
             hello_payload: Dict[str, Any] = {
                 "type": "hello",
                 "device_id": self.device_id,
                 "group_id": self.group_id,
             }
+            if self.snow_id:
+                hello_payload["snow_id"] = self.snow_id
             if self.hub_token:
                 hello_payload["hub_token"] = self.hub_token
-                hello_payload["network_id"] = self.network_id or self.group_id
+                clean_net = str(self.network_id or "").strip().upper()
+                if clean_net:
+                    hello_payload["network_id"] = clean_net
             elif self.bootstrap_token:
                 hello_payload["bootstrap_token"] = self.bootstrap_token
-                hello_payload["network_id"] = self.network_id or self.group_id
+                clean_net = str(self.network_id or self.group_id or "").strip()
+                if clean_net:
+                    hello_payload["network_id"] = clean_net
             else:
                 hello_payload["ticket"] = self.ticket
             await self._ws.send_json(hello_payload)
@@ -131,9 +147,13 @@ class RelayTunnelClient:
 
             self._is_connected = True
             self._receive_task = asyncio.create_task(self._read_loop())
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
             logger.info("Connected and authenticated to relay %s as [%s]", self.relay_url, self.device_id)
             return True
 
+        except asyncio.CancelledError:
+            await self.disconnect()
+            raise
         except Exception as e:
             logger.warning("Failed connecting to relay %s: %s", self.relay_url, e)
             await self.disconnect()
@@ -141,13 +161,19 @@ class RelayTunnelClient:
 
     async def disconnect(self) -> None:
         """Disconnect from the relay and tear down active tunnels."""
+        self._manual_disconnect = True
         self._is_connected = False
-        if self._receive_task:
-            self._receive_task.cancel()
-            try:
-                await self._receive_task
-            except asyncio.CancelledError:
-                pass
+        current_task = asyncio.current_task()
+        for task_attr in ("_heartbeat_task", "_receive_task"):
+            t = getattr(self, task_attr, None)
+            if t and t is not current_task:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            if t is not current_task:
+                setattr(self, task_attr, None)
 
         if self._ws and not self._ws.closed:
             await self._ws.close()
@@ -157,6 +183,22 @@ class RelayTunnelClient:
         self._tunnels.clear()
         self._incoming_queues.clear()
         self._handshake_events.clear()
+
+    async def _heartbeat_loop(self) -> None:
+        """Send periodic application-level JSON keepalive pings so Render Hub keeps last_seen fresh."""
+        try:
+            while self._is_connected and self._ws is not None and not self._ws.closed:
+                await asyncio.sleep(self.heartbeat_interval_seconds)
+                if not self._is_connected or self._ws is None or self._ws.closed:
+                    break
+                await self._ws.send_json({
+                    "type": "ping",
+                    "time": int(time.time() * 1000),
+                })
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("RelayTunnelClient heartbeat loop ended: %s", exc)
 
     async def close_tunnel(self, peer_id: str) -> bool:
         """Safely close and clean up an active E2E relay tunnel for a specific peer.
@@ -314,6 +356,7 @@ class RelayTunnelClient:
 
     async def _read_loop(self) -> None:
         """Read incoming frames from relay and drive inner TLS tunnels."""
+        disconnect_reason: Optional[str] = None
         try:
             async for msg in self._ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -331,12 +374,23 @@ class RelayTunnelClient:
 
                     elif mtype == "relay_error":
                         logger.warning("Relay error: %s (%s)", data.get("message"), data.get("error_code"))
+                    elif mtype == "pong":
+                        continue
 
         except asyncio.CancelledError:
-            pass
+            return
         except Exception as e:
             logger.warning("Relay client read loop terminated: %s", e)
+            disconnect_reason = str(e)
+        finally:
             self._is_connected = False
+            if self._heartbeat_task and self._heartbeat_task is not asyncio.current_task() and not self._heartbeat_task.done():
+                self._heartbeat_task.cancel()
+            if not self._manual_disconnect and self.on_disconnected is not None:
+                try:
+                    self.on_disconnected(disconnect_reason or "Relay WebSocket disconnected.")
+                except Exception:
+                    pass
 
     async def _handle_incoming_relay_bytes(self, source_id: str, raw_bytes: bytes) -> None:
         """Process incoming raw inner TLS bytes from a peer."""
