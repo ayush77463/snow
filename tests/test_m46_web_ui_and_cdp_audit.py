@@ -698,7 +698,7 @@ class TestM46WebUiHeadlessEdgeCDPAudit(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(tunnel_check["failChecked"])
             self.assertEqual(tunnel_check["startBadge"], "Starting...")
             self.assertTrue(tunnel_check["startChecked"])
-            self.assertEqual(tunnel_check["activeBadge"], "Active • 60 Tools Ready")
+            self.assertEqual(tunnel_check["activeBadge"], "Active • 64 Tools Ready")
             self.assertTrue(tunnel_check["activeChecked"])
             self.assertNotIn("Hub Identity", tunnel_check["bindingText"])
             self.assertFalse(tunnel_check["hasNetKeyEl"])

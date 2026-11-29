@@ -1401,7 +1401,8 @@ class SnowRelayServer:
             )
 
         raw_snow_id = (request.match_info.get("snow_id") or "").strip().upper()
-        if not is_valid_snow_id(raw_snow_id):
+        is_network_lookup = is_valid_network_id(raw_snow_id)
+        if not is_valid_snow_id(raw_snow_id) and not is_network_lookup:
             return web.json_response({"success": False, "error": "Invalid SNOW ID format."}, status=400)
 
         authed, auth_err, claims = self._authenticate_hub_or_control(request)
@@ -1426,6 +1427,130 @@ class SnowRelayServer:
                 if cp and cp != caller_snow_id and is_valid_snow_id(cp):
                     caller_groups.add(pair_group_id_for_snow_ids(caller_snow_id, cp))
 
+        proto = request.headers.get("X-Forwarded-Proto", request.scheme or "http").split(",")[0].strip()
+        ws_proto = "wss" if proto == "https" else "ws"
+        host = request.host
+
+        # 0. Canonical Network ID lookup (SNW-NET-XXXXXXXX) across coordinator hosts, routes, and open rendezvous slots
+        if is_network_lookup:
+            now_net = time.time()
+            online_members: list[dict[str, Any]] = []
+            seen_member_ids: Set[str] = set()
+            coord = self._network_coordinators.get(raw_snow_id)
+            if coord is not None:
+                for h in coord.hosts.values():
+                    if not h.is_online(now_net):
+                        continue
+                    key = (h.device_id or h.snow_id or "").strip().lower()
+                    if key and key in seen_member_ids:
+                        continue
+                    if key:
+                        seen_member_ids.add(key)
+                    online_members.append({
+                        "device_id": h.device_id,
+                        "device_name": h.device_name or h.device_id,
+                        "snow_id": h.snow_id,
+                        "device_type": "windows",
+                        "online": True,
+                        "mcp_tunnel_active": bool(h.mcp_tunnel),
+                        "lan_endpoints": list(h.lan_endpoints),
+                        "relay_ws_url": f"{ws_proto}://{host}/v1/tunnel",
+                        "last_seen": h.last_heartbeat,
+                    })
+
+            for sid, r in list(self._snow_routes.items()):
+                r_nets: Set[str] = set()
+                if r.get("network_id"):
+                    r_nets.add(str(r["network_id"]).strip().upper())
+                if r.get("group_id"):
+                    r_nets.add(str(r["group_id"]).strip().upper())
+                r_nets.update(str(x).strip().upper() for x in (r.get("network_ids") or []) if str(x or "").strip())
+                r_nets.update(str(x).strip().upper() for x in (r.get("group_ids") or []) if str(x or "").strip())
+                if raw_snow_id not in r_nets:
+                    continue
+                ws = r.get("ws")
+                data_ws = r.get("data_ws")
+                mcp_ws = r.get("mcp_ws")
+                is_live = bool(
+                    (ws is not None and not ws.closed)
+                    or (data_ws is not None and not data_ws.closed)
+                    or (mcp_ws is not None and not mcp_ws.closed)
+                )
+                if not is_live:
+                    continue
+                dev_id = str(r.get("device_id") or sid)
+                key = dev_id.strip().lower()
+                if key in seen_member_ids:
+                    continue
+                seen_member_ids.add(key)
+                online_members.append({
+                    "device_id": dev_id,
+                    "device_name": str(r.get("device_name") or dev_id),
+                    "snow_id": str(r.get("snow_id") or sid),
+                    "device_type": str(r.get("device_type") or "peer"),
+                    "online": True,
+                    "mcp_tunnel_active": bool(
+                        (mcp_ws is not None and not mcp_ws.closed)
+                        or (ws is not None and not ws.closed and r.get("mcp_tunnel"))
+                    ),
+                    "lan_endpoints": list(r.get("lan_endpoints") or []),
+                    "relay_ws_url": f"{ws_proto}://{host}/v1/tunnel",
+                    "last_seen": r.get("last_seen"),
+                })
+
+            has_open_net_rdv = any(
+                not r.get("revoked")
+                and not r.get("consumed")
+                and now_net <= float(r.get("expires_at", 0.0))
+                and str(r.get("network_id") or "").strip().upper() == raw_snow_id
+                for r in self._rendezvous_openings.values()
+            )
+            caller_authorized_for_net = is_admin or (raw_snow_id in caller_groups)
+            if not caller_authorized_for_net:
+                if online_members or has_open_net_rdv:
+                    return web.json_response(
+                        {
+                            "success": False,
+                            "is_network": True,
+                            "network_id": raw_snow_id,
+                            "requires_pin": True,
+                            "error": "Rendezvous onboarding open; PIN verification required.",
+                        },
+                        status=403,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                return web.json_response(
+                    {"success": False, "error": f"Network ID '{raw_snow_id}' not found."},
+                    status=404,
+                )
+
+            if not online_members and not has_open_net_rdv:
+                return web.json_response(
+                    {"success": False, "error": f"Network ID '{raw_snow_id}' not found."},
+                    status=404,
+                )
+
+            primary = online_members[0] if online_members else {}
+            return web.json_response(
+                {
+                    "success": True,
+                    "is_network": True,
+                    "snow_id": raw_snow_id,
+                    "network_id": raw_snow_id,
+                    "network_ids": [raw_snow_id],
+                    "device_id": primary.get("device_id") or "",
+                    "device_name": primary.get("device_name") or raw_snow_id,
+                    "online": bool(online_members),
+                    "mcp_tunnel_active": any(bool(m.get("mcp_tunnel_active")) for m in online_members),
+                    "lan_endpoints": list(primary.get("lan_endpoints") or []),
+                    "members": online_members,
+                    "relay_ws_url": f"{ws_proto}://{host}/v1/tunnel",
+                    "mcp_url": f"{proto}://{host}/u/{raw_snow_id}/mcp",
+                    "last_seen": primary.get("last_seen"),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
         # 1. Search network-scoped coordinator host entries first
         now = time.time()
         matched_host: Optional[_NetworkHostEntry] = None
@@ -1436,10 +1561,6 @@ class SnowRelayServer:
                     break
             if matched_host:
                 break
-
-        proto = request.headers.get("X-Forwarded-Proto", request.scheme or "http").split(",")[0].strip()
-        ws_proto = "wss" if proto == "https" else "ws"
-        host = request.host
 
         if matched_host is not None:
             is_self = caller_snow_id and caller_snow_id == raw_snow_id

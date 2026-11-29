@@ -22,11 +22,27 @@ import uuid
 
 logger = logging.getLogger(__name__)
 
-MAX_SCREEN_FRAME_BYTES: int = 512 * 1024  # 512 KiB strict wire budget
-DEFAULT_PC_STREAM_FPS: float = 4.0
+MAX_SCREEN_FRAME_BYTES: int = 1536 * 1024  # 1.5 MiB local HTTP budget for crisp 1080p frames
+RELAY_MAX_SCREEN_FRAME_BYTES: int = 512 * 1024  # 512 KiB strict E2E Remote Relay cap
+RELAY_MAX_SCREEN_FPS: float = 5.0
+RELAY_MAX_LONG_EDGE: int = 1280
+DEFAULT_PC_STREAM_FPS: float = 12.0
 MIN_PC_STREAM_FPS: float = 1.0
-MAX_PC_STREAM_FPS: float = 10.0
-DEFAULT_PC_JPEG_QUALITY: int = 85
+MAX_PC_STREAM_FPS: float = 20.0
+DEFAULT_PC_JPEG_QUALITY: int = 80
+DEFAULT_PC_MAX_LONG_EDGE: int = 1920
+
+SCREEN_QUALITY_PROFILES: dict[str, dict[str, Any]] = {
+    "data_saver": {"id": "data_saver", "label": "Data Saver", "max_long_edge": 1280, "fps": 5.0, "quality": 65},
+    "balanced": {"id": "balanced", "label": "Balanced", "max_long_edge": 1920, "fps": 12.0, "quality": 80},
+    "smooth_hd": {"id": "smooth_hd", "label": "Smooth HD", "max_long_edge": 1920, "fps": 20.0, "quality": 82},
+}
+
+
+def resolve_screen_quality_profile(profile: Optional[str]) -> dict[str, Any]:
+    """Normalize a PC screen quality preset identifier (defaults to balanced)."""
+    key = str(profile or "balanced").strip().lower().replace("-", "_").replace(" ", "_")
+    return dict(SCREEN_QUALITY_PROFILES.get(key, SCREEN_QUALITY_PROFILES["balanced"]))
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -77,6 +93,8 @@ class WindowsScreenStreamManager:
 
         self.state: str = "IDLE"
         self.session_id: Optional[str] = None
+        self.quality_profile: str = "balanced"
+        self.max_long_edge: int = DEFAULT_PC_MAX_LONG_EDGE
         self.fps: float = DEFAULT_PC_STREAM_FPS
         self.jpeg_quality: int = DEFAULT_PC_JPEG_QUALITY
         self.target_device_ids: list[str] = []
@@ -175,6 +193,8 @@ class WindowsScreenStreamManager:
             "sender_platform": "windows",
             "sender_network_id": self.sender_network_id,
             "session_id": self.session_id,
+            "quality_profile": self.quality_profile,
+            "max_long_edge": self.max_long_edge,
             "fps": self.fps,
             "frame_width": self.frame_width,
             "frame_height": self.frame_height,
@@ -195,8 +215,9 @@ class WindowsScreenStreamManager:
     async def start(
         self,
         target_device_ids: list[str],
-        fps: float = DEFAULT_PC_STREAM_FPS,
-        quality: int = DEFAULT_PC_JPEG_QUALITY,
+        fps: Optional[float] = None,
+        quality: Optional[int] = None,
+        profile: str = "balanced",
         initial_viewers: Optional[list[str]] = None,
         spawn_loop: bool = True,
     ) -> dict[str, Any]:
@@ -232,10 +253,15 @@ class WindowsScreenStreamManager:
                     pass
                 self._task = None
 
+            preset = resolve_screen_quality_profile(profile)
+            eff_fps = float(fps) if fps is not None else float(preset["fps"])
+            eff_quality = int(quality) if quality is not None else int(preset["quality"])
             self.session_id = uuid.uuid4().hex[:12]
             self.state = "STREAMING"
-            self.fps = max(MIN_PC_STREAM_FPS, min(MAX_PC_STREAM_FPS, float(fps)))
-            self.jpeg_quality = max(40, min(95, int(quality)))
+            self.quality_profile = str(preset["id"])
+            self.max_long_edge = int(preset["max_long_edge"])
+            self.fps = max(MIN_PC_STREAM_FPS, min(MAX_PC_STREAM_FPS, eff_fps))
+            self.jpeg_quality = max(40, min(95, eff_quality))
             self.target_device_ids = clean_targets
             self.frame_seq = 0
             self.last_frame_size = 0
@@ -464,34 +490,57 @@ class WindowsScreenStreamManager:
                     pass
 
     @staticmethod
-    def _encode_bgra_to_jpeg(raw_bgra: bytes, width: int, height: int, quality: int = DEFAULT_PC_JPEG_QUALITY) -> Optional[bytes]:
+    def _encode_bgra_to_jpeg(
+        raw_bgra: bytes,
+        width: int,
+        height: int,
+        quality: int = DEFAULT_PC_JPEG_QUALITY,
+        max_long_edge: int = DEFAULT_PC_MAX_LONG_EDGE,
+        max_bytes: int = MAX_SCREEN_FRAME_BYTES,
+    ) -> Optional[bytes]:
         """Encode raw top-down BGRA/BGRX buffer to bounded JPEG bytes lazily via Pillow."""
         from PIL import Image  # Lazy import so idle core never pays Pillow RSS cost
 
         img = Image.frombuffer("RGBA", (width, height), raw_bgra, "raw", "BGRA", 0, 1).convert("RGB")
+        resized_initial: Optional[Any] = None
         try:
-            q = int(quality)
+            q = max(40, min(95, int(quality)))
+            cap = int(max_bytes) if max_bytes and max_bytes > 0 else MAX_SCREEN_FRAME_BYTES
+            work_img = img
+            long_edge = max(width, height)
+            if max_long_edge and long_edge > int(max_long_edge):
+                scale = float(max_long_edge) / float(long_edge)
+                nw = max(160, (int(width * scale) // 2) * 2)
+                nh = max(160, (int(height * scale) // 2) * 2)
+                resized_initial = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                work_img = resized_initial
+
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=q, optimize=True)
+            work_img.save(buf, format="JPEG", quality=q, optimize=True)
             data = buf.getvalue()
-            if len(data) <= MAX_SCREEN_FRAME_BYTES:
+            if len(data) <= cap:
                 return data
-            # Fit ultra-dense 4K/HiDPI frames under the hard 512 KiB wire cap cleanly.
-            scaled = img
+            # Fit ultra-dense 4K/HiDPI or relay frames cleanly within cap
+            cur_w, cur_h = work_img.size
             for scale_factor in (0.75, 0.6, 0.5):
-                nw = max(320, int(width * scale_factor))
-                nh = max(240, int(height * scale_factor))
-                resized = scaled.resize((nw, nh), Image.Resampling.LANCZOS)
+                nw = max(320, (int(cur_w * scale_factor) // 2) * 2)
+                nh = max(240, (int(cur_h * scale_factor) // 2) * 2)
+                resized = work_img.resize((nw, nh), Image.Resampling.LANCZOS)
                 try:
                     buf = io.BytesIO()
-                    resized.save(buf, format="JPEG", quality=q, optimize=True)
+                    resized.save(buf, format="JPEG", quality=max(50, min(q, 72) if cap <= RELAY_MAX_SCREEN_FRAME_BYTES else q), optimize=True)
                     data = buf.getvalue()
-                    if len(data) <= MAX_SCREEN_FRAME_BYTES:
+                    if len(data) <= cap:
                         return data
                 finally:
                     resized.close()
-            return data if len(data) <= MAX_SCREEN_FRAME_BYTES else None
+            return data if len(data) <= cap else None
         finally:
+            if resized_initial is not None:
+                try:
+                    resized_initial.close()
+                except Exception:
+                    pass
             img.close()
 
     async def capture_and_publish_once(self) -> Optional[dict[str, Any]]:
@@ -521,14 +570,42 @@ class WindowsScreenStreamManager:
             self.deduplicated_skips += 1
             return {"skipped": "identical_frame", "bytes_sent": 0, "sha256": raw_hash}
 
-        jpeg_bytes = await asyncio.to_thread(self._encode_bgra_to_jpeg, raw_bytes, width, height, self.jpeg_quality)
+        jpeg_bytes = await asyncio.to_thread(
+            self._encode_bgra_to_jpeg,
+            raw_bytes,
+            width,
+            height,
+            self.jpeg_quality,
+            self.max_long_edge,
+            MAX_SCREEN_FRAME_BYTES,
+        )
         if not jpeg_bytes or len(jpeg_bytes) > MAX_SCREEN_FRAME_BYTES:
             return None
 
+        relay_jpeg_bytes: Optional[bytes] = None
+        if len(jpeg_bytes) <= RELAY_MAX_SCREEN_FRAME_BYTES and max(width, height) <= RELAY_MAX_LONG_EDGE:
+            relay_jpeg_bytes = jpeg_bytes
+        else:
+            relay_jpeg_bytes = await asyncio.to_thread(
+                self._encode_bgra_to_jpeg,
+                raw_bytes,
+                width,
+                height,
+                68,
+                RELAY_MAX_LONG_EDGE,
+                RELAY_MAX_SCREEN_FRAME_BYTES,
+            )
+
+        out_w, out_h = width, height
+        if self.max_long_edge and max(width, height) > self.max_long_edge:
+            scale = float(self.max_long_edge) / float(max(width, height))
+            out_w = max(160, (int(width * scale) // 2) * 2)
+            out_h = max(160, (int(height * scale) // 2) * 2)
+
         self._last_raw_sha256 = raw_hash
         self.frame_seq += 1
-        self.frame_width = width
-        self.frame_height = height
+        self.frame_width = out_w
+        self.frame_height = out_h
         self.last_frame_timestamp = time.time()
         self.last_frame_size = len(jpeg_bytes)
         self.frames_sent += 1
@@ -542,14 +619,16 @@ class WindowsScreenStreamManager:
             "sender_platform": "windows",
             "sender_network_id": self.sender_network_id,
             "session_id": self.session_id,
+            "quality_profile": self.quality_profile,
             "frame_seq": self.frame_seq,
             "frame_sha256": frame_sha256,
-            "frame_width": width,
-            "frame_height": height,
+            "frame_width": out_w,
+            "frame_height": out_h,
             "fps": self.fps,
             "frame_size": len(jpeg_bytes),
             "timestamp": self.last_frame_timestamp,
             "target_device_ids": list(self.target_device_ids),
+            **({"relay_jpeg_bytes": relay_jpeg_bytes} if relay_jpeg_bytes else {}),
         }
 
         if self.transfer_server is not None:

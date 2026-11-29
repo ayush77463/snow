@@ -185,8 +185,10 @@ class Stage6CAndroidRegressionTest {
 
     @Test
     fun testLiveScreenStreamHandlerMaxConstantsZeroDegradationPreserved() {
-        assertEquals(524288L, LiveScreenStreamHandler.MAX_FRAME_BYTES)
-        assertEquals(70, LiveScreenStreamHandler.JPEG_QUALITY)
-        assertEquals(720, LiveScreenStreamHandler.MAX_LONG_EDGE)
+        assertEquals(1_572_864L, LiveScreenStreamHandler.MAX_FRAME_BYTES)
+        assertEquals(524_288L, LiveScreenStreamHandler.RELAY_MAX_FRAME_BYTES)
+        assertEquals(80, LiveScreenStreamHandler.JPEG_QUALITY)
+        assertEquals(1080, LiveScreenStreamHandler.MAX_LONG_EDGE)
+        assertEquals(720, LiveScreenStreamHandler.RELAY_MAX_LONG_EDGE)
     }
 }

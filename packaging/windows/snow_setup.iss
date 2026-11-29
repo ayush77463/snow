@@ -2,7 +2,7 @@
 ; Builds a self-contained, user-level or system-wide Windows installer.
 
 #define MyAppName "SNOW"
-#define MyAppVersion "7.0.0"
+#define MyAppVersion "7.1.0"
 #define MyAppPublisher "SNOW Project"
 #define MyAppURL "https://github.com/ayush77463/snow"
 #define MyAppExeName "snow.exe"
@@ -74,7 +74,18 @@ Filename: "{app}\{#MyTrayExeName}"; Description: "Launch SNOW System Tray Compan
 Type: files; Name: "{localappdata}\Programs\{#MyAppName}\*"
 
 [Code]
-// Custom Inno Setup Pascal script for pre-uninstall cleanup
+// Custom Inno Setup Pascal scripts for clean upgrades and pre-uninstall cleanup
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exec(ExpandConstant('{app}\{#MyAppExeName}'), 'daemon stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM snow-tray.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM snow.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;

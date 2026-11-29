@@ -135,6 +135,12 @@ class AndroidPeerHostServer(
     @Volatile
     var peerDownloadStager: ((peerDeviceId: String, data: Map<String, Any?>) -> Pair<Map<String, Any?>?, SnowError?>)? = null
 
+    @Volatile
+    var clipboardBufferListProvider: ((limit: Int) -> List<Map<String, Any?>>)? = null
+
+    @Volatile
+    var onInboundClipboardUpdate: ((callerDeviceId: String, action: String, data: Map<String, Any?>) -> Unit)? = null
+
     private val isRunning = AtomicBoolean(false)
     private var wsServer: WebSocketServer? = null
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -1037,15 +1043,53 @@ class AndroidPeerHostServer(
                 SafeLog.i(TAG, "Dispatching capability: action=$action peer=${session.peerDeviceId}")
 
                 val (resultPayload, error) = try {
-                    if ((action == "desktop_file_stage_download" || action == "file_stage_download") && peerDownloadStager != null) {
-                        peerDownloadStager!!.invoke(callerId ?: localDeviceId, data)
-                    } else {
-                        dispatcher.dispatch(
-                            action = action,
-                            data = data,
-                            serverHost = peerHost,
-                            defaultTransferPort = defaultMediaPort
-                        )
+                    when {
+                        (action == "desktop_file_stage_download" || action == "file_stage_download") && peerDownloadStager != null -> {
+                            peerDownloadStager!!.invoke(callerId ?: localDeviceId, data)
+                        }
+                        action == "clipboard_buffer_list" -> {
+                            val limit = (data["limit"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 25
+                            val items = clipboardBufferListProvider?.invoke(limit) ?: emptyList()
+                            Pair(
+                                mapOf(
+                                    "status" to "success",
+                                    "action" to "clipboard_buffer_list",
+                                    "items" to items
+                                ),
+                                null
+                            )
+                        }
+                        action == "clipboard_buffer_get" -> {
+                            val reqId = (data["item_id"] as? String)?.trim().orEmpty()
+                            val items = clipboardBufferListProvider?.invoke(50) ?: emptyList()
+                            val found = items.firstOrNull { (it["item_id"] as? String)?.trim() == reqId }
+                            if (found != null) {
+                                Pair(mapOf("status" to "success", "action" to "clipboard_buffer_get", "item" to found), null)
+                            } else {
+                                Pair(null, SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found."))
+                            }
+                        }
+                        action == "clipboard_buffer_updated" -> {
+                            onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
+                            dispatcher.dispatch(
+                                action = action,
+                                data = data,
+                                serverHost = peerHost,
+                                defaultTransferPort = defaultMediaPort
+                            )
+                        }
+                        else -> {
+                            val dispatched = dispatcher.dispatch(
+                                action = action,
+                                data = data,
+                                serverHost = peerHost,
+                                defaultTransferPort = defaultMediaPort
+                            )
+                            if (dispatched.second == null && (action == "clipboard_push" || action == "desktop_clipboard_set")) {
+                                onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
+                            }
+                            dispatched
+                        }
                     }
                 } catch (e: Exception) {
                     Pair(null, SnowError(ErrorCode.INTERNAL_ERROR, "Execution failed: ${e.message}"))

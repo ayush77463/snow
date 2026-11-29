@@ -1,6 +1,6 @@
-# SNOW — Synthesized Node Orchestration Wireless (`v7.0.0` Pre-Release)
+# SNOW — Synthesized Node Orchestration Wireless (`v7.1.0`)
 
-[![Version](https://img.shields.io/badge/version-7.0.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-7.1.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.13-brightgreen.svg)](https://python.org)
 [![Android](https://img.shields.io/badge/android-14--17-green.svg)](android/)
 [![Architecture](https://img.shields.io/badge/architecture-Local--First%204--Layer-orange.svg)](ARCHITECTURE.md)
@@ -9,7 +9,9 @@
 
 ---
 
-## What's New in SNOW V7 (`7.0.0`)
+## What's New in SNOW V7.1 (`7.1.0`)
+
+- **Final Polish, 1080p High-FPS Screen Sharing & 64 MCP Tools (Milestone 4.7C / `7.1.0`):** Repaired SQLite v8->v9 `role`/`endpoints_json` migrations, fixed `device_snow_id` relay group registration and remote `desktop_exec`/`windows_lock_screen` dispatch, enabled `SNW-NET-XXXXXXXX` Network ID directory resolution with 403 PIN onboarding, upgraded screen sharing to selectable 1080p @ 12-20 FPS (`Balanced` / `Smooth HD` / `Data Saver`) with non-blocking conflated fan-out, strict recipient ACLs, 15s stale expiry, and Phone<->Phone `:8769` frame viewing, eliminated outbound file duplication and two-pass progress resets, upgraded Windows folder picker reliability, removed Win+V image duplicates, enforced single-instance `snow-tray.exe` mutex + clean Inno Setup upgrade stops, and expanded to **64 FastMCP tools** with full Android Native MCP parity.
 
 - **Hardened Pairing, Revocation & Android Trust (Milestone 1):** Authoritative QR pairing with strict Token/PIN separation, authenticated SNOW ID directory resolution, fail-closed relay secret handling, consolidated idempotent unpair/revocation, Share Code authority guards, safe battery optimization settings routing, and fail-closed Android release signing (`versionCode = 5`).
 - **Universal Clipboard (Milestone 2):** Thread-safe persistent **15-item** multi-format queue (max **5 pinned**, **100 MiB** persisted media budget) supporting `text`, `image`, `file`, and `file_bundle` (Windows `CF_HDROP`), cross-process Core IPC image previews, zero-echo propagation, durable per-device acknowledgements, and resumable SHA-256 HTTPS file delivery (`:8766`) into Android user-selected Transfer Folders.
@@ -29,7 +31,7 @@ SNOW preserves a strict four-layer architecture with frozen security and transpo
 ```text
 +-----------------------------------------------------------------------------+
 | Layer 1: AI Integration                                                     |
-| - FastMCP stdio Server (60 tools, JSON-RPC 2.0 on pure stdout; stderr logs) |
+| - FastMCP stdio Server (64 tools, JSON-RPC 2.0 on pure stdout; stderr logs) |
 | - Remote MCP Streamable HTTP Gateway (:8771, OAuth 2.1 + PKCE S256, CIMD)   |
 | - Native Standalone Android MCP Responder (OAuth 2.1 + PKCE via Render Hub) |
 | - Per-Device Render Hub Remote AI Link (`snow expose` / Web & Android UI)   |
@@ -40,7 +42,7 @@ SNOW preserves a strict four-layer architecture with frozen security and transpo
                                       |
 +-----------------------------------------------------------------------------+
 | Layer 2: Capability Engine & Policy Authority                               |
-| - 60-Tool FastMCP Capability Catalog (`src/snow/mcp/registry.py`)           |
+| - 64-Tool FastMCP Capability Catalog (`src/snow/mcp/registry.py`)           |
 | - Permanent Per-Device Ed25519 Identity (`SNW-XXXX-XXXX`) & Recovery        |
 | - Dual-Principal Enforcement (`AI_MCP` restricted vs `OWNER_MANUAL`)        |
 | - 5-Tier Access Profiles (`full_control`, `files_and_clipboard`,            |
@@ -90,7 +92,7 @@ pip install -e .
 .\.venv\Scripts\python.exe -m snow web
 ```
 
-*(Alternatively launch `snow-tray.exe` from the local pre-release bundle in `dist\snow\` or install via `packaging\output\SNOW-Setup-7.0.0.exe`.)*
+*(Alternatively launch `snow-tray.exe` from the local pre-release bundle in `dist\snow\` or install via `packaging\output\SNOW-Setup-7.1.0.exe`.)*
 
 ### 3. Configure AI MCP Hosts & Run Diagnostics
 
@@ -98,7 +100,7 @@ pip install -e .
 # Configure Gemini CLI / Antigravity / Claude Desktop / ChatGPT / Remote MCP
 .\.venv\Scripts\python.exe -m snow setup --host all
 
-# Verify 60-tool FastMCP catalog, schema, runtime, and readiness
+# Verify 64-tool FastMCP catalog, schema, runtime, and readiness
 .\.venv\Scripts\python.exe -m snow doctor --json
 ```
 
@@ -112,7 +114,7 @@ Push-Location android; .\gradlew.bat assembleRelease --no-daemon; Pop-Location
 .\.venv\Scripts\python.exe packaging\windows\build_release.py
 ```
 
-Outputs land locally in `packaging\output\` (`SNOW-Setup-7.0.0.exe`, `SNOW-Mobile-7.0.0.apk`, `snow-web-ui-7.0.0.zip`, `update_manifest.json`) for physical device verification on Lenovo V15 & Realme P4 before public `v7.0.0` release tagging.
+Outputs land locally in `packaging\output\` (`SNOW-Setup-7.1.0.exe`, `SNOW-Mobile-7.1.0.apk`, `snow-web-ui-7.1.0.zip`, `update_manifest.json`) for physical device verification on Lenovo V15 & Realme P4 before public `v7.1.0` release tagging.
 
 ---
 

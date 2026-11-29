@@ -417,7 +417,8 @@ class SnowCoreServer:
     async def start_pc_screen_share(
         self,
         target_device_ids: list[str],
-        fps: float = 4.0,
+        fps: Optional[float] = None,
+        profile: str = "balanced",
     ) -> dict[str, Any]:
         """Start sharing this PC's screen to explicit Full Control target devices."""
         if not target_device_ids:
@@ -442,6 +443,7 @@ class SnowCoreServer:
         res = await mgr.start(
             target_device_ids=valid_targets,
             fps=fps,
+            profile=profile,
             initial_viewers=valid_targets,
         )
         return res
@@ -959,6 +961,10 @@ class SnowCoreServer:
         targets = list(meta.get("target_device_ids") or [])
         if not targets:
             return
+        relay_jpeg = meta.pop("relay_jpeg_bytes", None)
+        clean_meta = {k: v for k, v in meta.items() if k != "relay_jpeg_bytes"}
+        if not hasattr(self, "_last_relay_screen_sent_at"):
+            self._last_relay_screen_sent_at: dict[str, float] = {}
         local_sessions = getattr(self.ws_server, "session_manager", None) if getattr(self, "ws_server", None) else None
         for tid in targets:
             # Verify Full Control permission remains intact on every delivery cycle
@@ -968,7 +974,7 @@ class SnowCoreServer:
             # If peer PC connected via outbound SnowPeerClient, push over its HTTPS transfer server
             peer_client = getattr(self, "peer_clients", {}).get(tid)
             if peer_client is not None and getattr(peer_client, "is_connected", False):
-                asyncio.create_task(self._push_frame_to_peer_https(tid, peer_client, meta, jpeg_bytes))
+                asyncio.create_task(self._push_frame_to_peer_https(tid, peer_client, clean_meta, jpeg_bytes))
                 continue
             # If target has no local inbound WSS connection and E2E Relay tunnel is active, push over E2E Relay media plane
             has_local_wss = False
@@ -981,7 +987,20 @@ class SnowCoreServer:
             if (not has_local_wss) and self.relay_enabled and self.relay_client and getattr(self.relay_client, "_is_connected", False):
                 tun = getattr(self.relay_client, "_tunnels", {}).get(tid)
                 if tun is not None and getattr(tun, "handshake_done", False):
-                    await self.relay_client.send_screen_frame(tid, {**meta, "route_badge": "Remote • Uses Data"}, jpeg_bytes)
+                    now_mono = time.monotonic()
+                    last_sent = self._last_relay_screen_sent_at.get(tid, 0.0)
+                    if (now_mono - last_sent) < 0.20:  # Throttle remote relay stream cleanly to <= 5 FPS
+                        continue
+                    payload_bytes = relay_jpeg if isinstance(relay_jpeg, (bytes, bytearray)) and len(relay_jpeg) <= 524288 else jpeg_bytes
+                    if len(payload_bytes) > 524288:
+                        continue
+                    self._last_relay_screen_sent_at[tid] = now_mono
+                    relay_fps = min(float(clean_meta.get("fps") or 5.0), 5.0)
+                    await self.relay_client.send_screen_frame(
+                        tid,
+                        {**clean_meta, "fps": relay_fps, "route_badge": "Remote • Uses Data"},
+                        bytes(payload_bytes),
+                    )
 
     async def _push_frame_to_peer_https(self, target_id: str, peer_client: Any, meta: dict[str, Any], jpeg_bytes: bytes) -> None:
         """Push bounded JPEG frame to a connected peer PC's authenticated HTTPS transfer server."""
@@ -1096,7 +1115,12 @@ class SnowCoreServer:
             for peer in db.list_paired_devices() or []:
                 sid = str(getattr(peer, "snow_id", None) or "").strip().upper()
                 if not sid and hasattr(db, "get_setting"):
-                    sid = str(db.get_setting(f"peer_snow_id:{getattr(peer, 'device_id', '')}") or "").strip().upper()
+                    did = getattr(peer, "device_id", "")
+                    sid = str(
+                        db.get_setting(f"device_snow_id:{did}")
+                        or db.get_setting(f"peer_snow_id:{did}")
+                        or ""
+                    ).strip().upper()
                 if sid and is_valid_snow_id(sid):
                     found.add(sid)
         except Exception:
@@ -2780,6 +2804,9 @@ class SnowCoreServer:
             "clipboard_history_sync",
             "media_control",
             "share_link",
+            "desktop_exec",
+            "windows_lock_screen",
+            "snow_windows_lock_screen",
             "network_membership_proposal",
             "network_membership_vote",
         }:

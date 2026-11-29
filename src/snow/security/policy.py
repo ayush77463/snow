@@ -59,6 +59,14 @@ DEFAULT_PAIRED_CAPABILITIES: set[str] = {
 # Mapping from incoming protocol actions to capability identifiers
 ACTION_TO_CAPABILITY: dict[str, str] = {
     "desktop_status": CAPABILITY_DESKTOP_STATUS,
+    "windows_network_info": CAPABILITY_DESKTOP_STATUS,
+    "snow_windows_network_info": CAPABILITY_DESKTOP_STATUS,
+    "device_storage_summary": CAPABILITY_DESKTOP_STATUS,
+    "snow_device_storage_summary": CAPABILITY_DESKTOP_STATUS,
+    "windows_power_action": CAPABILITY_DESKTOP_EXEC,
+    "snow_windows_power_action": CAPABILITY_DESKTOP_EXEC,
+    "android_open_url": "share_link",
+    "snow_android_open_url": "share_link",
     "desktop_exec": CAPABILITY_DESKTOP_EXEC,
     "desktop_app_launch": CAPABILITY_DESKTOP_APP_LAUNCH,
     "desktop_clipboard_get": CAPABILITY_DESKTOP_CLIPBOARD_READ,

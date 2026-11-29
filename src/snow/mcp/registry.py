@@ -164,8 +164,8 @@ def validate_registry() -> tuple[bool, list[str]]:
         if not isinstance(meta.tier, str) or not meta.tier.strip():
             errors.append(f"Capability '{name}': tier must be non-empty string.")
 
-    if len(_CAPABILITY_REGISTRY) != 60:
-        errors.append(f"Expected exactly 60 registered capabilities (54 V5.2 Stage 6B baseline + 6 M4.4 Android tools), found {len(_CAPABILITY_REGISTRY)}.")
+    if len(_CAPABILITY_REGISTRY) != 64:
+        errors.append(f"Expected exactly 64 registered capabilities (60 V7.0.0 baseline + 4 V7.1.0 additions), found {len(_CAPABILITY_REGISTRY)}.")
 
     return (len(errors) == 0, errors)
 
@@ -794,6 +794,49 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         requires_approval=False,
         os_classification="android",
         description="Read text from the paired Android clipboard strictly when SNOW is active in the visible foreground.",
+    ),
+    # =========================================================================
+    # M4.7C V7.1.0 Additions (61..64 -> 64 Total Tools)
+    # =========================================================================
+    CapabilityMetadata(
+        name="snow_device_storage_summary",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=True,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="cross_platform",
+        description="Read free, used, and total storage metrics across Windows drives and optionally a connected Android device.",
+    ),
+    CapabilityMetadata(
+        name="snow_windows_network_info",
+        category=ToolCategory.LOCAL_WINDOWS,
+        tier=ToolCategory.LOCAL_WINDOWS.value,
+        read_only_hint=True,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="windows",
+        description="Inspect active Windows LAN IPv4 addresses, hotspot/Wi-Fi/USB link status, and Render Hub reachability (secret-redacted).",
+    ),
+    CapabilityMetadata(
+        name="snow_android_open_url",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=False,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="android",
+        description="Open a validated http:// or https:// URL directly on the connected Android phone (blocks dangerous schemes).",
+    ),
+    CapabilityMetadata(
+        name="snow_windows_power_action",
+        category=ToolCategory.LOCAL_WINDOWS,
+        tier=ToolCategory.LOCAL_WINDOWS.value,
+        read_only_hint=False,
+        destructive_hint=True,
+        requires_approval=True,
+        os_classification="windows",
+        description="Execute an owner-approved Windows power control action (sleep, hibernate, restart, or shutdown).",
     ),
 ]
 

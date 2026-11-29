@@ -832,6 +832,8 @@ class DatabaseManager:
                         last_known_host TEXT,
                         last_known_port INTEGER DEFAULT 8765,
                         capabilities_json TEXT NOT NULL DEFAULT '{}',
+                        role TEXT NOT NULL DEFAULT 'member',
+                        endpoints_json TEXT NOT NULL DEFAULT '[]',
                         connection_mode TEXT NOT NULL DEFAULT 'auto',
                         network_id TEXT,
                         relationship TEXT NOT NULL DEFAULT 'member' CHECK (relationship IN ('member', 'external_network', 'direct_peer')),
@@ -852,6 +854,20 @@ class DatabaseManager:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(auth_token_hash);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_paired_devices_trust_tier ON paired_devices(trust_tier);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_paired_devices_network ON paired_devices(network_id);")
+
+            # Idempotent post-check ensuring upgraded v8/v9 DBs retain required paired_devices columns
+            pd_cols_after = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(paired_devices);").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("role", "TEXT NOT NULL DEFAULT 'member'"),
+                ("endpoints_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("cert_fingerprint", "TEXT"),
+                ("permission_profile", "TEXT NOT NULL DEFAULT 'not_allowed'"),
+            ):
+                if pd_cols_after and col_name not in pd_cols_after:
+                    conn.execute(f"ALTER TABLE paired_devices ADD COLUMN {col_name} {col_ddl};")
 
             if current_ver < 9:
                 now_v9 = current_utc_timestamp()

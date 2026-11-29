@@ -2338,3 +2338,73 @@ class SnowMcpBridge:
             params["target"] = str(device_id).strip()
             params["device_id"] = str(device_id).strip()
         return await self._execute_local_or_ipc("android_clipboard_get", params)
+
+    async def device_storage_summary(self, device_id: str = "") -> dict[str, Any]:
+        """Summarize Windows drive capacity and optionally connected Android device storage."""
+        params: dict[str, Any] = {}
+        if device_id and str(device_id).strip():
+            params["target"] = str(device_id).strip()
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("device_storage_summary", params)
+
+    async def windows_network_info(self) -> dict[str, Any]:
+        """Read secret-redacted Windows LAN IPv4 addresses, link state, and Render Hub reachability."""
+        return await self._execute_local_or_ipc("windows_network_info", {})
+
+    async def android_open_url(self, url: str, device_id: str = "") -> dict[str, Any]:
+        """Validate HTTP/HTTPS URL and open directly on the connected Android phone."""
+        import urllib.parse as _urlparse
+
+        clean_url = str(url or "").strip() if isinstance(url, str) else ""
+        parsed = _urlparse.urlparse(clean_url) if clean_url else None
+        if (
+            not clean_url
+            or parsed is None
+            or parsed.scheme.lower() not in ("http", "https")
+            or not parsed.netloc
+            or any(c in clean_url for c in ("\r", "\n", "\0"))
+            or any(c.isspace() for c in clean_url)
+        ):
+            return {
+                "success": False,
+                "status": "INVALID_URL_SCHEME",
+                "error": "Only http:// and https:// URLs with a valid host are permitted (blocked file://, intent://, javascript:).",
+            }
+        params: dict[str, Any] = {"url": clean_url}
+        if device_id and str(device_id).strip():
+            params["target"] = str(device_id).strip()
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("android_open_url", params)
+
+    async def windows_power_action(
+        self,
+        action: str,
+        delay_seconds: int = 5,
+        approval_id: str = "",
+    ) -> dict[str, Any]:
+        """Execute an owner-approved Windows power control action (sleep|hibernate|restart|shutdown)."""
+        clean_act = str(action or "").strip().lower()
+        if clean_act not in ("sleep", "hibernate", "restart", "shutdown"):
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "Power action must be one of: sleep, hibernate, restart, shutdown.",
+            }
+        if isinstance(delay_seconds, bool):
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "'delay_seconds' must be an integer between 0 and 300.",
+            }
+        try:
+            bounded_delay = max(0, min(300, int(delay_seconds)))
+        except (TypeError, ValueError):
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "'delay_seconds' must be an integer between 0 and 300.",
+            }
+        params: dict[str, Any] = {"action": clean_act, "delay_seconds": bounded_delay}
+        if approval_id and str(approval_id).strip():
+            params["approval_id"] = str(approval_id).strip()
+        return await self._execute_local_or_ipc("windows_power_action", params)

@@ -210,8 +210,7 @@ class TestM42TransferManagerStateAndHandoff(unittest.IsolatedAsyncioTestCase):
                 await task
 
         dest = self.sm.resolve_destination_path("clean_name.bin")
-        self.assertTrue(dest.is_file())
-        self.assertEqual(dest.read_bytes(), payload_bytes)
+        self.assertFalse(dest.is_file())
         self.assertFalse(staged.exists())
 
     def test_finalize_staged_file_atomic_exdev_and_failure_preserves_source(self) -> None:

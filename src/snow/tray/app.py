@@ -766,6 +766,48 @@ class SnowTrayApp:
                 self._monitor_loop = None
                 self._monitor_loop_thread_id = None
 
+    def _acquire_single_instance_mutex(
+        self,
+        mutex_name: str = "Local\\SNOW_SystemTray_SingleInstance_v1",
+        kernel32_override: Optional[Any] = None,
+    ) -> bool:
+        """Acquire a Win32 named mutex to enforce single-instance snow-tray execution."""
+        if sys.platform != "win32" and kernel32_override is None:
+            return True
+        kernel32 = kernel32_override or ctypes.windll.kernel32
+        try:
+            if kernel32_override is None:
+                kernel32.CreateMutexW.restype = ctypes.c_void_p
+                kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, ctypes.c_wchar_p]
+                kernel32.GetLastError.restype = wintypes.DWORD
+            handle = kernel32.CreateMutexW(None, False, mutex_name)
+            last_err = int(kernel32.GetLastError())
+            if not handle:
+                return True  # Fail-open only if OS mutex API fails to allocate a handle
+            self._single_instance_mutex = handle
+            if last_err == 183:  # ERROR_ALREADY_EXISTS
+                self._release_single_instance_mutex(kernel32_override=kernel32)
+                logger.info("SNOW System Tray is already running (mutex '%s'); exiting duplicate instance.", mutex_name)
+                return False
+            return True
+        except Exception as exc:
+            logger.debug("Single-instance mutex check skipped: %s", exc)
+            return True
+
+    def _release_single_instance_mutex(self, kernel32_override: Optional[Any] = None) -> None:
+        """Release the acquired Win32 single-instance mutex handle cleanly."""
+        handle = getattr(self, "_single_instance_mutex", None)
+        if not handle:
+            return
+        self._single_instance_mutex = None
+        if sys.platform != "win32" and kernel32_override is None:
+            return
+        kernel32 = kernel32_override or ctypes.windll.kernel32
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
     def run(self) -> int:
         """Main entry point. Initializes system tray icon and pumps message loop."""
         if self.headless:
@@ -779,6 +821,9 @@ class SnowTrayApp:
         if sys.platform != "win32":
             logger.error("SNOW Tray is only supported natively on Windows.")
             return 1
+
+        if not self._acquire_single_instance_mutex():
+            return 0
 
         self._is_running = True
         self.refresh_status()
@@ -910,3 +955,4 @@ class SnowTrayApp:
             self._status_thread = None
 
         self._cleanup_icon()
+        self._release_single_instance_mutex()

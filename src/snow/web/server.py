@@ -1602,14 +1602,22 @@ class SnowWebServer:
                 )
             resolved_entry = await self._resolve_snow_id_directory(snow_id_query)
             if resolved_entry.get("found"):
-                if resolved_entry.get("is_paired") or resolved_entry.get("source") == "paired_db":
-                    return await self._auto_reconnect_paired_peer(
+                members = resolved_entry.get("members") if isinstance(resolved_entry.get("members"), list) else []
+                if (resolved_entry.get("is_paired") or resolved_entry.get("source") == "paired_db") and not (
+                    resolved_entry.get("is_network") and len(members) > 1
+                ):
+                    reconnect_resp = await self._auto_reconnect_paired_peer(
                         snow_id=snow_id_query,
                         resolved_entry=resolved_entry,
                     )
+                    return reconnect_resp
                 return web.json_response({
                     "success": True,
                     "requires_pin": True,
+                    "is_network": bool(resolved_entry.get("is_network")),
+                    "network_id": resolved_entry.get("network_id"),
+                    "network_name": resolved_entry.get("network_name"),
+                    "members": members,
                     "snow_id": str(resolved_entry.get("snow_id") or snow_id_query),
                     "source": str(resolved_entry.get("source") or "lan_discovery"),
                     "host": str(resolved_entry.get("host") or ""),
@@ -1620,6 +1628,8 @@ class SnowWebServer:
                 return web.json_response({
                     "success": True,
                     "requires_pin": True,
+                    "is_network": bool(resolved_entry.get("is_network") or is_valid_network_id(snow_id_query)),
+                    "network_id": snow_id_query if is_valid_network_id(snow_id_query) else resolved_entry.get("network_id"),
                     "snow_id": snow_id_query,
                     "source": "render_hub",
                     "host": "",
@@ -3690,11 +3700,14 @@ class SnowWebServer:
                 status=400,
             )
         clean_targets = [str(t).strip() for t in targets if str(t or "").strip()]
-        fps = float(body.get("fps", 4.0) or 4.0)
+        profile = str(body.get("profile") or "balanced").strip().lower()
+        payload_start: dict[str, Any] = {"target_device_ids": clean_targets, "profile": profile}
+        if body.get("fps") is not None:
+            payload_start["fps"] = float(body.get("fps"))
         try:
             res = await self.bridge.call(
                 "screen_stream_start",
-                {"target_device_ids": clean_targets, "fps": fps},
+                payload_start,
             )
             ok = bool(res.get("success", False))
             status_code = 403 if res.get("status") == "PERMISSION_DENIED" else (200 if ok else 400)
@@ -4881,19 +4894,41 @@ class SnowWebServer:
             if net_row:
                 owner_id = str(net_row.get("owner_device_id") or "").strip()
                 owner_peer = db_mgr.get_paired_device(owner_id) if (db_mgr and owner_id) else None
-                return {
-                    "success": True,
-                    "found": True,
-                    "is_network": True,
-                    "is_paired": bool(owner_peer is not None or owner_id == local_ident.device_id),
-                    "source": "network_db",
-                    "network_id": clean_id,
-                    "network_name": str(net_row.get("network_name") or clean_id),
-                    "snow_id": clean_id,
-                    "device_id": owner_id or local_ident.device_id,
-                    "host": str(getattr(owner_peer, "last_known_host", "") or "").strip() if owner_peer else "",
-                    "port": int(getattr(owner_peer, "last_known_port", 8765) or 8765) if owner_peer else 8765,
-                }
+                net_members: list[dict[str, Any]] = []
+                if db_mgr and hasattr(db_mgr, "list_paired_devices"):
+                    for p in db_mgr.list_paired_devices() or []:
+                        if str(getattr(p, "network_id", "") or "").strip().upper() == clean_id:
+                            p_snow = ""
+                            if hasattr(db_mgr, "get_setting"):
+                                p_snow = str(
+                                    db_mgr.get_setting(f"device_snow_id:{p.device_id}")
+                                    or db_mgr.get_setting(f"peer_snow_id:{p.device_id}")
+                                    or ""
+                                ).strip().upper()
+                            net_members.append({
+                                "device_id": p.device_id,
+                                "device_name": p.device_name or p.device_id,
+                                "snow_id": p_snow or getattr(p, "snow_id", None) or generate_snow_id(seed=p.device_id),
+                                "device_type": getattr(p, "platform", "android") or "android",
+                                "online": bool(getattr(p, "last_known_host", "")),
+                                "host": str(getattr(p, "last_known_host", "") or "").strip(),
+                                "port": int(getattr(p, "last_known_port", 8765) or 8765),
+                            })
+                if owner_peer is not None or owner_id != local_ident.device_id:
+                    return {
+                        "success": True,
+                        "found": True,
+                        "is_network": True,
+                        "is_paired": bool(owner_peer is not None or owner_id == local_ident.device_id),
+                        "source": "network_db",
+                        "network_id": clean_id,
+                        "network_name": str(net_row.get("network_name") or clean_id),
+                        "snow_id": clean_id,
+                        "device_id": owner_id or local_ident.device_id,
+                        "host": str(getattr(owner_peer, "last_known_host", "") or "").strip() if owner_peer else "",
+                        "port": int(getattr(owner_peer, "last_known_port", 8765) or 8765) if owner_peer else 8765,
+                        "members": net_members,
+                    }
 
         # 2. Check existing local paired-device database first (including legacy aliases)
         paired_match: Optional[Any] = None
@@ -5552,7 +5587,7 @@ class SnowWebServer:
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "snow-test-runner", "version": "7.0.0"},
+                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.0"},
                 },
             }
             if proc.stdin is None or proc.stdout is None:
@@ -5597,7 +5632,7 @@ class SnowWebServer:
                 "status": "SUCCESS",
                 "tools_count": tools_count,
                 "tools": tool_names,
-                "expected_count": 60,
+                "expected_count": 64,
                 "is_frozen": getattr(sys, "frozen", False),
                 "command": cmd,
                 "args": args,
@@ -6802,6 +6837,7 @@ class SnowWebServer:
         app.router.add_get("/api/files/destinations", self.handle_api_files_destinations)
         app.router.add_post("/api/files/destination", self.handle_api_files_destination)
         app.router.add_post("/api/files/pick-destination", self.handle_api_files_pick_destination)
+        app.router.add_post("/api/files/pick-pc-folder", self.handle_api_files_pick_destination)
         app.router.add_post("/api/files/open-transfers-folder", self.handle_api_open_transfers_folder)
         app.router.add_post("/api/files/transfer/cancel", self.handle_api_files_transfer_cancel)
         app.router.add_get("/api/files/transfer/{transfer_id}/status", self.handle_api_files_transfer_status)

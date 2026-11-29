@@ -168,11 +168,16 @@ class ApprovalPolicyEngine:
             if ctx and ctx.device_id:
                 return False, None, "LOW"
 
-            # Workstation locking requires explicit owner approval for AI callers
-            if canonical_action in ("windows_lock_screen", "snow_windows_lock_screen"):
+            # Workstation lock & power control require explicit owner approval for AI callers
+            if canonical_action in (
+                "windows_lock_screen",
+                "snow_windows_lock_screen",
+                "windows_power_action",
+                "snow_windows_power_action",
+            ):
                 return (
                     True,
-                    f"Workstation lock capability '{canonical_action}' locks the active Windows desktop and requires explicit owner approval.",
+                    f"Workstation power/lock capability '{canonical_action}' changes workstation state and requires explicit owner approval.",
                     "HIGH",
                 )
 

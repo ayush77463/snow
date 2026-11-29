@@ -660,7 +660,7 @@ def run_doctor(
     try:
         import snow
         status = "OK"
-        msg = f"SNOW package importable (v{getattr(snow, '__version__', '7.0.0')})"
+        msg = f"SNOW package importable (v{getattr(snow, '__version__', '7.1.0')})"
         remed = None
     except Exception as exc:
         status = "FAILED"
@@ -822,10 +822,10 @@ def run_doctor(
         registry_tools = set(CAPABILITY_REGISTRY.keys())
         missing_tools = registry_tools - server_tools
         unexpected_tools = server_tools - registry_tools
-        parity_ok = (server_tools == registry_tools and tool_count == 60 and not missing_tools and not unexpected_tools)
+        parity_ok = (server_tools == registry_tools and tool_count == 64 and not missing_tools and not unexpected_tools)
         if is_valid and parity_ok:
             status = "OK"
-            msg = f"{tool_count} capabilities dynamically registered with verified metadata ({len(capabilities)} catalog entries, 60 MCP tools verified)"
+            msg = f"{tool_count} capabilities dynamically registered with verified metadata ({len(capabilities)} catalog entries, 64 MCP tools verified)"
             remed = None
         else:
             status = "FAILED"
@@ -834,8 +834,8 @@ def run_doctor(
                 issues.append(f"Missing tools in server: {', '.join(sorted(missing_tools))}")
             if unexpected_tools:
                 issues.append(f"Unexpected tools in server: {', '.join(sorted(unexpected_tools))}")
-            if tool_count != 60:
-                issues.append(f"Expected 60 tools, got {tool_count}")
+            if tool_count != 64:
+                issues.append(f"Expected 64 tools, got {tool_count}")
             msg = f"Registry consistency issues: {'; '.join(issues)}"
             remed = "Audit snow.mcp.registry capability definitions and metadata."
     except Exception as exc:
@@ -923,7 +923,7 @@ def run_status() -> int:
     print("=" * 60)
     print("SNOW — System Status Overview")
     print("=" * 60)
-    print(f"  Version:           7.0.0")
+    print(f"  Version:           7.1.0")
     print(f"  Daemon Running:    {'YES' if status_data['daemon_running'] else 'NO'}")
     print(f"  IPC Endpoint:      {'READY (online)' if status_data['ipc_ready'] else 'OFFLINE'}")
     if status_data.get("pid"):
@@ -979,7 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="SNOW — Headless cross-device AI capability platform CLI",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
-    parser.add_argument("--version", action="version", version="SNOW 7.0.0")
+    parser.add_argument("--version", action="version", version="SNOW 7.1.0")
 
     # 1. setup
     setup_parser = subparsers.add_parser("setup", help="Configure SNOW as an MCP server in AI assistant clients")

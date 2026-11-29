@@ -132,6 +132,7 @@ fun SnowApp(
     val isScreenSharing = screenShareState == org.snow.capabilities.LiveScreenStreamHandler.StreamState.STREAMING
     val incomingStreams by repository.incomingScreenStreams.collectAsState()
     val selectedIncomingSenderId by repository.selectedIncomingSenderId.collectAsState()
+    val selectedScreenQuality by repository.selectedScreenQuality.collectAsState()
     val eligibleScreenTargets = remember(savedDevices, connectedEndpoint, authState, activePermissionProfile, connectedPeerSessions) {
         repository.getEligibleScreenTargets()
     }
@@ -844,6 +845,8 @@ fun SnowApp(
                             onSelectIncomingSender = { senderId -> repository.selectIncomingSender(senderId) },
                             onCloseIncomingViewer = { repository.closeIncomingViewer() },
                             eligibleScreenTargets = eligibleScreenTargets,
+                            selectedScreenQuality = selectedScreenQuality,
+                            onSelectScreenQuality = { profile -> repository.setScreenQualityProfile(profile) },
                             onStartScreenShareWithTargets = { targetIds ->
                                 repository.setPendingScreenShareTargets(targetIds)
                                 onToggleScreenShareConsent()
@@ -989,7 +992,7 @@ fun SnowApp(
                                 repository.checkAppUpdate { info ->
                                     isCheckingUpdate = false
                                     updateInfo = info
-                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.0.0 • Up to date"
+                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.0 • Up to date"
                                 }
                             },
                             updateStatusText = appUpdateStatusText,

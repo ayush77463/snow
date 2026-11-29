@@ -114,12 +114,13 @@ class Phase26AScreenCameraTest {
 
     @Test
     fun test02_operatingConstantsMatchSpecification() {
-        assertEquals(720, LiveScreenStreamHandler.MAX_LONG_EDGE)
-        assertEquals(524288L, LiveScreenStreamHandler.MAX_FRAME_BYTES)
-        assertEquals(2.0f, LiveScreenStreamHandler.DEFAULT_FPS, 0.001f)
+        assertEquals(1080, LiveScreenStreamHandler.MAX_LONG_EDGE)
+        assertEquals(1_572_864L, LiveScreenStreamHandler.MAX_FRAME_BYTES)
+        assertEquals(524_288L, LiveScreenStreamHandler.RELAY_MAX_FRAME_BYTES)
+        assertEquals(12.0f, LiveScreenStreamHandler.DEFAULT_FPS, 0.001f)
         assertEquals(1.0f, LiveScreenStreamHandler.MIN_FPS, 0.001f)
-        assertEquals(5.0f, LiveScreenStreamHandler.MAX_FPS, 0.001f)
-        assertEquals(70, LiveScreenStreamHandler.JPEG_QUALITY)
+        assertEquals(20.0f, LiveScreenStreamHandler.MAX_FPS, 0.001f)
+        assertEquals(80, LiveScreenStreamHandler.JPEG_QUALITY)
     }
 
     @Test

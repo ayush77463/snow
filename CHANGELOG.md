@@ -4,6 +4,19 @@ All notable changes to the SNOW platform are documented in this file.
 
 ---
 
+## [7.1.0] — Milestone 4.7C (`v7.1.0` Release Candidate)
+
+> Release candidate incorporating M4.7A, M4.7B, and M4.7C reliability, 1080p high-FPS screen sharing, transfer/clipboard fixes, 64 MCP tools + Android Native MCP parity, and `SNOW-Setup-7.1.0.exe` / `SNOW-Mobile-7.1.0.apk`.
+
+### Milestone 4.7C — Final Polish, 1080p High-FPS Screen Sharing, Transfer & Clipboard Perfection & 64 MCP Tools
+- **M4.7B Audit Fixes & Network ID Onboarding:** Preserved `role` and `endpoints_json` in Schema v8->v9 migrations (plus idempotent `PRAGMA table_info` repair), read `device_snow_id:{device_id}` in `_get_paired_peer_snow_ids()`, enabled remote `desktop_exec`/`windows_lock_screen` relay dispatch, and added `SNW-NET-XXXXXXXX` Network ID resolution in `/v1/directory/resolve/{id}` (`200` member list / `403` PIN trigger).
+- **1080p @ 12–20 FPS Screen Sharing, Privacy ACLs & Phone<->Phone Viewer:** Added `DATA_SAVER` (720p/5fps), `BALANCED` (1080p/12fps default), and `SMOOTH_HD` (1080p/20fps) profiles with relay auto-cap (`720p/<=5fps/<=512 KiB`), per-target `Channel.CONFLATED` non-blocking fan-out in `LiveScreenStreamHandler`, bounded 16-thread executor + `authedDeviceId` ACLs + owner stop (`403`) + 15s stale session expiry on `AndroidPeerMediaServer` (`1.5 MiB` local frame cap) and `SnowHttpTransferServer`, adaptive `65ms`/`200ms` Web viewer polling, and Phone<->Phone `:8769` stream aggregation independent of Home dropdown.
+- **File Transfers & Reliable Folder Picker:** Eliminated duplicate outbound PC copies into `pc_transfer_dir`, replaced two-pass Web transfer progress jumps with one monotonic `Staging on PC (0-15%) -> Delivering to <Device> (15-99%) -> Completed (100%)` timeline, upgraded `pick_folder_dialog_win32` to topmost STA Windows folder dialog (`120000ms` Web timeout), and strengthened Android<->Android relay fallback.
+- **Universal Clipboard & UI/Installer Polish:** Guaranteed non-empty `canonical_sha256` persistence and pre-write recording to eliminate Win+V image duplicates, decoupled Android<->Android clipboard broadcast across all connected peers, aligned Android `Tools -> Apps` `Refresh` button in `SnowSectionHeader`, added Win32 single-instance mutex to `SnowTrayApp`, and added `PrepareToInstall` daemon/tray stop hook in `snow_setup.iss`.
+- **64 FastMCP Tools & Full Android Native MCP Parity:** Added `snow_device_storage_summary`, `snow_windows_network_info`, `snow_android_open_url`, and `snow_windows_power_action` (`requires_approval=True` for `AI_MCP`), plus 22 tools (`18` parity + `4` new) in `AndroidMcpResponder`.
+
+---
+
 ## [7.0.0] — Pre-Release Candidate (Milestones 1 through 4.6)
 
 > Local pre-release build prepared for physical owner verification (Lenovo V15 + Realme P4 + Render Hub) prior to final `v7.0.0` release tagging.

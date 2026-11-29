@@ -674,6 +674,7 @@ class WindowsSystemControls:
         send_hotkey_fn: Optional[Callable[[str], dict[str, Any]]] = None,
         set_brightness_fn: Optional[Callable[[int], dict[str, Any]]] = None,
         wmi_brightness_fn: Optional[Callable[[int], dict[str, Any]]] = None,
+        power_action_fn: Optional[Callable[[str, int], dict[str, Any]]] = None,
     ) -> None:
         self._active_window_fn = active_window_fn or _default_active_window_win32
         self._notify_fn = notify_fn or _default_notify_win32
@@ -683,6 +684,7 @@ class WindowsSystemControls:
         self._send_hotkey_fn = send_hotkey_fn or _default_send_hotkey_win32
         self._set_brightness_fn = set_brightness_fn or _default_set_brightness_win32
         self._wmi_brightness_fn = wmi_brightness_fn or _default_set_brightness_wmi
+        self._power_action_fn = power_action_fn
 
     def get_active_window_sync(self) -> dict[str, Any]:
         """Synchronously inspect the active foreground window title and process."""
@@ -916,3 +918,90 @@ class WindowsSystemControls:
     async def set_brightness(self, level: Any) -> dict[str, Any]:
         """Asynchronously set primary monitor brightness (0..100)."""
         return await asyncio.to_thread(self.set_brightness_sync, level)
+
+    ALLOWED_POWER_ACTIONS: tuple[str, ...] = ("sleep", "hibernate", "restart", "shutdown")
+
+    def execute_power_action_sync(
+        self,
+        action: str,
+        delay_seconds: int = 5,
+    ) -> dict[str, Any]:
+        """Validate and execute an allowlisted Windows workstation power action cleanly without shell invocation."""
+        clean_act = str(action or "").strip().lower()
+        if clean_act not in self.ALLOWED_POWER_ACTIONS:
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": (
+                    f"Unsupported power action '{action}'. "
+                    f"Allowed actions: {', '.join(self.ALLOWED_POWER_ACTIONS)}."
+                ),
+            }
+        if isinstance(delay_seconds, bool):
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "'delay_seconds' must be an integer between 0 and 300.",
+            }
+        try:
+            bounded_delay = max(0, min(300, int(delay_seconds)))
+        except (TypeError, ValueError):
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "'delay_seconds' must be an integer between 0 and 300.",
+            }
+
+        custom_fn = getattr(self, "_power_action_fn", None)
+        if custom_fn is not None:
+            res = custom_fn(clean_act, bounded_delay)
+            return dict(res) if isinstance(res, dict) else {"success": False, "status": "POWER_ACTION_FAILED"}
+
+        if sys.platform != "win32":
+            return {
+                "success": False,
+                "status": "UNSUPPORTED_PLATFORM",
+                "error": "Windows power control actions require Windows OS.",
+            }
+
+        try:
+            if clean_act in ("sleep", "hibernate"):
+                hibernate_flag = clean_act == "hibernate"
+                powrprof = ctypes.windll.powrprof
+                powrprof.SetSuspendState.restype = wintypes.BOOL
+                powrprof.SetSuspendState.argtypes = [wintypes.BOOL, wintypes.BOOL, wintypes.BOOL]
+                ok = bool(powrprof.SetSuspendState(hibernate_flag, False, False))
+                return {
+                    "success": ok,
+                    "status": "SUCCESS" if ok else "POWER_ACTION_FAILED",
+                    "action": clean_act,
+                    "delay_seconds": 0,
+                }
+
+            import subprocess
+
+            flag = "/r" if clean_act == "restart" else "/s"
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            proc = subprocess.run(
+                ["shutdown.exe", flag, "/t", str(bounded_delay)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                shell=False,
+                creationflags=create_no_window,
+            )
+            ok = proc.returncode == 0
+            return {
+                "success": ok,
+                "status": "SUCCESS" if ok else "POWER_ACTION_FAILED",
+                "action": clean_act,
+                "delay_seconds": bounded_delay,
+                **({"error": (proc.stderr or proc.stdout).strip()} if not ok else {}),
+            }
+        except Exception as exc:
+            logger.error("Failed executing Windows power action '%s': %s", clean_act, exc)
+            return {"success": False, "status": "POWER_ACTION_FAILED", "error": str(exc)}
+
+    async def execute_power_action(self, action: str, delay_seconds: int = 5) -> dict[str, Any]:
+        """Asynchronously execute an allowlisted Windows power control action."""
+        return await asyncio.to_thread(self.execute_power_action_sync, action, delay_seconds)

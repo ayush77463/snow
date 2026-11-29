@@ -39,53 +39,53 @@ _EMOJI_RE = re.compile(
 class TestStage6CWS4VersionAndFrozenInvariants(unittest.TestCase):
     """Verify V7.0.0 version alignment across Python, Windows installer, Web UI, Android, and frozen invariants."""
 
-    def test_v700_version_alignment_across_all_surfaces(self) -> None:
-        self.assertEqual(snow.__version__, "7.0.0")
-        self.assertEqual(CURRENT_VERSION, "7.0.0")
-        self.assertEqual(CoreConfig().version, "7.0.0")
-        self.assertEqual(CoreConfig.from_env().version, "7.0.0")
+    def test_v710_version_alignment_across_all_surfaces(self) -> None:
+        self.assertEqual(snow.__version__, "7.1.0")
+        self.assertEqual(CURRENT_VERSION, "7.1.0")
+        self.assertEqual(CoreConfig().version, "7.1.0")
+        self.assertEqual(CoreConfig.from_env().version, "7.1.0")
 
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "7.0.0"', pyproject_txt)
+        self.assertIn('version = "7.1.0"', pyproject_txt)
 
         iss_txt = (REPO_ROOT / "packaging" / "windows" / "snow_setup.iss").read_text(encoding="utf-8")
-        self.assertIn('#define MyAppVersion "7.0.0"', iss_txt)
+        self.assertIn('#define MyAppVersion "7.1.0"', iss_txt)
         self.assertIn('#define MyAppURL "https://github.com/ayush77463/snow"', iss_txt)
 
         gradle_txt = (REPO_ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn("versionCode = 5", gradle_txt)
-        self.assertIn('versionName = "7.0.0"', gradle_txt)
+        self.assertIn("versionCode = 6", gradle_txt)
+        self.assertIn('versionName = "7.1.0"', gradle_txt)
 
         index_html = (REPO_ROOT / "src" / "snow" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("v7.0.0", index_html)
+        self.assertIn("v7.1.0", index_html)
         self.assertNotIn("v5.2.0", index_html)
 
         app_js = (REPO_ROOT / "src" / "snow" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('"7.0.0"', app_js)
+        self.assertIn('"7.1.0"', app_js)
         self.assertNotIn('"5.2.0"', app_js)
 
         settings_kt = (
             REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "org" / "snow" / "ui" / "settings" / "SettingsScreen.kt"
         ).read_text(encoding="utf-8")
-        self.assertIn("7.0.0", settings_kt)
+        self.assertIn("7.1.0", settings_kt)
 
         snow_app_kt = (
             REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "org" / "snow" / "ui" / "SnowApp.kt"
         ).read_text(encoding="utf-8")
-        self.assertIn("7.0.0", snow_app_kt)
+        self.assertIn("7.1.0", snow_app_kt)
 
-    def test_frozen_protocol_schema_and_54_fastmcp_tools(self) -> None:
+    def test_frozen_protocol_schema_and_64_fastmcp_tools(self) -> None:
         self.assertEqual(PROTOCOL_VERSION, 1)
         self.assertEqual(SCHEMA_VERSION, 9)
 
         ok, errors = validate_registry()
         self.assertTrue(ok, f"Registry validation failed: {errors}")
-        self.assertEqual(len(CAPABILITY_REGISTRY), 60)
-        self.assertEqual(len(ALL_TOOL_NAMES), 60)
+        self.assertEqual(len(CAPABILITY_REGISTRY), 64)
+        self.assertEqual(len(ALL_TOOL_NAMES), 64)
 
         srv = create_snow_mcp_server()
         srv_tools = asyncio.run(srv.list_tools())
-        self.assertEqual(len(srv_tools), 60)
+        self.assertEqual(len(srv_tools), 64)
         self.assertEqual({t.name for t in srv_tools}, set(CAPABILITY_REGISTRY.keys()))
 
     def test_ui_files_have_zero_emojis_and_zero_external_cdns(self) -> None:
@@ -139,19 +139,19 @@ class TestStage6CWS4UpdaterAndWebUiArchive(unittest.TestCase):
             )
             req = type("Req", (), {"headers": {}, "path": "/api/v1/app/update-info"})()
 
-            apk_70 = tmp_path / "SNOW-Mobile-7.0.0.apk"
-            apk_70.write_bytes(b"PK70")
-            srv._get_staged_apk_path = lambda: apk_70
-            meta_70 = json.loads(asyncio.run(srv.handle_app_update_info(req)).text)
-            self.assertEqual(meta_70["version_name"], "7.0.0")
-            self.assertEqual(meta_70["version_code"], 5)
-
             apk_71 = tmp_path / "SNOW-Mobile-7.1.0.apk"
             apk_71.write_bytes(b"PK71")
             srv._get_staged_apk_path = lambda: apk_71
             meta_71 = json.loads(asyncio.run(srv.handle_app_update_info(req)).text)
             self.assertEqual(meta_71["version_name"], "7.1.0")
-            self.assertGreater(meta_71["version_code"], meta_70["version_code"])
+            self.assertEqual(meta_71["version_code"], 6)
+
+            apk_72 = tmp_path / "SNOW-Mobile-7.2.0.apk"
+            apk_72.write_bytes(b"PK72")
+            srv._get_staged_apk_path = lambda: apk_72
+            meta_72 = json.loads(asyncio.run(srv.handle_app_update_info(req)).text)
+            self.assertEqual(meta_72["version_name"], "7.2.0")
+            self.assertGreater(meta_72["version_code"], meta_71["version_code"])
 
     def test_build_web_ui_archive_and_atomic_updater_apply(self) -> None:
         build_spec = importlib.util.spec_from_file_location(
@@ -163,7 +163,7 @@ class TestStage6CWS4UpdaterAndWebUiArchive(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            zip_out = tmp_path / "snow-web-ui-7.0.0.zip"
+            zip_out = tmp_path / "snow-web-ui-7.1.0.zip"
             build_mod.build_web_ui_archive(REPO_ROOT / "src" / "snow" / "web" / "static", zip_out)
             self.assertTrue(zip_out.is_file())
             self.assertGreater(zip_out.stat().st_size, 10_000)
@@ -181,30 +181,30 @@ class TestStage6CWS4UpdaterAndWebUiArchive(unittest.TestCase):
                 self.assertTrue((override_dir / req).is_file())
 
             manifest = validate_manifest({
-                "version": "7.0.0",
-                "release_notes": "SNOW V7.0.0 release",
+                "version": "7.1.0",
+                "release_notes": "SNOW V7.1.0 release",
                 "web_ui": {
-                    "url": f"https://github.com/ayush77463/snow/releases/download/v7.0.0/{zip_out.name}",
+                    "url": f"https://github.com/ayush77463/snow/releases/download/v7.1.0/{zip_out.name}",
                     "filename": zip_out.name,
                     "sha256": sha_zip,
                     "size_bytes": zip_out.stat().st_size,
                 },
                 "desktop": {
-                    "url": "https://github.com/ayush77463/snow/releases/download/v7.0.0/SNOW-Setup-7.0.0.exe",
-                    "filename": "SNOW-Setup-7.0.0.exe",
+                    "url": "https://github.com/ayush77463/snow/releases/download/v7.1.0/SNOW-Setup-7.1.0.exe",
+                    "filename": "SNOW-Setup-7.1.0.exe",
                     "sha256": "a" * 64,
                     "size_bytes": 123456,
                 },
                 "android": {
-                    "version_code": 5,
-                    "version_name": "7.0.0",
-                    "apk_name": "SNOW-Mobile-7.0.0.apk",
+                    "version_code": 6,
+                    "version_name": "7.1.0",
+                    "apk_name": "SNOW-Mobile-7.1.0.apk",
                     "sha256": "b" * 64,
                     "size_bytes": 15700000,
                 },
             })
-            self.assertEqual(manifest["version"], "7.0.0")
-            self.assertEqual(manifest["android"]["version_code"], 5)
+            self.assertEqual(manifest["version"], "7.1.0")
+            self.assertEqual(manifest["android"]["version_code"], 6)
 
 
 if __name__ == "__main__":

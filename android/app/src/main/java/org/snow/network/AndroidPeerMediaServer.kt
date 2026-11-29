@@ -13,10 +13,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
@@ -98,7 +101,9 @@ class AndroidPeerMediaServer(
 ) {
     companion object {
         private const val TAG = "AndroidPeerMediaServer"
-        const val MAX_SCREEN_FRAME_BYTES = 524288
+        const val MAX_SCREEN_FRAME_BYTES = 1_572_864 // 1.5 MiB local 1080p frame cap
+        const val STALE_SESSION_MS = 15_000L
+        const val CLIENT_THREAD_POOL_SIZE = 16
         const val MAX_SMALL_JSON_BYTES = 32768
         const val MAX_HEADER_LINE_COUNT = 64
         const val MAX_HEADER_TOTAL_BYTES = 32768
@@ -127,6 +132,7 @@ class AndroidPeerMediaServer(
     private val isRunning = AtomicBoolean(false)
     private var serverSocket: SSLServerSocket? = null
     private var acceptThread: Thread? = null
+    private var clientExecutor: ExecutorService? = null
     private val screenSessions = ConcurrentHashMap<String, PeerScreenSlot>()
     private val transfers = ConcurrentHashMap<String, PeerTransferRecord>()
 
@@ -152,16 +158,67 @@ class AndroidPeerMediaServer(
         }
     }
 
-    fun getActiveSenders(): List<PeerScreenSlot> {
-        return screenSessions.values.filter { it.state == "STREAMING" }
+    private fun expireStaleScreenSessions(nowMs: Long = System.currentTimeMillis()) {
+        for ((key, slot) in screenSessions.entries) {
+            if (slot.state == "STREAMING" && (nowMs - slot.timestampMs) > STALE_SESSION_MS) {
+                screenSessions[key] = slot.copy(state = "STOPPED", frameBytes = null)
+            }
+        }
     }
 
-    fun getLatestFrame(senderId: String?): PeerScreenSlot? {
+    private fun isScreenRecipientAllowed(slot: PeerScreenSlot, requesterDeviceId: String?): Boolean {
+        val req = requesterDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        if (slot.senderDeviceId.equals(req, ignoreCase = true)) return true
+        if (slot.targetDeviceIds.isEmpty()) return true
+        return slot.targetDeviceIds.any {
+            it.equals("all", ignoreCase = true) || it.equals(req, ignoreCase = true)
+        }
+    }
+
+    private fun computeHonestRouteBadge(localAddress: InetAddress?): String {
+        val host = localAddress?.hostAddress?.trim().orEmpty()
+        if (localAddress?.isLoopbackAddress == true || host == "127.0.0.1" || host == "::1") {
+            return "USB • Zero Data"
+        }
+        if (host.startsWith("192.168.43.") ||
+            host.startsWith("192.168.49.") ||
+            host.startsWith("192.168.137.") ||
+            host.startsWith("172.20.10.")
+        ) {
+            return "Hotspot • Zero Data"
+        }
+        return "Wi-Fi • Zero Data"
+    }
+
+    fun getActiveSenders(
+        requesterDeviceId: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<PeerScreenSlot> {
+        expireStaleScreenSessions(nowMs)
+        return screenSessions.values.filter {
+            it.state == "STREAMING" && isScreenRecipientAllowed(it, requesterDeviceId)
+        }
+    }
+
+    fun getLatestFrame(
+        senderId: String?,
+        requesterDeviceId: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): PeerScreenSlot? {
+        expireStaleScreenSessions(nowMs)
         if (!senderId.isNullOrBlank()) {
             val slot = screenSessions[senderId]
-            return if (slot != null && slot.state == "STREAMING" && slot.frameBytes != null) slot else null
+            return if (slot != null &&
+                slot.state == "STREAMING" &&
+                slot.frameBytes != null &&
+                isScreenRecipientAllowed(slot, requesterDeviceId)
+            ) slot else null
         }
-        return screenSessions.values.firstOrNull { it.state == "STREAMING" && it.frameBytes != null }
+        return screenSessions.values.firstOrNull {
+            it.state == "STREAMING" &&
+                it.frameBytes != null &&
+                isScreenRecipientAllowed(it, requesterDeviceId)
+        }
     }
 
     /**
@@ -223,16 +280,20 @@ class AndroidPeerMediaServer(
             srv.bind(InetSocketAddress(requestedPort), 32)
             boundPort = srv.localPort
             serverSocket = srv
+            val executor = Executors.newFixedThreadPool(CLIENT_THREAD_POOL_SIZE) { r ->
+                Thread(r, "SnowPeerMediaConn").apply { isDaemon = true }
+            }
+            clientExecutor = executor
             isRunning.set(true)
 
             acceptThread = Thread {
                 while (isRunning.get()) {
                     try {
                         val sock = srv.accept() as SSLSocket
-                        Thread { handleClient(sock) }.apply {
-                            isDaemon = true
-                            name = "SnowPeerMediaConn"
-                            start()
+                        try {
+                            executor.execute { handleClient(sock) }
+                        } catch (_: Exception) {
+                            try { sock.close() } catch (_: Exception) {}
                         }
                     } catch (_: Exception) {
                         if (!isRunning.get()) break
@@ -243,7 +304,7 @@ class AndroidPeerMediaServer(
                 name = "SnowPeerMediaAccept"
                 start()
             }
-            SafeLog.i(TAG, "AndroidPeerMediaServer listening on TLS port $boundPort")
+            SafeLog.i(TAG, "AndroidPeerMediaServer listening on TLS port $boundPort (pool=$CLIENT_THREAD_POOL_SIZE)")
             true
         } catch (e: Exception) {
             SafeLog.w(TAG, "Failed starting AndroidPeerMediaServer on port $requestedPort: ${e.message}")
@@ -260,6 +321,10 @@ class AndroidPeerMediaServer(
         } catch (_: Exception) {}
         serverSocket = null
         acceptThread = null
+        try {
+            clientExecutor?.shutdownNow()
+        } catch (_: Exception) {}
+        clientExecutor = null
         screenSessions.clear()
     }
 
@@ -384,22 +449,27 @@ class AndroidPeerMediaServer(
                     handleCancelTransfer(output, tid, authedDeviceId)
                 }
 
-                // ---- Screen share endpoints (bounded <= 512 KiB JPEG frames) ----
+                // ---- Screen share endpoints (local 1080p bounded <= 1.5 MiB JPEG frames) ----
                 method == "POST" && path == "/api/v1/screen/frame" -> {
                     val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
                     if (contentLength < 0L || contentLength > MAX_SCREEN_FRAME_BYTES) {
                         writeJson(output, 413, JSONObject().put("error", "Payload exceeds $MAX_SCREEN_FRAME_BYTES bytes"))
                         return
                     }
+                    val headerSenderId = headers["x-snow-sender-id"]?.trim()
+                    if (!headerSenderId.isNullOrEmpty() && !headerSenderId.equals(authedDeviceId, ignoreCase = true)) {
+                        writeJson(output, 403, JSONObject().put("error", "Forbidden: sender_id does not match authenticated device"))
+                        return
+                    }
                     val body = if (contentLength > 0L) readExact(input, contentLength.toInt()) else ByteArray(0)
-                    val senderId = headers["x-snow-sender-id"] ?: headers["x-snow-device-id"] ?: authedDeviceId
+                    val senderId = authedDeviceId
                     val senderName = headers["x-snow-sender-name"] ?: senderId
                     val platform = headers["x-snow-sender-platform"] ?: "android"
                     val sessionId = headers["x-snow-session-id"] ?: UUID.randomUUID().toString().take(8)
                     val seq = headers["x-snow-frame-seq"]?.toLongOrNull() ?: 0L
                     val width = headers["x-snow-frame-width"]?.toIntOrNull() ?: 0
                     val height = headers["x-snow-frame-height"]?.toIntOrNull() ?: 0
-                    val fps = headers["x-snow-fps"]?.toFloatOrNull() ?: 2.0f
+                    val fps = headers["x-snow-fps"]?.toFloatOrNull() ?: 12.0f
                     val targets = headers["x-snow-target-device-ids"]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
                     screenSessions[senderId] = PeerScreenSlot(
                         senderDeviceId = senderId,
@@ -418,8 +488,9 @@ class AndroidPeerMediaServer(
                     writeJson(output, 200, JSONObject().put("status", "ACCEPTED").put("frame_size", body.size))
                 }
                 method == "GET" && path == "/api/v1/screen/senders" -> {
+                    val routeBadge = computeHonestRouteBadge(socket.localAddress)
                     val arr = JSONArray()
-                    getActiveSenders().forEach { s ->
+                    getActiveSenders(requesterDeviceId = authedDeviceId).forEach { s ->
                         arr.put(
                             JSONObject()
                                 .put("sender_device_id", s.senderDeviceId)
@@ -430,14 +501,15 @@ class AndroidPeerMediaServer(
                                 .put("frame_width", s.width)
                                 .put("frame_height", s.height)
                                 .put("fps", s.fps.toDouble())
-                                .put("route_badge", "Wi-Fi • Zero Data")
+                                .put("route_badge", routeBadge)
                                 .put("has_frame", s.frameBytes != null)
                         )
                     }
                     writeJson(output, 200, JSONObject().put("success", true).put("senders", arr))
                 }
                 method == "GET" && path == "/api/v1/screen/status" -> {
-                    val active = getActiveSenders()
+                    val routeBadge = computeHonestRouteBadge(socket.localAddress)
+                    val active = getActiveSenders(requesterDeviceId = authedDeviceId)
                     val arr = JSONArray()
                     active.forEach { s ->
                         arr.put(
@@ -450,6 +522,7 @@ class AndroidPeerMediaServer(
                                 .put("frame_width", s.width)
                                 .put("frame_height", s.height)
                                 .put("fps", s.fps.toDouble())
+                                .put("route_badge", routeBadge)
                                 .put("has_frame", s.frameBytes != null)
                         )
                     }
@@ -464,26 +537,38 @@ class AndroidPeerMediaServer(
                     )
                 }
                 method == "GET" && path == "/api/v1/screen/frame" -> {
-                    val senderId = extractQueryParam(query, "sender_id") ?: extractQueryParam(query, "device_id")
-                    val slot = getLatestFrame(senderId)
+                    val requestedSenderId = extractQueryParam(query, "sender_id") ?: extractQueryParam(query, "device_id")
+                    expireStaleScreenSessions()
+                    if (!requestedSenderId.isNullOrBlank()) {
+                        val rawSlot = screenSessions[requestedSenderId]
+                        if (rawSlot != null && rawSlot.state == "STREAMING" && !isScreenRecipientAllowed(rawSlot, authedDeviceId)) {
+                            writeJson(output, 403, JSONObject().put("error", "Forbidden: device not authorized to view this stream"))
+                            return
+                        }
+                    }
+                    val slot = getLatestFrame(requestedSenderId, requesterDeviceId = authedDeviceId)
                     val bytes = slot?.frameBytes
                     if (slot == null || bytes == null || bytes.isEmpty()) {
                         writeEmpty(output, 204)
                     } else {
-                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nX-Snow-Session-Id: ${slot.sessionId}\r\nX-Snow-Sender-Id: ${slot.senderDeviceId}\r\nX-Snow-Sender-Name: ${slot.senderName}\r\nX-Snow-Frame-Seq: ${slot.frameSeq}\r\nConnection: close\r\n\r\n"
+                        val routeBadge = computeHonestRouteBadge(socket.localAddress)
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nX-Snow-Session-Id: ${slot.sessionId}\r\nX-Snow-Sender-Id: ${slot.senderDeviceId}\r\nX-Snow-Sender-Name: ${slot.senderName}\r\nX-Snow-Frame-Seq: ${slot.frameSeq}\r\nX-Snow-Route-Badge: $routeBadge\r\nConnection: close\r\n\r\n"
                         output.write(hdr.toByteArray(Charsets.UTF_8))
                         output.write(bytes)
                         output.flush()
                     }
                 }
                 method == "POST" && path == "/api/v1/screen/stop" -> {
-                    val senderId = extractQueryParam(query, "sender_id")
+                    val requestedSenderId = extractQueryParam(query, "sender_id")
                         ?: extractQueryParam(query, "device_id")
                         ?: headers["x-snow-sender-id"]
-                        ?: headers["x-snow-device-id"]
                         ?: authedDeviceId
-                    setSessionStopped(senderId)
-                    writeJson(output, 200, JSONObject().put("status", "STOPPED").put("sender_device_id", senderId))
+                    if (!requestedSenderId.equals(authedDeviceId, ignoreCase = true)) {
+                        writeJson(output, 403, JSONObject().put("error", "Forbidden: only sender may stop this screen stream"))
+                        return
+                    }
+                    setSessionStopped(authedDeviceId)
+                    writeJson(output, 200, JSONObject().put("status", "STOPPED").put("sender_device_id", authedDeviceId))
                 }
                 method == "POST" && path == "/api/v1/screen/subscribe" -> {
                     writeJson(output, 200, JSONObject().put("success", true))

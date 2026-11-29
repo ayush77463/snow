@@ -2,6 +2,7 @@ package org.snow.capabilities
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +27,8 @@ import org.snow.security.SafeLog
 import org.snow.transfer.FileTransferClient
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ScreenTargetEndpoint(
     val deviceId: String,
@@ -33,12 +37,32 @@ data class ScreenTargetEndpoint(
     val useRelay: Boolean = false
 )
 
+enum class ScreenQualityProfile(
+    val key: String,
+    val label: String,
+    val maxLongEdge: Int,
+    val targetFps: Float,
+    val jpegQuality: Int
+) {
+    DATA_SAVER(key = "data_saver", label = "Data Saver", maxLongEdge = 720, targetFps = 5.0f, jpegQuality = 65),
+    BALANCED(key = "balanced", label = "Balanced", maxLongEdge = 1080, targetFps = 12.0f, jpegQuality = 80),
+    SMOOTH_HD(key = "smooth_hd", label = "Smooth HD", maxLongEdge = 1080, targetFps = 20.0f, jpegQuality = 82);
+
+    companion object {
+        fun fromKey(raw: String?): ScreenQualityProfile {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return values().firstOrNull { it.key == clean } ?: BALANCED
+        }
+    }
+}
+
 /**
  * Continuous live screen streaming capability using Android MediaProjection.
  *
- * Captures screen frames, scales them to bounded dimensions (max long edge 720px),
- * compresses them to JPEG (quality 70), and POSTs them over authenticated HTTPS (port 8766)
- * at a bounded rate (default 2 FPS, configurable 1-5 FPS).
+ * Captures screen frames, scales them according to the selected [ScreenQualityProfile]
+ * (default Balanced: 1080px, 12 FPS, JPEG 80; up to 20 FPS Smooth HD on LAN/USB),
+ * compresses to JPEG (<= 1.5 MiB local / <= 512 KiB & <= 5 FPS for E2E Remote Relay),
+ * and fans out via non-blocking per-target conflated channels so a slow viewer never stalls LAN.
  *
  * Strict separation: The WSS control plane (port 8765) carries only session metadata
  * and never raw or Base64 image payloads.
@@ -49,12 +73,17 @@ class LiveScreenStreamHandler(
 ) {
     companion object {
         private const val TAG = "LiveScreenStreamHandler"
-        const val MAX_LONG_EDGE = 720
-        const val MAX_FRAME_BYTES = 524288L // 512 KiB
-        const val DEFAULT_FPS = 2.0f
+        const val MAX_LONG_EDGE = 1080
+        const val MAX_FRAME_BYTES = 1_572_864L // 1.5 MiB local 1080p frame cap
+        const val RELAY_MAX_FRAME_BYTES = 524_288L // 512 KiB E2E relay frame cap
+        const val RELAY_MAX_LONG_EDGE = 720
+        const val RELAY_MAX_FPS = 5.0f
+        const val RELAY_MIN_INTERVAL_MS = 200L
+        const val RELAY_JPEG_QUALITY = 65
+        const val DEFAULT_FPS = 12.0f
         const val MIN_FPS = 1.0f
-        const val MAX_FPS = 5.0f
-        const val JPEG_QUALITY = 70
+        const val MAX_FPS = 20.0f
+        const val JPEG_QUALITY = 80
 
         /**
          * Test hooks for deterministic automated JVM unit testing.
@@ -96,6 +125,19 @@ class LiveScreenStreamHandler(
     private val _stats = MutableStateFlow(StreamStats())
     val stats: StateFlow<StreamStats> = _stats.asStateFlow()
 
+    internal data class TargetFrameEnvelope(
+        val frameBytes: ByteArray,
+        val relayFrameBytes: ByteArray?,
+        val sessionId: String,
+        val width: Int,
+        val height: Int,
+        val fps: Float,
+        val senderDeviceId: String,
+        val senderName: String,
+        val frameSeq: Long,
+        val capturedAtMs: Long = System.currentTimeMillis()
+    )
+
     @Volatile
     private var activeMediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -103,7 +145,12 @@ class LiveScreenStreamHandler(
     private var projectionCallback: MediaProjection.Callback? = null
     private var frameLoopJob: Job? = null
     private val handlerScope = CoroutineScope(Dispatchers.IO)
-    private val reusableBaos = ByteArrayOutputStream(64 * 1024)
+    private val reusableBaos = ByteArrayOutputStream(128 * 1024)
+    private val targetChannels = ConcurrentHashMap<String, Channel<TargetFrameEnvelope>>()
+    private val targetWorkerJobs = ConcurrentHashMap<String, Job>()
+
+    @Volatile
+    private var currentQualityProfile: ScreenQualityProfile = ScreenQualityProfile.BALANCED
 
     @Volatile
     private var currentSessionId: String? = null
@@ -152,7 +199,8 @@ class LiveScreenStreamHandler(
         projection: MediaProjection,
         serverHost: String,
         transferPort: Int = 8766,
-        targetFps: Float = DEFAULT_FPS,
+        qualityProfile: ScreenQualityProfile = ScreenQualityProfile.BALANCED,
+        targetFps: Float = qualityProfile.targetFps,
         targetIds: List<String> = emptyList(),
         senderDeviceId: String = "",
         senderName: String = "Android Phone",
@@ -170,6 +218,7 @@ class LiveScreenStreamHandler(
             targets = if (serverHost.isNotBlank() || endpoint.useRelay) listOf(endpoint) else emptyList(),
             explicitTargetIds = cleanIds,
             legacyFallbackRelay = true,
+            qualityProfile = qualityProfile,
             targetFps = targetFps,
             senderDeviceId = senderDeviceId,
             senderName = senderName,
@@ -178,13 +227,14 @@ class LiveScreenStreamHandler(
     }
 
     /**
-     * Start continuous live screen streaming with concurrent fan-out across multiple endpoints
+     * Start continuous live screen streaming with concurrent non-blocking fan-out across endpoints
      * (e.g. PC port 8766, Android peer media port 8769, and/or E2E remote relay).
      */
     fun startStreamingTargets(
         projection: MediaProjection,
         targets: List<ScreenTargetEndpoint>,
-        targetFps: Float = DEFAULT_FPS,
+        qualityProfile: ScreenQualityProfile = ScreenQualityProfile.BALANCED,
+        targetFps: Float = qualityProfile.targetFps,
         senderDeviceId: String = "",
         senderName: String = "Android Phone",
         initialViewerCount: Int = 1
@@ -197,6 +247,7 @@ class LiveScreenStreamHandler(
             targets = deduped,
             explicitTargetIds = deduped.map { it.deviceId }.filter { it.isNotBlank() }.distinct(),
             legacyFallbackRelay = false,
+            qualityProfile = qualityProfile,
             targetFps = targetFps,
             senderDeviceId = senderDeviceId,
             senderName = senderName,
@@ -209,6 +260,7 @@ class LiveScreenStreamHandler(
         targets: List<ScreenTargetEndpoint>,
         explicitTargetIds: List<String>,
         legacyFallbackRelay: Boolean,
+        qualityProfile: ScreenQualityProfile,
         targetFps: Float,
         senderDeviceId: String,
         senderName: String,
@@ -225,6 +277,7 @@ class LiveScreenStreamHandler(
 
         val clampedFps = targetFps.coerceIn(MIN_FPS, MAX_FPS)
         val sessionId = UUID.randomUUID().toString().take(8)
+        currentQualityProfile = qualityProfile
         currentSessionId = sessionId
         activeTargets = targets
         targetDeviceIds = explicitTargetIds.ifEmpty {
@@ -242,12 +295,12 @@ class LiveScreenStreamHandler(
         val rawHeight = metrics.heightPixels
         val densityDpi = metrics.densityDpi
 
-        // Scale to bounded dimensions (max long edge 720, preserving aspect ratio)
-        val (targetWidth, targetHeight) = computeScaledDimensions(rawWidth, rawHeight, MAX_LONG_EDGE)
+        // Scale to selected quality profile max long edge while preserving aspect ratio
+        val (targetWidth, targetHeight) = computeScaledDimensions(rawWidth, rawHeight, qualityProfile.maxLongEdge)
 
         SafeLog.i(
             TAG,
-            "Initializing screen stream: ${targetWidth}x${targetHeight} @ ${clampedFps} FPS (session=$sessionId, targets=${targets.size})"
+            "Initializing screen stream (${qualityProfile.label}): ${targetWidth}x${targetHeight} @ ${clampedFps} FPS (session=$sessionId, targets=${targets.size})"
         )
 
         try {
@@ -326,8 +379,203 @@ class LiveScreenStreamHandler(
         return sb.toString()
     }
 
+    internal fun prepareRelayJpegBytes(frameBytes: ByteArray): ByteArray? {
+        if (frameBytes.isEmpty()) return null
+        val decoded = try {
+            BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
+        } catch (_: Exception) {
+            null
+        }
+        if (decoded == null) {
+            // Non-bitmap test fixture bytes (<= 512 KiB) pass through untouched.
+            return if (frameBytes.size.toLong() <= RELAY_MAX_FRAME_BYTES) frameBytes else null
+        }
+        var scaled: Bitmap? = null
+        try {
+            val (rw, rh) = computeScaledDimensions(decoded.width, decoded.height, RELAY_MAX_LONG_EDGE)
+            val needsResize = decoded.width > rw || decoded.height > rh
+            if (!needsResize && frameBytes.size.toLong() <= RELAY_MAX_FRAME_BYTES) {
+                return frameBytes
+            }
+            val src = if (needsResize) {
+                Bitmap.createScaledBitmap(decoded, rw, rh, true).also { scaled = it }
+            } else {
+                decoded
+            }
+            val baos = ByteArrayOutputStream(64 * 1024)
+            for (q in intArrayOf(RELAY_JPEG_QUALITY, 50, 38)) {
+                baos.reset()
+                src.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                val out = baos.toByteArray()
+                if (out.size.toLong() <= RELAY_MAX_FRAME_BYTES) {
+                    return out
+                }
+            }
+            return null
+        } catch (_: Exception) {
+            return if (frameBytes.size.toLong() <= RELAY_MAX_FRAME_BYTES) frameBytes else null
+        } finally {
+            try {
+                if (scaled != null && scaled !== decoded && scaled?.isRecycled == false) {
+                    scaled?.recycle()
+                }
+            } catch (_: Exception) {}
+            try {
+                if (!decoded.isRecycled) decoded.recycle()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun targetChannelKey(endpoint: ScreenTargetEndpoint): String {
+        return "${endpoint.deviceId.lowercase()}|${endpoint.host}|${endpoint.transferPort}|${endpoint.useRelay}"
+    }
+
+    private suspend fun sendEnvelopeToSingleTarget(
+        endpoint: ScreenTargetEndpoint,
+        envelope: TargetFrameEnvelope
+    ): Boolean {
+        val targetHook = mockTargetFramePoster
+        val legacyHook = mockFramePoster
+        val useRelay = endpoint.useRelay || (legacyFallbackRelayEnabled && relayMediaSender != null)
+        val payloadBytes = if (useRelay) {
+            envelope.relayFrameBytes ?: prepareRelayJpegBytes(envelope.frameBytes) ?: return false
+        } else {
+            if (envelope.frameBytes.size.toLong() > MAX_FRAME_BYTES) return false
+            envelope.frameBytes
+        }
+        val effectiveFps = if (useRelay) minOf(envelope.fps, RELAY_MAX_FPS) else envelope.fps
+
+        if (targetHook != null || legacyHook != null) {
+            return try {
+                targetHook?.invoke(
+                    endpoint,
+                    payloadBytes,
+                    envelope.sessionId,
+                    envelope.width,
+                    envelope.height,
+                    effectiveFps
+                ) ?: legacyHook?.invoke(
+                    payloadBytes,
+                    envelope.sessionId,
+                    envelope.width,
+                    envelope.height,
+                    effectiveFps
+                ) ?: false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val transferClient = transferClientProvider()
+        val targetMeta = mapOf(
+            "sender_device_id" to envelope.senderDeviceId,
+            "sender_name" to envelope.senderName,
+            "sender_platform" to "android",
+            "session_id" to envelope.sessionId,
+            "frame_seq" to envelope.frameSeq,
+            "frame_width" to envelope.width,
+            "frame_height" to envelope.height,
+            "fps" to effectiveFps,
+            "target_device_id" to endpoint.deviceId,
+            "target_device_ids" to listOf(endpoint.deviceId).filter { it.isNotBlank() }.ifEmpty { targetDeviceIds }
+        )
+        return try {
+            var ok = false
+            if (useRelay) {
+                ok = relayMediaSenderForTarget?.invoke(endpoint, targetMeta, payloadBytes)
+                    ?: relayMediaSender?.invoke(targetMeta, payloadBytes)
+                    ?: false
+            }
+            if (!ok && !endpoint.useRelay &&
+                endpoint.host.isNotBlank() &&
+                !endpoint.host.startsWith("ws://", ignoreCase = true) &&
+                !endpoint.host.startsWith("wss://", ignoreCase = true)
+            ) {
+                ok = transferClient?.postScreenFrame(
+                    serverHost = endpoint.host,
+                    transferPort = endpoint.transferPort,
+                    frameBytes = payloadBytes,
+                    sessionId = envelope.sessionId,
+                    width = envelope.width,
+                    height = envelope.height,
+                    fps = effectiveFps,
+                    senderId = envelope.senderDeviceId.ifBlank { null },
+                    senderName = envelope.senderName,
+                    senderPlatform = "android",
+                    frameSeq = envelope.frameSeq,
+                    targetDeviceIds = listOf(endpoint.deviceId).filter { it.isNotBlank() }.ifEmpty { targetDeviceIds }
+                ) ?: false
+            }
+            ok
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "Frame push to ${endpoint.deviceId}/${endpoint.host}:${endpoint.transferPort} failed: ${e.message}")
+            false
+        }
+    }
+
+    internal fun startConflatedTargetWorkers(
+        targets: List<ScreenTargetEndpoint>,
+        scope: CoroutineScope = handlerScope,
+        onTargetSent: (() -> Unit)? = null
+    ) {
+        stopConflatedTargetWorkers()
+        val effective = targets.ifEmpty {
+            listOf(ScreenTargetEndpoint(deviceId = "", host = "", transferPort = 8766, useRelay = relayMediaSender != null))
+        }
+        effective.forEach { endpoint ->
+            val key = targetChannelKey(endpoint)
+            val channel = Channel<TargetFrameEnvelope>(Channel.CONFLATED)
+            targetChannels[key] = channel
+            val workerJob = scope.launch {
+                var lastRelayPushMs = 0L
+                val isRelayTarget = endpoint.useRelay || (legacyFallbackRelayEnabled && relayMediaSender != null)
+                for (envelope in channel) {
+                    if (isRelayTarget) {
+                        val now = System.currentTimeMillis()
+                        val waitMs = RELAY_MIN_INTERVAL_MS - (now - lastRelayPushMs)
+                        if (waitMs > 0L) {
+                            delay(waitMs)
+                        }
+                        lastRelayPushMs = System.currentTimeMillis()
+                    }
+                    val ok = sendEnvelopeToSingleTarget(endpoint, envelope)
+                    if (ok) {
+                        onTargetSent?.invoke()
+                    }
+                }
+            }
+            targetWorkerJobs[key] = workerJob
+        }
+    }
+
+    internal fun stopConflatedTargetWorkers() {
+        targetWorkerJobs.values.forEach { job ->
+            try {
+                job.cancel()
+            } catch (_: Exception) {}
+        }
+        targetWorkerJobs.clear()
+        targetChannels.values.forEach { ch ->
+            try {
+                ch.close()
+            } catch (_: Exception) {}
+        }
+        targetChannels.clear()
+    }
+
+    internal fun enqueueFrameToConflatedWorkers(envelope: TargetFrameEnvelope): Int {
+        var offered = 0
+        targetChannels.values.forEach { channel ->
+            if (channel.trySend(envelope).isSuccess) {
+                offered++
+            }
+        }
+        return offered
+    }
+
     /**
      * Fan out a captured JPEG frame concurrently across all configured targets (PC 8766, Android peer 8769, Relay).
+     * When conflated workers are active during live capture, enqueues non-blockingly into each target's conflated channel.
      */
     internal suspend fun transmitFrameToTargets(
         targets: List<ScreenTargetEndpoint>,
@@ -340,76 +588,31 @@ class LiveScreenStreamHandler(
         senderName: String,
         frameSeq: Long
     ): Boolean {
-        val targetHook = mockTargetFramePoster
-        val legacyHook = mockFramePoster
         val effectiveTargets = targets.ifEmpty {
             listOf(ScreenTargetEndpoint(deviceId = "", host = "", transferPort = 8766, useRelay = relayMediaSender != null))
         }
+        val anyRelay = effectiveTargets.any { it.useRelay || (legacyFallbackRelayEnabled && relayMediaSender != null) }
+        val relayBytes = if (anyRelay) prepareRelayJpegBytes(frameBytes) else null
+        val envelope = TargetFrameEnvelope(
+            frameBytes = frameBytes,
+            relayFrameBytes = relayBytes,
+            sessionId = sessionId,
+            width = width,
+            height = height,
+            fps = fps,
+            senderDeviceId = senderDeviceId,
+            senderName = senderName,
+            frameSeq = frameSeq
+        )
 
-        if (targetHook != null || legacyHook != null) {
-            return coroutineScope {
-                effectiveTargets.map { endpoint ->
-                    async(Dispatchers.IO) {
-                        try {
-                            targetHook?.invoke(endpoint, frameBytes, sessionId, width, height, fps)
-                                ?: legacyHook?.invoke(frameBytes, sessionId, width, height, fps)
-                                ?: false
-                        } catch (_: Exception) {
-                            false
-                        }
-                    }
-                }.awaitAll().any { it }
-            }
+        if (targetChannels.isNotEmpty() && mockFramePoster == null && mockTargetFramePoster == null) {
+            return enqueueFrameToConflatedWorkers(envelope) > 0
         }
 
-        val transferClient = transferClientProvider()
         return coroutineScope {
-            targets.map { endpoint ->
+            effectiveTargets.map { endpoint ->
                 async(Dispatchers.IO) {
-                    try {
-                        val targetMeta = mapOf(
-                            "sender_device_id" to senderDeviceId,
-                            "sender_name" to senderName,
-                            "sender_platform" to "android",
-                            "session_id" to sessionId,
-                            "frame_seq" to frameSeq,
-                            "frame_width" to width,
-                            "frame_height" to height,
-                            "fps" to fps,
-                            "target_device_id" to endpoint.deviceId,
-                            "target_device_ids" to listOf(endpoint.deviceId).filter { it.isNotBlank() }.ifEmpty { targetDeviceIds }
-                        )
-                        var ok = false
-                        if (endpoint.useRelay || (legacyFallbackRelayEnabled && relayMediaSender != null)) {
-                            ok = relayMediaSenderForTarget?.invoke(endpoint, targetMeta, frameBytes)
-                                ?: relayMediaSender?.invoke(targetMeta, frameBytes)
-                                ?: false
-                        }
-                        if (!ok && !endpoint.useRelay &&
-                            endpoint.host.isNotBlank() &&
-                            !endpoint.host.startsWith("ws://", ignoreCase = true) &&
-                            !endpoint.host.startsWith("wss://", ignoreCase = true)
-                        ) {
-                            ok = transferClient?.postScreenFrame(
-                                serverHost = endpoint.host,
-                                transferPort = endpoint.transferPort,
-                                frameBytes = frameBytes,
-                                sessionId = sessionId,
-                                width = width,
-                                height = height,
-                                fps = fps,
-                                senderId = senderDeviceId.ifBlank { null },
-                                senderName = senderName,
-                                senderPlatform = "android",
-                                frameSeq = frameSeq,
-                                targetDeviceIds = listOf(endpoint.deviceId).filter { it.isNotBlank() }.ifEmpty { targetDeviceIds }
-                            ) ?: false
-                        }
-                        ok
-                    } catch (e: Exception) {
-                        SafeLog.w(TAG, "Frame push to ${endpoint.deviceId}/${endpoint.host}:${endpoint.transferPort} failed: ${e.message}")
-                        false
-                    }
+                    sendEnvelopeToSingleTarget(endpoint, envelope)
                 }
             }.awaitAll().any { it }
         }
@@ -449,7 +652,14 @@ class LiveScreenStreamHandler(
         senderName: String = "Android Phone"
     ) {
         frameLoopJob?.cancel()
-        val intervalMs = (1000f / fps).toLong().coerceAtLeast(200L)
+        val intervalMs = (1000f / fps).toLong().coerceAtLeast(50L)
+        val useWorkers = mockFramePoster == null && mockTargetFramePoster == null
+        val confirmedTargetSends = java.util.concurrent.atomic.AtomicLong(0L)
+        if (useWorkers) {
+            startConflatedTargetWorkers(targets, handlerScope) {
+                confirmedTargetSends.incrementAndGet()
+            }
+        }
 
         frameLoopJob = handlerScope.launch {
             var frameCount = 0L
@@ -487,7 +697,7 @@ class LiveScreenStreamHandler(
                             }
                         } else null
                     } else {
-                        val res = acquireLatestFrameJpegWithDedup(reader, width, height)
+                        val res = acquireLatestFrameJpegWithDedup(reader, width, height, currentQualityProfile.jpegQuality)
                         if (res == null && _stats.value.deduplicatedSkips != dedupSkips) {
                             dedupSkips = _stats.value.deduplicatedSkips
                         }
@@ -498,7 +708,7 @@ class LiveScreenStreamHandler(
                         if (frameBytes.size.toLong() <= MAX_FRAME_BYTES) {
                             frameSeqCounter++
                             val seq = frameSeqCounter
-                            // 2. Transmit frame concurrently across all selected targets
+                            // 2. Non-blocking conflated fan-out across all selected targets
                             val sent = transmitFrameToTargets(
                                 targets = targets,
                                 frameBytes = frameBytes,
@@ -534,15 +744,20 @@ class LiveScreenStreamHandler(
                     SafeLog.w(TAG, "Frame capture error: ${e.message}")
                 }
 
-                // Maintain target FPS pace
+                // Maintain target FPS pace (supports up to 20 FPS = 50ms interval)
                 val elapsed = System.currentTimeMillis() - loopStartTime
-                val delayTime = (intervalMs - elapsed).coerceAtLeast(50L)
+                val delayTime = (intervalMs - elapsed).coerceAtLeast(10L)
                 delay(delayTime)
             }
         }
     }
 
-    private fun acquireLatestFrameJpegWithDedup(reader: ImageReader, width: Int, height: Int): ByteArray? {
+    private fun acquireLatestFrameJpegWithDedup(
+        reader: ImageReader,
+        width: Int,
+        height: Int,
+        jpegQuality: Int = currentQualityProfile.jpegQuality
+    ): ByteArray? {
         val image = try {
             reader.acquireLatestImage() ?: return null
         } catch (_: Exception) {
@@ -586,7 +801,7 @@ class LiveScreenStreamHandler(
 
             synchronized(reusableBaos) {
                 reusableBaos.reset()
-                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, reusableBaos)
+                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(30, 95), reusableBaos)
                 lastDims = dims
                 wasPausedZeroViewers = false
                 lastFrameSha256 = hash
@@ -655,6 +870,7 @@ class LiveScreenStreamHandler(
         try {
             frameLoopJob?.cancel()
             frameLoopJob = null
+            stopConflatedTargetWorkers()
 
             virtualDisplay?.release()
             virtualDisplay = null

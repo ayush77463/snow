@@ -844,7 +844,7 @@ class _BROWSEINFOW(ctypes.Structure):
 def pick_folder_dialog_win32(
     title: str = "Select SNOW Incoming Transfers Folder",
 ) -> dict[str, Any]:
-    """Open a native Win32 folder selection dialog with zero console flash."""
+    """Open a reliable foreground Windows folder picker with hidden topmost owner HWND."""
     if sys.platform != "win32":
         return {
             "success": False,
@@ -854,8 +854,51 @@ def pick_folder_dialog_win32(
             "error": "Native Win32 folder picker requires Windows.",
         }
 
+    # Prefer modern foreground PowerShell STA WinForms FolderBrowserDialog with topmost hidden owner
+    try:
+        import subprocess
+
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        escaped_title = str(title).replace("'", "''")
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "[System.Windows.Forms.Application]::EnableVisualStyles();"
+            "$owner = New-Object System.Windows.Forms.Form;"
+            "$owner.TopMost = $true; $owner.ShowInTaskbar = $false;"
+            "$owner.WindowState = [System.Windows.Forms.FormWindowState]::Minimized;"
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;"
+            f"$dlg.Description = '{escaped_title}';"
+            "$dlg.UseDescriptionForTitle = $true;"
+            "$dlg.ShowNewFolderButton = $true;"
+            "$res = $dlg.ShowDialog($owner);"
+            "$owner.Dispose();"
+            "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) { "
+            "  [Console]::Out.WriteLine('OK:' + $dlg.SelectedPath) "
+            "} else { [Console]::Out.WriteLine('CANCEL') }"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=115,
+            creationflags=create_no_window,
+            shell=False,
+        )
+        out = (proc.stdout or "").strip().splitlines()
+        last_line = out[-1].strip() if out else ""
+        if last_line.startswith("OK:"):
+            raw_selected = last_line[3:].strip()
+            if raw_selected:
+                chosen = str(Path(raw_selected).resolve())
+                return {"success": True, "selected": True, "cancelled": False, "path": chosen}
+        if last_line == "CANCEL" or proc.returncode == 0:
+            return {"success": True, "selected": False, "cancelled": True}
+    except Exception as ps_exc:
+        logger.debug("Modern STA folder picker fell back to Win32 SHBrowseForFolderW: %s", ps_exc)
+
     ole32 = ctypes.windll.ole32
     shell32 = ctypes.windll.shell32
+    user32 = ctypes.windll.user32
 
     ole32.CoInitializeEx.restype = ctypes.c_long
     ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
@@ -868,6 +911,7 @@ def pick_folder_dialog_win32(
     shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(_BROWSEINFOW)]
     shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
     shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
 
     hr = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
     need_uninit = hr in (0, 1)  # S_OK or S_FALSE
@@ -875,7 +919,7 @@ def pick_folder_dialog_win32(
     try:
         display_buf = ctypes.create_unicode_buffer(260)
         bi = _BROWSEINFOW()
-        bi.hwndOwner = None
+        bi.hwndOwner = user32.GetForegroundWindow()
         bi.pidlRoot = None
         bi.pszDisplayName = ctypes.cast(display_buf, ctypes.c_wchar_p)
         bi.lpszTitle = str(title)
@@ -918,4 +962,5 @@ def pick_folder_dialog_win32(
             try:
                 ole32.CoUninitialize()
             except Exception:
+                pass
                 pass

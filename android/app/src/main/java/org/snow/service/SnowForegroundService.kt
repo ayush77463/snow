@@ -845,6 +845,12 @@ class SnowForegroundService : Service() {
             }
         )
         if (success) {
+            peerHostManager.clipboardBufferListProvider = { limit ->
+                repo.exportClipboardBufferMaps(limit)
+            }
+            peerHostManager.onInboundClipboardUpdate = { callerId, action, data ->
+                repo.onInboundPeerClipboardEvent(callerId, action, data)
+            }
             val hs = peerHostManager.hostState.value
             discoveryManager.startPeerHostBeacon(
                 deviceId = identity.deviceId,
@@ -1217,6 +1223,9 @@ class SnowForegroundService : Service() {
 
                 if (projection != null) {
                     val targetIds = intent.getStringArrayListExtra(EXTRA_TARGET_IDS)?.toList().orEmpty()
+                    val qualityProfile = org.snow.capabilities.ScreenQualityProfile.fromKey(
+                        intent.getStringExtra(EXTRA_SCREEN_QUALITY)
+                    )
                     liveScreenHandler.onRevoked = {
                         demoteScreenShareNotification()
                     }
@@ -1262,6 +1271,7 @@ class SnowForegroundService : Service() {
                     val startPayload = mapOf(
                         "sender_name" to senderModelName,
                         "sender_platform" to "android",
+                        "quality_profile" to qualityProfile.key,
                         "target_device_ids" to (screenTargets.map { it.deviceId }.filter { it.isNotBlank() }.ifEmpty { targetIds })
                     )
                     if (client.connectionState.value == ConnectionState.CONNECTED &&
@@ -1286,6 +1296,7 @@ class SnowForegroundService : Service() {
                         liveScreenHandler.startStreamingTargets(
                             projection = projection,
                             targets = screenTargets,
+                            qualityProfile = qualityProfile,
                             senderDeviceId = devIdentity.deviceId,
                             senderName = senderModelName,
                             initialViewerCount = 1
@@ -1296,6 +1307,7 @@ class SnowForegroundService : Service() {
                             projection = projection,
                             serverHost = host,
                             transferPort = repo.resolveActiveTransferPort(),
+                            qualityProfile = qualityProfile,
                             targetIds = targetIds,
                             senderDeviceId = devIdentity.deviceId,
                             senderName = senderModelName,
@@ -2227,6 +2239,7 @@ class SnowForegroundService : Service() {
         const val EXTRA_RESULT_CODE = "org.snow.extra.RESULT_CODE"
         const val EXTRA_RESULT_DATA = "org.snow.extra.RESULT_DATA"
         const val EXTRA_TARGET_IDS = "org.snow.extra.TARGET_IDS"
+        const val EXTRA_SCREEN_QUALITY = "org.snow.extra.SCREEN_QUALITY"
 
         @Volatile
         var isUserDisconnected: Boolean = false
@@ -2312,16 +2325,19 @@ class SnowForegroundService : Service() {
             context.startService(intent)
         }
 
+        @JvmOverloads
         fun startScreenShare(
             context: Context,
             resultCode: Int,
             data: Intent,
-            targetDeviceIds: List<String> = emptyList()
+            targetDeviceIds: List<String> = emptyList(),
+            qualityProfileKey: String = "balanced"
         ) {
             val intent = Intent(context, SnowForegroundService::class.java).apply {
                 action = ACTION_START_SCREEN_SHARE
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_SCREEN_QUALITY, qualityProfileKey)
                 if (targetDeviceIds.isNotEmpty()) {
                     putStringArrayListExtra(EXTRA_TARGET_IDS, ArrayList(targetDeviceIds))
                 }

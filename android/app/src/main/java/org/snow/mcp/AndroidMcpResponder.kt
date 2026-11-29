@@ -1,11 +1,16 @@
 package org.snow.mcp
 
+import android.os.Environment
+import android.os.StatFs
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.snow.capabilities.AndroidCapabilityDispatcher
 import org.snow.protocol.SnowError
 import org.snow.security.SafeLog
+import java.io.File
+import java.net.URI
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
@@ -426,7 +431,7 @@ class AndroidMcpResponder(
                 "serverInfo",
                 JSONObject()
                     .put("name", "SNOW Android Native MCP")
-                    .put("version", "7.0.0")
+                    .put("version", "7.1.0")
                     .put("device_snow_id", localSnowIdProvider())
             )
         return jsonRpcResultResponse(rpcId, result) to newSessionId
@@ -498,6 +503,12 @@ class AndroidMcpResponder(
             return toolSuccessResult(rpcId, topo)
         }
 
+        if (toolName == "snow_mesh_health_summary") {
+            val summary = buildRedactedMeshHealthJson()
+            recordAudit(authRes.clientId!!, "snow_mesh_health_summary", localDeviceIdProvider(), "SUCCESS")
+            return toolSuccessResult(rpcId, summary)
+        }
+
         val spec = localTools.firstOrNull { it.name == toolName }
             ?: return jsonRpcErrorResponse(200, rpcId ?: JSONObject.NULL, -32601, "Unknown MCP tool '$toolName'.")
 
@@ -514,18 +525,92 @@ class AndroidMcpResponder(
             )
         }
 
+        // Tool-specific argument validation before approval/routing
+        when (toolName) {
+            "snow_android_open_url", "snow_web_open" -> {
+                val rawUrl = (argsMap["url"] as? String)?.trim().orEmpty()
+                val validUrl = validateHttpOrHttpsUrl(rawUrl)
+                    ?: run {
+                        recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_URL")
+                        return toolErrorResult(
+                            rpcId = rpcId,
+                            status = "INVALID_URL",
+                            error = "URL must use http:// or https:// with a valid host (dangerous schemes like file://, intent://, javascript: are blocked)."
+                        )
+                    }
+                argsMap["url"] = validUrl
+            }
+            "snow_youtube_play" -> {
+                val rawUrl = (argsMap["url"] as? String)?.trim().orEmpty()
+                val rawQuery = (argsMap["query"] as? String)?.trim().orEmpty()
+                val resolvedUrl = resolveYouTubeUrl(rawUrl, rawQuery)
+                    ?: run {
+                        recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                        return toolErrorResult(
+                            rpcId = rpcId,
+                            status = "INVALID_PAYLOAD",
+                            error = "Provide a valid youtube.com/youtu.be HTTPS URL or a non-empty search query."
+                        )
+                    }
+                argsMap["url"] = resolvedUrl
+            }
+            "snow_windows_brightness_set" -> {
+                val lvl = (argsMap["level"] as? Number)?.toInt()
+                if (lvl == null || lvl !in 0..100) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(rpcId, "INVALID_PAYLOAD", "Brightness level must be an integer between 0 and 100.")
+                }
+            }
+            "snow_windows_power_action" -> {
+                val act = (argsMap["action"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (act !in setOf("sleep", "hibernate", "restart", "shutdown")) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(
+                        rpcId = rpcId,
+                        status = "INVALID_PAYLOAD",
+                        error = "Power action '$act' is not allowlisted. Allowed: sleep, hibernate, restart, shutdown."
+                    )
+                }
+                argsMap["action"] = act
+                val rawDelay = (argsMap["delay_seconds"] as? Number)?.toInt() ?: 5
+                argsMap["delay_seconds"] = rawDelay.coerceIn(0, 300)
+            }
+        }
+
         // Resolve target cleanly (never silently fall back to another device)
         val requestedTarget = (argsMap["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             ?: (argsMap["target_device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
+        if (toolName == "snow_device_storage_summary") {
+            return executeDeviceStorageSummary(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+
+        val platformArg = (argsMap["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val localId = localDeviceIdProvider().trim()
         val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
-        val isTargetingLocal = if (spec.targetKind == "windows") {
-            false
-        } else {
-            requestedTarget == null ||
-                requestedTarget.equals(localId, ignoreCase = true) ||
-                requestedTarget.equals(localSnow, ignoreCase = true)
+        val isTargetingLocal = when {
+            spec.targetKind == "windows" -> false
+            toolName in setOf("snow_media_control", "snow_web_open", "snow_youtube_play") -> {
+                when (platformArg) {
+                    "windows", "desktop", "pc" -> false
+                    "android", "phone" -> requestedTarget == null ||
+                        requestedTarget.equals(localId, ignoreCase = true) ||
+                        requestedTarget.equals(localSnow, ignoreCase = true)
+                    else -> requestedTarget != null && (
+                        requestedTarget.equals(localId, ignoreCase = true) ||
+                            requestedTarget.equals(localSnow, ignoreCase = true)
+                        )
+                }
+            }
+            toolName.startsWith("snow_clipboard_buffer_") -> {
+                val hasWindowsPeer = peerDirectoryProvider().any { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
+                !hasWindowsPeer && (requestedTarget == null || requestedTarget.equals(localId, true) || requestedTarget.equals(localSnow, true))
+            }
+            else -> {
+                requestedTarget == null ||
+                    requestedTarget.equals(localId, ignoreCase = true) ||
+                    requestedTarget.equals(localSnow, ignoreCase = true)
+            }
         }
 
         if (isTargetingLocal) {
@@ -533,6 +618,88 @@ class AndroidMcpResponder(
         }
 
         return executeRemotePeerTool(rpcId, spec, requestedTarget, argsMap, authRes)
+    }
+
+    private fun checkOwnerApprovalGate(
+        rpcId: Any?,
+        spec: ToolSpec,
+        targetDeviceId: String,
+        targetDisplayId: String,
+        rawArgs: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse? {
+        val dynamicRequiresApproval = spec.requiresApproval || (
+            spec.name == "snow_windows_hotkey" &&
+                (rawArgs["shortcut"] as? String)?.trim()?.lowercase(Locale.ROOT) == "alt+f4"
+            )
+        if (!dynamicRequiresApproval) return null
+
+        val sanitizedParams = LinkedHashMap<String, Any?>()
+        for ((k, v) in rawArgs) {
+            if (k == "approval_id" || k in BLOCKED_CROSS_NETWORK_FIELDS) continue
+            if (k == "content" || k == "text") {
+                sanitizedParams[k] = "<${v?.toString()?.length ?: 0} chars>"
+            } else {
+                sanitizedParams[k] = v
+            }
+        }
+        val paramsHash = AndroidOAuthManager.sha256Hex(JSONObject(sanitizedParams).toString())
+
+        val approvalId = (rawArgs["approval_id"] as? String)?.trim().orEmpty()
+        if (approvalId.isEmpty()) {
+            val now = clockMs()
+            val reqId = "mcp_appr_" + AndroidOAuthManager.randomToken(12)
+            val rec = PendingApprovalRecord(
+                requestId = reqId,
+                clientId = authRes.clientId!!,
+                clientName = authRes.clientName ?: "AI Client",
+                toolName = spec.name,
+                action = spec.wireAction,
+                targetDeviceId = targetDisplayId,
+                riskLevel = spec.riskLevel,
+                reason = "${authRes.clientName ?: "AI Client"} requested '${spec.name}' on $targetDisplayId.",
+                paramsHash = paramsHash,
+                sanitizedSummary = sanitizedParams,
+                createdAtMs = now,
+                expiresAtMs = now + APPROVAL_TTL_MS
+            )
+            approvals[reqId] = rec
+            val snap = rec.toSnapshot()
+            onPendingToolApprovalsChanged?.invoke(listPendingToolApprovals())
+            onToolApprovalNotification?.invoke(snap)
+            recordAudit(authRes.clientId, spec.name, targetDeviceId, "APPROVAL_REQUIRED")
+            return toolErrorResult(
+                rpcId = rpcId,
+                status = "APPROVAL_REQUIRED",
+                error = "Action '${spec.name}' requires explicit owner approval.",
+                extraData = mapOf("approval_request_id" to reqId)
+            )
+        }
+
+        val rec = approvals[approvalId]
+        val now = clockMs()
+        val ok = if (rec != null) {
+            synchronized(rec) {
+                val valid = rec.approved &&
+                    !rec.rejected &&
+                    !rec.consumed &&
+                    now <= rec.expiresAtMs &&
+                    rec.clientId == authRes.clientId &&
+                    rec.action == spec.wireAction &&
+                    rec.paramsHash == paramsHash
+                if (valid) rec.consumed = true
+                valid
+            }
+        } else false
+        if (!ok) {
+            recordAudit(authRes.clientId!!, spec.name, targetDeviceId, "APPROVAL_REJECTED")
+            return toolErrorResult(
+                rpcId = rpcId,
+                status = "UNAUTHORIZED",
+                error = "Invalid, expired, unapproved, or mismatched approval_id."
+            )
+        }
+        return null
     }
 
     private suspend fun executeLocalAndroidTool(
@@ -552,74 +719,14 @@ class AndroidMcpResponder(
             )
         }
 
-        // Enforce owner approval gate for sensitive/write tools when caller lacks consumed approval_id
-        val sanitizedParams = LinkedHashMap<String, Any?>()
-        for ((k, v) in rawArgs) {
-            if (k == "approval_id" || k in BLOCKED_CROSS_NETWORK_FIELDS) continue
-            if (k == "content" || k == "text") {
-                sanitizedParams[k] = "<${v?.toString()?.length ?: 0} chars>"
-            } else {
-                sanitizedParams[k] = v
-            }
-        }
-        val paramsHash = AndroidOAuthManager.sha256Hex(JSONObject(sanitizedParams).toString())
-
-        if (spec.requiresApproval) {
-            val approvalId = (rawArgs["approval_id"] as? String)?.trim().orEmpty()
-            if (approvalId.isEmpty()) {
-                val now = clockMs()
-                val reqId = "mcp_appr_" + AndroidOAuthManager.randomToken(12)
-                val rec = PendingApprovalRecord(
-                    requestId = reqId,
-                    clientId = authRes.clientId!!,
-                    clientName = authRes.clientName ?: "AI Client",
-                    toolName = spec.name,
-                    action = spec.wireAction,
-                    targetDeviceId = localSnowIdProvider(),
-                    riskLevel = spec.riskLevel,
-                    reason = "${authRes.clientName ?: "AI Client"} requested '${spec.name}' on local Android device.",
-                    paramsHash = paramsHash,
-                    sanitizedSummary = sanitizedParams,
-                    createdAtMs = now,
-                    expiresAtMs = now + APPROVAL_TTL_MS
-                )
-                approvals[reqId] = rec
-                val snap = rec.toSnapshot()
-                onPendingToolApprovalsChanged?.invoke(listPendingToolApprovals())
-                onToolApprovalNotification?.invoke(snap)
-                recordAudit(authRes.clientId, spec.name, targetId, "APPROVAL_REQUIRED")
-                return toolErrorResult(
-                    rpcId = rpcId,
-                    status = "APPROVAL_REQUIRED",
-                    error = "Action '${spec.name}' requires explicit owner approval on Android.",
-                    extraData = mapOf("approval_request_id" to reqId)
-                )
-            } else {
-                val rec = approvals[approvalId]
-                val now = clockMs()
-                val ok = if (rec != null) {
-                    synchronized(rec) {
-                        val valid = rec.approved &&
-                            !rec.rejected &&
-                            !rec.consumed &&
-                            now <= rec.expiresAtMs &&
-                            rec.clientId == authRes.clientId &&
-                            rec.action == spec.wireAction &&
-                            rec.paramsHash == paramsHash
-                        if (valid) rec.consumed = true
-                        valid
-                    }
-                } else false
-                if (!ok) {
-                    recordAudit(authRes.clientId!!, spec.name, targetId, "APPROVAL_REJECTED")
-                    return toolErrorResult(
-                        rpcId = rpcId,
-                        status = "UNAUTHORIZED",
-                        error = "Invalid, expired, unapproved, or mismatched approval_id."
-                    )
-                }
-            }
-        }
+        checkOwnerApprovalGate(
+            rpcId = rpcId,
+            spec = spec,
+            targetDeviceId = targetId,
+            targetDisplayId = localSnowIdProvider(),
+            rawArgs = rawArgs,
+            authRes = authRes
+        )?.let { return it }
 
         // Re-check right before execution that client wasn't revoked and MCP is enabled
         if (!remoteMcpEnabledProvider()) {
@@ -711,6 +818,15 @@ class AndroidMcpResponder(
             )
         }
 
+        checkOwnerApprovalGate(
+            rpcId = rpcId,
+            spec = spec,
+            targetDeviceId = resolvedPeer.deviceId,
+            targetDisplayId = resolvedPeer.snowId.ifBlank { resolvedPeer.deviceId },
+            rawArgs = rawArgs,
+            authRes = authRes
+        )?.let { return it }
+
         val forwarder = peerActionForwarder ?: run {
             recordAudit(authRes.clientId!!, spec.name, resolvedPeer.deviceId, "ROUTING_UNAVAILABLE")
             return toolErrorResult(
@@ -754,6 +870,140 @@ class AndroidMcpResponder(
                 extraData = peerResp
             )
         }
+    }
+
+    private fun validateHttpOrHttpsUrl(rawUrl: String): String? {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty() || clean.length > 2048) return null
+        val lower = clean.lowercase(Locale.ROOT)
+        if (lower.startsWith("javascript:") || lower.startsWith("file:") || lower.startsWith("intent:") ||
+            lower.startsWith("content:") || lower.startsWith("data:")
+        ) {
+            return null
+        }
+        return try {
+            val uri = URI(clean)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (scheme !in setOf("http", "https")) return null
+            if (uri.host.isNullOrBlank()) return null
+            clean
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveYouTubeUrl(rawUrl: String, rawQuery: String): String? {
+        if (rawUrl.isNotBlank()) {
+            val valid = validateHttpOrHttpsUrl(rawUrl) ?: return null
+            val host = try { URI(valid).host?.lowercase(Locale.ROOT).orEmpty() } catch (_: Exception) { "" }
+            if (host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be") {
+                return valid
+            }
+            return null
+        }
+        if (rawQuery.isNotBlank()) {
+            return "https://www.youtube.com/results?search_query=${URLEncoder.encode(rawQuery, "UTF-8")}"
+        }
+        return null
+    }
+
+    private fun computeLocalAndroidStorageSummary(): JSONObject {
+        val path = try {
+            Environment.getDataDirectory()?.absolutePath ?: "/"
+        } catch (_: Exception) {
+            "/"
+        }
+        val (totalBytes, freeBytes) = try {
+            val stat = StatFs(path)
+            stat.totalBytes to stat.availableBytes
+        } catch (_: Exception) {
+            val rootFile = File(path)
+            rootFile.totalSpace to rootFile.usableSpace
+        }
+        val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+        return JSONObject()
+            .put("device_id", localDeviceIdProvider())
+            .put("snow_id", localSnowIdProvider())
+            .put("device_name", localDeviceNameProvider())
+            .put("platform", "android")
+            .put("mount_path", path)
+            .put("total_bytes", totalBytes)
+            .put("free_bytes", freeBytes)
+            .put("used_bytes", usedBytes)
+    }
+
+    private suspend fun executeDeviceStorageSummary(
+        rpcId: Any?,
+        spec: ToolSpec,
+        requestedTarget: String?,
+        argsMap: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val localId = localDeviceIdProvider().trim()
+        val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        val localWanted = requestedTarget == null ||
+            requestedTarget.equals(localId, ignoreCase = true) ||
+            requestedTarget.equals(localSnow, ignoreCase = true)
+        if (localWanted && !localCapabilityDispatcher.isActionAllowedByProfile("android_device_info")) {
+            recordAudit(authRes.clientId!!, spec.name, localId, "PERMISSION_DENIED")
+            return toolErrorResult(
+                rpcId = rpcId,
+                status = "PERMISSION_DENIED",
+                error = "Storage summary is blocked by active Android permission profile '${localCapabilityDispatcher.activePermissionProfile}'."
+            )
+        }
+        if (requestedTarget != null && !localWanted) {
+            return executeRemotePeerTool(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+        val resultObj = JSONObject()
+            .put("status", "success")
+            .put("local_android", computeLocalAndroidStorageSummary())
+        val onlineWin = peerDirectoryProvider().firstOrNull { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
+        val forwarder = peerActionForwarder
+        if (onlineWin != null && forwarder != null) {
+            val (peerResp, _) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                forwarder.invoke(onlineWin.deviceId, "device_storage_summary", emptyMap(), authRes.clientId!!)
+            } ?: (null to "timeout")
+            if (peerResp != null) {
+                resultObj.put("peer_storage", mapToJsonObject(peerResp))
+            }
+        }
+        recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
+        return toolSuccessResult(rpcId, resultObj)
+    }
+
+    private fun buildRedactedMeshHealthJson(): JSONObject {
+        val peers = peerDirectoryProvider()
+        val onlineCount = peers.count { it.isOnline }
+        val winCount = peers.count { it.deviceType.equals("windows", ignoreCase = true) }
+        val androidCount = peers.count { it.deviceType.equals("android", ignoreCase = true) || it.deviceType.equals("phone", ignoreCase = true) }
+        val fedCount = peers.count { it.isFederated }
+        val arr = JSONArray()
+        for (p in peers) {
+            arr.put(
+                JSONObject()
+                    .put("device_id", p.deviceId)
+                    .put("snow_id", p.snowId)
+                    .put("device_name", p.deviceName)
+                    .put("device_type", p.deviceType)
+                    .put("is_online", p.isOnline)
+                    .put("transport", p.transport)
+                    .put("is_federated", p.isFederated)
+            )
+        }
+        return JSONObject()
+            .put("status", "success")
+            .put("local_device_id", localDeviceIdProvider())
+            .put("local_snow_id", localSnowIdProvider())
+            .put("network_id", localNetworkIdProvider() ?: JSONObject.NULL)
+            .put("remote_mcp_enabled", remoteMcpEnabledProvider())
+            .put("total_peers", peers.size)
+            .put("online_peers", onlineCount)
+            .put("offline_peers", (peers.size - onlineCount).coerceAtLeast(0))
+            .put("windows_peers", winCount)
+            .put("android_peers", androidCount)
+            .put("federated_peers", fedCount)
+            .put("peers", arr)
     }
 
     private fun buildRedactedTopologyJson(): JSONObject {
@@ -860,7 +1110,53 @@ class AndroidMcpResponder(
             ToolSpec("snow_windows_file_read", "windows_file_read", "Read a file inside allowed Windows workspace directory.", "snow:read", true, false, false, "LOW", "windows",
                 schema(JSONObject().put("path", strProp("File path")).put("device_id", targetProp), listOf("path"))),
             ToolSpec("snow_windows_file_write", "windows_file_write", "Write a file inside allowed Windows workspace directory (requires approval).", "snow:write", false, true, true, "HIGH", "windows",
-                schema(JSONObject().put("path", strProp("File path")).put("content", strProp("File content")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("path", "content")))
+                schema(JSONObject().put("path", strProp("File path")).put("content", strProp("File content")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("path", "content"))),
+            // 18 Missing Windows/Mesh Tools for Android Native MCP Parity
+            ToolSpec("snow_windows_processes", "windows_processes", "List active Windows processes sorted by memory or CPU usage.", "snow:read", true, false, false, "LOW", "windows",
+                schema(JSONObject().put("limit", intProp("Maximum process count")).put("sort_by", strProp("memory|cpu")).put("device_id", targetProp))),
+            ToolSpec("snow_windows_launch_app", "windows_launch_app", "Launch a whitelisted Windows application.", "snow:execute", false, false, false, "MEDIUM", "windows",
+                schema(JSONObject().put("app_name", strProp("Whitelisted app key or name")).put("device_id", targetProp), listOf("app_name"))),
+            ToolSpec("snow_windows_active_window", "windows_active_window", "Query the active foreground window title and owning process on Windows.", "snow:read", true, false, false, "LOW", "windows",
+                schema(JSONObject().put("device_id", targetProp))),
+            ToolSpec("snow_windows_list_windows", "windows_list_windows", "List visible top-level windows on the Windows desktop.", "snow:read", true, false, false, "LOW", "windows",
+                schema(JSONObject().put("include_empty_titles", boolProp("Include windows with empty titles")).put("limit", intProp("Maximum windows")).put("device_id", targetProp))),
+            ToolSpec("snow_windows_focus_window", "windows_focus_window", "Focus an open Windows desktop window by hwnd, title substring, or process name.", "snow:write", false, false, false, "MEDIUM", "windows",
+                schema(JSONObject().put("hwnd", intProp("Window handle")).put("title_contains", strProp("Window title substring")).put("process_name", strProp("Process executable name")).put("device_id", targetProp))),
+            ToolSpec("snow_windows_notify", "windows_notify", "Display a bounded Windows desktop toast notification with title and message.", "snow:write", false, false, false, "LOW", "windows",
+                schema(JSONObject().put("title", strProp("Notification title")).put("message", strProp("Notification body")).put("device_id", targetProp), listOf("title", "message"))),
+            ToolSpec("snow_windows_lock_screen", "windows_lock_screen", "Lock the Windows workstation session (requires owner approval).", "snow:execute", false, true, true, "HIGH", "windows",
+                schema(JSONObject().put("approval_id", approvalProp).put("device_id", targetProp))),
+            ToolSpec("snow_windows_brightness_set", "windows_brightness_set", "Set primary Windows display brightness percentage between 0 and 100.", "snow:write", false, false, false, "LOW", "windows",
+                schema(JSONObject().put("level", intProp("Brightness level 0..100")).put("device_id", targetProp), listOf("level"))),
+            ToolSpec("snow_windows_hotkey", "windows_hotkey", "Trigger an allowlisted Windows keyboard shortcut (alt+f4 requires owner approval).", "snow:execute", false, true, false, "HIGH", "windows",
+                schema(JSONObject().put("shortcut", strProp("Allowlisted shortcut (win+d, alt+tab, ctrl+shift+s, win+tab, ctrl+c, ctrl+v, win+e, alt+f4)")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("shortcut"))),
+            ToolSpec("snow_windows_file_search", "windows_file_search", "Search for files by query name within permitted Windows directory roots.", "snow:read", true, false, false, "LOW", "windows",
+                schema(JSONObject().put("query", strProp("Case-insensitive filename query")).put("root_path", strProp("Optional allowed subdirectory")).put("limit", intProp("Max results")).put("device_id", targetProp), listOf("query"))),
+            ToolSpec("snow_windows_screenshot", "windows_screenshot", "Capture primary Windows desktop screenshot (requires owner approval).", "snow:read", true, false, true, "MEDIUM", "windows",
+                schema(JSONObject().put("approval_id", approvalProp).put("device_id", targetProp))),
+            ToolSpec("snow_media_control", "media_control", "Control media playback and volume across Windows or connected Android device.", "snow:write", false, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("action", strProp("play_pause|next|previous|volume_up|volume_down|mute|volume_set")).put("target", strProp("windows|android")).put("value", intProp("Optional volume 0..100")).put("device_id", targetProp), listOf("action"))),
+            ToolSpec("snow_web_open", "share_link", "Safely open an HTTP/HTTPS URL on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("url", strProp("Validated http:// or https:// URL")).put("target", strProp("windows|android")).put("device_id", targetProp), listOf("url"))),
+            ToolSpec("snow_youtube_play", "share_link", "Open a validated YouTube video/URL or search query on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("query", strProp("YouTube search query")).put("url", strProp("Direct YouTube HTTPS URL")).put("target", strProp("windows|android")).put("device_id", targetProp))),
+            ToolSpec("snow_clipboard_buffer_list", "clipboard_buffer_list", "List recent items in the SNOW shared clipboard ring buffer.", "snow:read", true, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("limit", intProp("Max items (default 15)")).put("device_id", targetProp))),
+            ToolSpec("snow_clipboard_buffer_add", "clipboard_buffer_add", "Add a text entry to the SNOW shared clipboard ring buffer (requires owner approval).", "snow:write", false, false, true, "MEDIUM", "cross_platform",
+                schema(JSONObject().put("text", strProp("UTF-8 clipboard text")).put("is_pinned", boolProp("Pin entry")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("text"))),
+            ToolSpec("snow_clipboard_buffer_apply", "clipboard_buffer_apply", "Apply an item from the shared clipboard buffer to PC or Android (requires approval).", "snow:write", false, false, true, "MEDIUM", "cross_platform",
+                schema(JSONObject().put("item_id", strProp("Clipboard buffer item_id")).put("target", strProp("pc|android")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("item_id"))),
+            ToolSpec("snow_mesh_health_summary", "mesh_health_summary", "Return a compact redacted summary of SNOW mesh health, peer counts, and transports.", "snow:read", true, false, false, "LOW", "mesh",
+                schema(JSONObject())),
+            // 4 New M4.7C v7.1.0 Tools
+            ToolSpec("snow_device_storage_summary", "device_storage_summary", "Read free, used, and total storage metrics across Windows drives and Android device.", "snow:read", true, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("device_id", targetProp))),
+            ToolSpec("snow_windows_network_info", "windows_network_info", "Inspect active Windows LAN IPv4 addresses, hotspot/Wi-Fi/USB link status, and Render Hub reachability (secret-redacted).", "snow:read", true, false, false, "LOW", "windows",
+                schema(JSONObject().put("device_id", targetProp))),
+            ToolSpec("snow_android_open_url", "share_link", "Open a validated http:// or https:// URL on Android (blocks file://, intent://, javascript:).", "snow:write", false, false, false, "LOW", "android",
+                schema(JSONObject().put("url", strProp("Validated http:// or https:// URL")).put("device_id", targetProp), listOf("url"))),
+            ToolSpec("snow_windows_power_action", "windows_power_action", "Execute an owner-approved Windows power action (sleep, hibernate, restart, shutdown).", "snow:execute", false, true, true, "CRITICAL", "windows",
+                schema(JSONObject().put("action", strProp("sleep|hibernate|restart|shutdown")).put("delay_seconds", intProp("Delay seconds (0..300)")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("action")))
         )
     }
 

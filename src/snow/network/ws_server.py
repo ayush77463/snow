@@ -892,8 +892,38 @@ class SnowWebSocketServer:
                 await self._handle_network_membership_proposal(client, message, data, session)
             elif action == "network_membership_vote":
                 await self._handle_network_membership_vote(client, message, data, session)
-            elif action in ("windows_lock_screen", "snow_windows_lock_screen"):
-                await self._send_engine_wss_result(client, message, "windows_lock_screen", data, ctx, session)
+            elif action in (
+                "windows_lock_screen",
+                "snow_windows_lock_screen",
+                "windows_processes",
+                "snow_windows_processes",
+                "windows_launch_app",
+                "snow_windows_launch_app",
+                "windows_active_window",
+                "snow_windows_active_window",
+                "windows_list_windows",
+                "snow_windows_list_windows",
+                "windows_focus_window",
+                "snow_windows_focus_window",
+                "windows_notify",
+                "snow_windows_notify",
+                "windows_brightness_set",
+                "snow_windows_brightness_set",
+                "windows_hotkey",
+                "snow_windows_hotkey",
+                "windows_file_search",
+                "snow_windows_file_search",
+                "windows_screenshot",
+                "snow_windows_screenshot",
+                "windows_network_info",
+                "snow_windows_network_info",
+                "device_storage_summary",
+                "snow_device_storage_summary",
+                "windows_power_action",
+                "snow_windows_power_action",
+            ):
+                canonical = action[5:] if action.startswith("snow_") else action
+                await self._send_engine_wss_result(client, message, canonical, data, ctx, session)
             else:
                 logger.warning("Rejected unsupported action '%s' from client [%s]",
                                action, client.connection_id)
@@ -4341,14 +4371,15 @@ class SnowWebSocketServer:
                 decl_canon = str(data.get("canonical_sha256") or "").strip().lower()
                 if len(decl_canon) == 64:
                     canonical_digest = decl_canon
+            effective_canonical = (canonical_digest or computed_sha256).lower()
 
             duplicate_top_item: Optional[dict[str, Any]] = None
+            if cb_buf is not None and hasattr(cb_buf, "hydrate_latest_image_canonical"):
+                try:
+                    cb_buf.hydrate_latest_image_canonical()
+                except Exception:
+                    pass
             if not user_initiated:
-                if cb_buf is not None and hasattr(cb_buf, "hydrate_latest_image_canonical"):
-                    try:
-                        cb_buf.hydrate_latest_image_canonical()
-                    except Exception:
-                        pass
                 if cb_buf is not None:
                     try:
                         with cb_buf._lock:
@@ -4358,7 +4389,7 @@ class SnowWebSocketServer:
                                 top_canon = (top_item.canonical_sha256 or "").lower()
                                 if (
                                     top_sha == computed_sha256.lower()
-                                    or (canonical_digest and top_canon and top_canon == canonical_digest.lower())
+                                    or (effective_canonical and top_canon and top_canon == effective_canonical)
                                 ):
                                     duplicate_top_item = top_item.to_metadata()
                     except Exception:
@@ -4369,17 +4400,17 @@ class SnowWebSocketServer:
                     last_sha = (getattr(self, "_last_processed_clipboard_hash", "") or persisted_sha).lower()
                     last_canon = (getattr(self, "_last_processed_canonical_hash", "") or persisted_canon).lower()
                     if (last_sha and last_sha == computed_sha256.lower()) or (
-                        canonical_digest and last_canon and last_canon == canonical_digest.lower()
+                        effective_canonical and last_canon and last_canon == effective_canonical
                     ):
                         duplicate_top_item = {
                             "item_id": None,
-                            "canonical_sha256": canonical_digest or last_canon,
+                            "canonical_sha256": effective_canonical,
                         }
 
             if duplicate_top_item is not None:
                 self._record_snow_clipboard_write(
                     sha256=computed_sha256,
-                    canonical_sha256=canonical_digest or "",
+                    canonical_sha256=effective_canonical,
                 )
                 for cid in self._active_sync_connections:
                     self._last_synced_clipboard_hash[cid] = computed_sha256
@@ -4405,6 +4436,11 @@ class SnowWebSocketServer:
             detected_mime = data.get("mime_type") or (
                 "image/jpeg" if img_bytes.startswith(b"\xff\xd8\xff") else "image/png"
             )
+            # Record hashes BEFORE calling set_image_sync so WM_CLIPBOARDUPDATE echoes never double-write
+            self._record_snow_clipboard_write(
+                sha256=computed_sha256,
+                canonical_sha256=effective_canonical,
+            )
             res = await asyncio.to_thread(self.capability_engine.clipboard.set_image_sync, target_path)
             if res.get("success"):
                 if sys.platform == "win32":
@@ -4415,7 +4451,7 @@ class SnowWebSocketServer:
                         pass
                 self._record_snow_clipboard_write(
                     sha256=computed_sha256,
-                    canonical_sha256=canonical_digest or "",
+                    canonical_sha256=effective_canonical,
                 )
                 for cid in self._active_sync_connections:
                     self._last_synced_clipboard_hash[cid] = computed_sha256
@@ -4427,6 +4463,11 @@ class SnowWebSocketServer:
                     mime_type=detected_mime,
                     user_initiated=user_initiated,
                 )
+                if item_meta and item_meta.get("canonical_sha256"):
+                    self._record_snow_clipboard_write(
+                        sha256=item_meta.get("sha256") or computed_sha256,
+                        canonical_sha256=item_meta["canonical_sha256"],
+                    )
                 if item_meta and item_meta.get("event_id"):
                     for cid in self._active_sync_connections:
                         self._last_synced_clipboard_event[cid] = item_meta["event_id"]
@@ -4923,8 +4964,22 @@ class SnowWebSocketServer:
 
         c_type = content.get("type")
         c_hash = content.get("sha256")
-        c_canon = content.get("canonical_sha256") or c_hash
+        c_canon = content.get("canonical_sha256") or ""
         temp_capture_file = content.get("file_path") if c_type == "image" else None
+        if c_type == "image" and not c_canon:
+            if temp_capture_file and Path(temp_capture_file).is_file():
+                try:
+                    from snow.capabilities.windows.clipboard import compute_canonical_image_digest
+                    raw_cap = Path(temp_capture_file).read_bytes()
+                    canon_calc, _, _ = compute_canonical_image_digest(raw_cap)
+                    del raw_cap
+                    c_canon = canon_calc or c_hash or ""
+                except Exception:
+                    c_canon = c_hash or ""
+            else:
+                c_canon = c_hash or ""
+        if not c_canon:
+            c_canon = c_hash or ""
         try:
             if not c_hash or c_type == "empty":
                 return
@@ -4962,10 +5017,10 @@ class SnowWebSocketServer:
                 return
             self._record_snow_clipboard_write(
                 sha256=c_hash or "",
-                canonical_sha256=(c_canon if c_type == "image" else "") or "",
+                canonical_sha256=(c_canon or c_hash or "") if c_type == "image" else "",
             )
 
-            # Add to shared clipboard buffer
+            # Add to shared clipboard buffer (never re-writing local PC OS clipboard on local capture)
             buffer_item = None
             if cb_buf:
                 if c_type == "text":
@@ -4989,10 +5044,10 @@ class SnowWebSocketServer:
                         if res.get("success") and res.get("item"):
                             buffer_item = res["item"]
                             c_hash = buffer_item.get("sha256") or c_hash
-                            c_canon = buffer_item.get("canonical_sha256") or c_canon
+                            c_canon = buffer_item.get("canonical_sha256") or c_canon or c_hash
                             self._record_snow_clipboard_write(
                                 sha256=c_hash or "",
-                                canonical_sha256=c_canon or "",
+                                canonical_sha256=c_canon or c_hash or "",
                             )
                 elif c_type in ("file", "file_bundle") and content.get("files"):
                     res = cb_buf.add_files(
@@ -5006,7 +5061,10 @@ class SnowWebSocketServer:
 
             # Broadcast clipboard_buffer_updated event with lightweight metadata to all authorized non-origin peers
             if buffer_item:
-                await self.broadcast_clipboard_buffer_event(buffer_item)
+                await self.broadcast_clipboard_buffer_event(
+                    buffer_item,
+                    exclude_device_id=buffer_item.get("origin_device_id") or buffer_item.get("source_device_id") or "desktop_windows",
+                )
 
             # Broadcast latest item push to clients with Instant Sync enabled
             if not self._active_sync_connections:

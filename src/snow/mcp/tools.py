@@ -1,7 +1,7 @@
 """Unified static MCP tool registry for SNOW.
 
 Exposes standardized MCP tools for both Windows and Android capabilities to AI assistants.
-All 60 tools are statically discoverable via list_tools, even when the Core or Android
+All 64 tools are statically discoverable via list_tools, even when the Core or Android
 device is currently offline.
 
 In Phase 8:
@@ -25,7 +25,7 @@ ALL_TOOL_NAMES: List[str] = [meta.name for meta in list_capabilities()]
 
 
 def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
-    """Register all 60 static MCP tools onto the provided FastMCP server instance."""
+    """Register all 64 static MCP tools onto the provided FastMCP server instance."""
     # Wrap server.tool to automatically populate MCP ToolAnnotations (readOnlyHint, destructiveHint)
     _orig_tool = server.tool
 
@@ -1153,6 +1153,66 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_android_clipboard_get(device_id: str = "") -> str:
         """Read current Android clipboard text subject to foreground lifecycle enforcement."""
         result = await bridge.android_clipboard_get(device_id=device_id)
+        return json.dumps(result, indent=2)
+
+    # =========================================================================
+    # M4.7C V7.1.0 Additions (61..64 -> 64 Total Tools)
+    # =========================================================================
+
+    @server.tool(
+        name="snow_device_storage_summary",
+        description=(
+            "Summarize free, used, and total storage metrics across Windows drives "
+            "and optionally an online connected Android device."
+        ),
+    )
+    async def snow_device_storage_summary(device_id: str = "") -> str:
+        """Read cross-device storage capacity summary."""
+        result = await bridge.device_storage_summary(device_id=device_id)
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_windows_network_info",
+        description=(
+            "Read active Windows LAN IPv4 addresses, hotspot/Wi-Fi/USB link state, "
+            "and Render Hub reachability (strictly secret-redacted)."
+        ),
+    )
+    async def snow_windows_network_info() -> str:
+        """Read secret-redacted Windows network diagnostics."""
+        result = await bridge.windows_network_info()
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_android_open_url",
+        description=(
+            "Validate and open an http:// or https:// URL on the connected Android phone "
+            "(strictly blocks file://, intent://, and javascript: schemes)."
+        ),
+    )
+    async def snow_android_open_url(url: str, device_id: str = "") -> str:
+        """Open a safe HTTP/HTTPS URL on a connected Android phone."""
+        result = await bridge.android_open_url(url=url, device_id=device_id)
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_windows_power_action",
+        description=(
+            "Execute an allowlisted Windows power control action (sleep, hibernate, restart, or shutdown). "
+            "Strictly requires explicit owner approval when invoked by AI callers."
+        ),
+    )
+    async def snow_windows_power_action(
+        action: str,
+        delay_seconds: int = 5,
+        approval_id: str = "",
+    ) -> str:
+        """Execute an owner-approved Windows power control action."""
+        result = await bridge.windows_power_action(
+            action=action,
+            delay_seconds=delay_seconds,
+            approval_id=approval_id,
+        )
         return json.dumps(result, indent=2)
 
 

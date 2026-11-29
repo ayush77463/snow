@@ -77,6 +77,14 @@ ENGINE_ACTION_MAP: dict[str, str] = {
     "snow_windows_notify": CAPABILITY_DESKTOP_STATUS,
     "windows_lock_screen": CAPABILITY_DESKTOP_APP_LAUNCH,
     "snow_windows_lock_screen": CAPABILITY_DESKTOP_APP_LAUNCH,
+    "windows_power_action": CAPABILITY_DESKTOP_EXEC,
+    "snow_windows_power_action": CAPABILITY_DESKTOP_EXEC,
+    "windows_network_info": CAPABILITY_DESKTOP_STATUS,
+    "snow_windows_network_info": CAPABILITY_DESKTOP_STATUS,
+    "device_storage_summary": CAPABILITY_DESKTOP_STATUS,
+    "snow_device_storage_summary": CAPABILITY_DESKTOP_STATUS,
+    "android_open_url": "share_link",
+    "snow_android_open_url": "share_link",
     # Processes
     "windows_processes": CAPABILITY_DESKTOP_STATUS,
     "desktop_processes": CAPABILITY_DESKTOP_STATUS,
@@ -511,6 +519,172 @@ class CapabilityEngine:
                 error=None if is_ok else res.get("error"),
             )
 
+        if action in ("windows_power_action", "snow_windows_power_action"):
+            power_act = str(params.get("action") or "").strip().lower()
+            delay_secs = params.get("delay_seconds", 5)
+            res = await self.system.execute_power_action(power_act, delay_seconds=delay_secs)
+            is_ok = bool(res.get("success"))
+            return CapabilityResponse(
+                success=is_ok,
+                status=res.get("status", "SUCCESS" if is_ok else "POWER_ACTION_FAILED"),
+                data=res,
+                error=None if is_ok else res.get("error"),
+            )
+
+        if action in ("windows_network_info", "snow_windows_network_info"):
+            from snow.core.config import resolve_default_hub_url
+            from snow.core.network import detect_usable_ipv4_addresses
+
+            ifaces = await asyncio.to_thread(detect_usable_ipv4_addresses)
+            active_ifaces = [
+                {
+                    "interface": i.interface_name,
+                    "ip_address": i.ip_address,
+                    "netmask": i.netmask,
+                    "is_up": bool(i.is_up),
+                    "transport_hint": (
+                        "hotspot"
+                        if i.ip_address.startswith(("192.168.43.", "192.168.49.", "192.168.137."))
+                        else "wifi_lan"
+                    ),
+                }
+                for i in ifaces
+            ]
+            usb_ready = False
+            try:
+                from snow.network.usb_transport import UsbAdbBridge
+                usb_ready = bool(getattr(self.core_server, "_usb_tunnel_active", False))
+            except Exception:
+                usb_ready = False
+
+            raw_hub = resolve_default_hub_url(db_manager=self.db_manager) or ""
+            redacted_hub = ""
+            if raw_hub:
+                parsed_h = urllib.parse.urlparse(raw_hub)
+                if parsed_h.scheme and parsed_h.hostname:
+                    port_part = f":{parsed_h.port}" if parsed_h.port else ""
+                    redacted_hub = f"{parsed_h.scheme}://{parsed_h.hostname}{port_part}"
+
+            relay_cli = getattr(self.core_server, "relay_client", None) if self.core_server else None
+            relay_connected = bool(relay_cli and getattr(relay_cli, "_is_connected", False))
+            cfg = getattr(self.core_server, "config", None) if self.core_server else None
+            return CapabilityResponse(
+                success=True,
+                status="SUCCESS",
+                data={
+                    "lan_ips": [i["ip_address"] for i in active_ifaces],
+                    "interfaces": active_ifaces,
+                    "hotspot_active": any(i["transport_hint"] == "hotspot" and i["is_up"] for i in active_ifaces),
+                    "wifi_active": any(i["transport_hint"] == "wifi_lan" and i["is_up"] for i in active_ifaces),
+                    "usb_active": usb_ready,
+                    "ports": {
+                        "wss": getattr(cfg, "ws_port", 8765),
+                        "transfer_https": getattr(cfg, "transfer_port", 8766),
+                    },
+                    "render_hub": {
+                        "configured": bool(redacted_hub),
+                        "url": redacted_hub,
+                        "connected": relay_connected,
+                    },
+                },
+            )
+
+        if action in ("device_storage_summary", "snow_device_storage_summary"):
+            from snow.capabilities.windows.files import get_available_drives
+
+            drives = await asyncio.to_thread(get_available_drives)
+            win_drives = []
+            win_total = 0
+            win_free = 0
+            for d in drives:
+                tot = int(d.get("total_bytes") or 0)
+                free = int(d.get("free_bytes") or 0)
+                used = max(0, tot - free) if tot > 0 else 0
+                win_total += tot
+                win_free += free
+                win_drives.append({
+                    "drive": d.get("drive"),
+                    "total_bytes": tot,
+                    "used_bytes": used,
+                    "free_bytes": free,
+                    "percent_used": d.get("percent_used"),
+                })
+
+            android_storage: Optional[dict[str, Any]] = None
+            target_dev = str(params.get("device_id") or params.get("target") or "").strip()
+            router = getattr(self, "session_router", None)
+            if router and hasattr(router, "route_request") and target_dev:
+                try:
+                    ares = await router.route_request(
+                        action="android_device_info",
+                        target=target_dev,
+                        data={},
+                        ctx=ctx,
+                        timeout=6.0,
+                    )
+                    if isinstance(ares, dict) and ares.get("success"):
+                        ad = ares.get("data") if isinstance(ares.get("data"), dict) else ares
+                        android_storage = {
+                            "device_id": target_dev,
+                            "available": True,
+                            "storage_total_bytes": ad.get("storage_total_bytes"),
+                            "storage_free_bytes": ad.get("storage_free_bytes"),
+                        }
+                except Exception as st_exc:
+                    android_storage = {"device_id": target_dev, "available": False, "error": str(st_exc)}
+
+            return CapabilityResponse(
+                success=True,
+                status="SUCCESS",
+                data={
+                    "windows": {
+                        "drives": win_drives,
+                        "total_bytes": win_total,
+                        "used_bytes": max(0, win_total - win_free),
+                        "free_bytes": win_free,
+                    },
+                    "android": android_storage,
+                },
+            )
+
+        if action in ("android_open_url", "snow_android_open_url"):
+            url = str(params.get("url") or "").strip()
+            parsed = urllib.parse.urlparse(url) if url else None
+            if (
+                not url
+                or parsed is None
+                or parsed.scheme.lower() not in ("http", "https")
+                or not parsed.netloc
+                or any(c in url for c in ("\r", "\n", "\0"))
+                or any(c.isspace() for c in url)
+            ):
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_URL_SCHEME",
+                    error="Only http:// and https:// URLs with a valid host are permitted.",
+                )
+            router = getattr(self, "session_router", None)
+            target = params.get("target") or params.get("device_id") or "android"
+            if not router or not hasattr(router, "route_request"):
+                return CapabilityResponse(
+                    success=False,
+                    status="DEVICE_OFFLINE",
+                    error="No SessionRouter available to open URL on Android.",
+                )
+            route_res = await router.route_request(
+                action="share_link",
+                target=target,
+                data={"url": url},
+                ctx=ctx,
+            )
+            is_ok = bool(route_res.get("success", False))
+            return CapabilityResponse(
+                success=is_ok,
+                status=route_res.get("status", "SUCCESS" if is_ok else "ERROR"),
+                data=route_res.get("data") if "data" in route_res else route_res,
+                error=route_res.get("error"),
+            )
+
         if action in ("windows_hotkey", "snow_windows_hotkey"):
             shortcut = params.get("shortcut", "")
             res = await self.system.send_hotkey(shortcut)
@@ -910,10 +1084,30 @@ class CapabilityEngine:
 
             c_type = item.get("content_type", "text")
             if target in ("pc", "windows", "local"):
+                def _pre_record_pc_clip(raw_sha: str = "", raw_canon: str = "") -> None:
+                    if self.core_server and getattr(self.core_server, "ws_server", None):
+                        ws_srv = self.core_server.ws_server
+                        eff_canon = (raw_canon or raw_sha) if c_type == "image" else ""
+                        if hasattr(ws_srv, "_record_snow_clipboard_write"):
+                            ws_srv._record_snow_clipboard_write(
+                                sha256=raw_sha,
+                                canonical_sha256=eff_canon,
+                            )
+
                 if c_type == "image":
                     img_path = self.clipboard_buffer.get_image_path(target_id)
                     if not img_path or not img_path.exists():
                         return CapabilityResponse(success=False, status="FILE_NOT_FOUND", error="Image file missing on disk.")
+                    canon_pre = item.get("canonical_sha256") or ""
+                    if not canon_pre and img_path.is_file():
+                        try:
+                            from snow.capabilities.windows.clipboard import compute_canonical_image_digest
+                            raw_b = img_path.read_bytes()
+                            canon_pre, _, _ = compute_canonical_image_digest(raw_b)
+                            del raw_b
+                        except Exception:
+                            canon_pre = ""
+                    _pre_record_pc_clip(item.get("sha256") or "", canon_pre or item.get("sha256") or "")
                     res = self.clipboard.set_image_sync(img_path)
                     is_ok = res.get("success", False)
                     apply_extra: dict[str, Any] = {}

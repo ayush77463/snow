@@ -285,9 +285,9 @@ def run_pipeline(
     sys.path.insert(0, str(repo_root / "src"))
     try:
         import snow as _snow_pkg
-        rel_ver = getattr(_snow_pkg, "__version__", "7.0.0")
+        rel_ver = getattr(_snow_pkg, "__version__", "7.1.0")
     except Exception:
-        rel_ver = "7.0.0"
+        rel_ver = "7.1.0"
 
     gradle_release_apk = repo_root / "android" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
     staged_apk = output_dir / f"SNOW-Mobile-{rel_ver}.apk"

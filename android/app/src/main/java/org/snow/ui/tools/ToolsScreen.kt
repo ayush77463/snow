@@ -95,6 +95,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import org.snow.capabilities.ScreenQualityProfile
 import org.snow.ui.ActiveTransferInfo
 import org.snow.ui.PcFileItem
 import org.snow.ui.SnowUiRepository
@@ -173,6 +174,8 @@ fun ToolsScreen(
     onSelectIncomingSender: (String) -> Unit = {},
     onCloseIncomingViewer: () -> Unit = {},
     eligibleScreenTargets: List<SnowUiRepository.ScreenShareTarget> = emptyList(),
+    selectedScreenQuality: ScreenQualityProfile = ScreenQualityProfile.BALANCED,
+    onSelectScreenQuality: (ScreenQualityProfile) -> Unit = {},
     onStartScreenShareWithTargets: (List<String>) -> Unit = { onToggleScreenShare(true) },
     activePermissionProfile: String = "full_control",
     // Terminal parameters
@@ -345,6 +348,8 @@ fun ToolsScreen(
                         onSelectIncomingSender = onSelectIncomingSender,
                         onCloseIncomingViewer = onCloseIncomingViewer,
                         eligibleScreenTargets = eligibleScreenTargets,
+                        selectedScreenQuality = selectedScreenQuality,
+                        onSelectScreenQuality = onSelectScreenQuality,
                         onStartScreenShareWithTargets = onStartScreenShareWithTargets,
                         activePermissionProfile = activePermissionProfile
                     )
@@ -874,19 +879,17 @@ private fun AppsToolView(
 
         if (isAndroidPeer) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SnowSectionHeader(title = "Peer Phone Apps (${filteredPeerApps.size})")
-                    SnowOutlinedButton(
-                        text = if (isPeerAppsLoading) "Loading..." else "Refresh",
-                        icon = Icons.Default.Refresh,
-                        onClick = onRefreshPeerApps,
-                        isLoading = isPeerAppsLoading
-                    )
-                }
+                SnowSectionHeader(
+                    title = "Peer Phone Apps (${filteredPeerApps.size})",
+                    trailing = {
+                        SnowOutlinedButton(
+                            text = if (isPeerAppsLoading) "Loading..." else "Refresh",
+                            icon = Icons.Default.Refresh,
+                            onClick = onRefreshPeerApps,
+                            isLoading = isPeerAppsLoading
+                        )
+                    }
+                )
             }
 
             if (isPeerAppsLoading && filteredPeerApps.isEmpty()) {
@@ -1364,6 +1367,8 @@ private fun ScreenToolView(
     onSelectIncomingSender: (String) -> Unit,
     onCloseIncomingViewer: () -> Unit,
     eligibleScreenTargets: List<SnowUiRepository.ScreenShareTarget>,
+    selectedScreenQuality: ScreenQualityProfile = ScreenQualityProfile.BALANCED,
+    onSelectScreenQuality: (ScreenQualityProfile) -> Unit = {},
     onStartScreenShareWithTargets: (List<String>) -> Unit,
     activePermissionProfile: String
 ) {
@@ -1590,6 +1595,25 @@ private fun ScreenToolView(
                                     selectedTargetIds = setOf(eligibleScreenTargets.first().deviceId)
                                     showTargetPicker = true
                                 }
+                            }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ScreenQualityProfile.values().forEach { profile ->
+                        SnowFilterChip(
+                            text = "${profile.label} (${profile.maxLongEdge}p ${profile.targetFps.toInt()}fps)",
+                            selected = selectedScreenQuality == profile,
+                            enabled = !isScreenSharing,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectScreenQuality(profile)
                             }
                         )
                     }

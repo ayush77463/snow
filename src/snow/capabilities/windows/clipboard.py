@@ -959,7 +959,9 @@ class WindowsClipboardManager:
                 return {"success": False, "status": "SAVE_FAILED", "error": f"Failed saving PNG (status {save_st})"}
 
             size = out_path.stat().st_size
-            sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+            raw_out = out_path.read_bytes()
+            sha256 = hashlib.sha256(raw_out).hexdigest()
+            canonical_sha, _, _ = compute_canonical_image_digest(raw_out)
             final_path = target_dir / f"clip_{sha256[:16]}.png"
             if final_path.exists():
                 try:
@@ -974,9 +976,11 @@ class WindowsClipboardManager:
                 "status": "SUCCESS",
                 "type": "image",
                 "mime_type": "image/png",
+                "format": "PNG",
                 "file_path": str(final_path),
                 "file_name": final_path.name,
                 "sha256": sha256,
+                "canonical_sha256": canonical_sha or sha256,
                 "size": size,
             }
         finally:

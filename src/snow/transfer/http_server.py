@@ -23,8 +23,9 @@ from snow.transfer.storage import CHUNK_SIZE, TransferStorageManager, compute_st
 
 logger = logging.getLogger(__name__)
 
-# Bounded maximum size for live screen share JPEG frame (512 KiB)
-MAX_SCREEN_FRAME_BYTES: int = 512 * 1024
+# Bounded maximum size for live screen share JPEG frame over local HTTP (1.5 MiB for 1080p)
+MAX_SCREEN_FRAME_BYTES: int = 1536 * 1024
+STALE_SCREEN_SESSION_SECONDS: float = 15.0
 
 
 class SnowHttpTransferServer:
@@ -850,6 +851,7 @@ class SnowHttpTransferServer:
             "frame_sha256": frame_sha,
             "device_id": sender_device_id,
             "sender_device_id": sender_device_id,
+            "poster_device_id": m.get("poster_device_id") or sess.get("poster_device_id") or sender_device_id,
             "sender_name": m.get("sender_name") or sess.get("sender_name") or sender_device_id,
             "sender_platform": m.get("sender_platform") or sess.get("sender_platform") or "unknown",
             "sender_network_id": m.get("sender_network_id") or sess.get("sender_network_id"),
@@ -890,10 +892,29 @@ class SnowHttpTransferServer:
                     cls.set_session_state(sender_id, "STOPPED")
 
     @classmethod
+    def _is_session_stale(cls, sess: Dict[str, Any], now: Optional[float] = None) -> bool:
+        """Expire screen sessions that have not received a frame update within 15 seconds."""
+        cur_now = float(now if now is not None else time.time())
+        ts = float(sess.get("timestamp") or 0.0)
+        if ts <= 0.0:
+            return False
+        return (cur_now - ts) > STALE_SCREEN_SESSION_SECONDS
+
+    @classmethod
+    def _expire_stale_sessions(cls, now: Optional[float] = None) -> None:
+        cur_now = float(now if now is not None else time.time())
+        for sender_id, sess in list(cls._screen_sessions.items()):
+            if sess.get("state") == "STREAMING" and cls._is_session_stale(sess, now=cur_now):
+                sess["state"] = "STOPPED"
+                sess.pop("frame_bytes", None)
+                sess["frame_size"] = 0
+
+    @classmethod
     def list_active_screen_streams(
         cls, requester_device_id: Optional[str] = None
     ) -> list[Dict[str, Any]]:
         """List active live stream metadata records authorized for requester."""
+        cls._expire_stale_sessions()
         streams: list[Dict[str, Any]] = []
         for sender_id, sess in cls._screen_sessions.items():
             if sess.get("state") != "STREAMING":
@@ -928,6 +949,7 @@ class SnowHttpTransferServer:
         requester_device_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Retrieve the latest frame dictionary for a requested sender (isolated per sender)."""
+        cls._expire_stale_sessions()
         if device_id:
             sess = cls._screen_sessions.get(device_id)
             if (
@@ -1059,6 +1081,7 @@ class SnowHttpTransferServer:
                 "sender_platform": sender_platform,
                 "target_device_ids": targets,
                 "route_badge": route_badge,
+                "poster_device_id": request.get("device_id") or request.headers.get("X-Snow-Device-Id") or sender_id,
             },
         )
         if not accepted:
@@ -1190,7 +1213,7 @@ class SnowHttpTransferServer:
         })
 
     async def handle_screen_stop(self, request: web.Request) -> web.Response:
-        """Stop an active screen streaming session."""
+        """Stop an active screen streaming session (sender/owner enforced for remote peers)."""
         requester_id = request.get("device_id") or request.headers.get("X-Snow-Device-Id")
         if requester_id and not self._is_screen_authorized(requester_id):
             return web.json_response({"error": "PERMISSION_DENIED"}, status=403)
@@ -1198,16 +1221,44 @@ class SnowHttpTransferServer:
         try:
             body = await request.json()
             if isinstance(body, dict):
-                device_id = body.get("device_id") or device_id
+                device_id = body.get("sender_id") or body.get("device_id") or device_id
         except Exception:
             pass
+        query_dev = request.query.get("sender_id") or request.query.get("device_id")
+        if query_dev:
+            device_id = query_dev
+
+        is_dashboard = requester_id in (None, "", "local_dashboard_proxy", "local_dashboard", "anonymous")
+        if not is_dashboard:
+            if not device_id or device_id == "all":
+                # Only stop requester's own session unless no other stream is active
+                others = [
+                    sid for sid, sess in self._screen_sessions.items()
+                    if sid != requester_id
+                    and sess.get("poster_device_id") != requester_id
+                    and sess.get("state") == "STREAMING"
+                ]
+                if others:
+                    return web.json_response(
+                        {"error": "PERMISSION_DENIED", "message": "Only stream sender may stop its stream."},
+                        status=403,
+                    )
+                device_id = requester_id
+            else:
+                target_sess = self._screen_sessions.get(device_id) or {}
+                poster_id = target_sess.get("poster_device_id") or device_id
+                if device_id != requester_id and poster_id != requester_id:
+                    return web.json_response(
+                        {"error": "PERMISSION_DENIED", "message": "Only stream sender may stop its stream."},
+                        status=403,
+                    )
 
         if device_id and device_id in self._screen_sessions:
             self.set_session_state(device_id, "STOPPED")
-        elif device_id in (None, "all", "local_dashboard_proxy", "anonymous"):
+        elif is_dashboard and device_id in (None, "all", "local_dashboard_proxy", "local_dashboard", "anonymous"):
             for d in list(self._screen_sessions.keys()):
                 self.set_session_state(d, "STOPPED")
-        return web.json_response({"status": "STOPPED"})
+        return web.json_response({"status": "STOPPED", "sender_device_id": device_id})
 
     async def handle_desktop_wallpaper(self, request: web.Request) -> web.Response:
         """Serve scaled Windows desktop wallpaper preview with ETag and 304 support."""
@@ -1295,8 +1346,12 @@ class SnowHttpTransferServer:
 
         def _infer_android_version_code(major: int, minor: int, patch: int) -> int:
             """Derive monotonically increasing Android versionCode without artificial ceilings."""
+            if (major, minor) >= (7, 2):
+                return 6 + (major - 7) * 100 + minor * 10 + max(0, patch)
+            if (major, minor) == (7, 1):
+                return 6 + max(0, patch)
             if (major, minor) >= (7, 0):
-                return 5 + (major - 7) * 100 + minor * 10 + max(0, patch)
+                return 5
             if (major, minor) >= (5, 2):
                 return 4
             if (major, minor) == (5, 1):
@@ -1305,14 +1360,14 @@ class SnowHttpTransferServer:
                 return 2
             return 1
 
-        version_name = getattr(self.config, "version", "7.0.0") or "7.0.0"
+        version_name = getattr(self.config, "version", "7.1.0") or "7.1.0"
         cfg_match = _re.search(r"(\d+)\.(\d+)\.(\d+)", version_name)
         if cfg_match:
             version_code = _infer_android_version_code(
                 int(cfg_match.group(1)), int(cfg_match.group(2)), int(cfg_match.group(3))
             )
         else:
-            version_code = 5
+            version_code = 6
 
         name_match = _re.search(r"SNOW-Mobile-(\d+)\.(\d+)\.(\d+)\.apk$", apk_path.name, _re.IGNORECASE)
         if name_match:

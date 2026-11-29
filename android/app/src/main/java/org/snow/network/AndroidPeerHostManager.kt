@@ -328,6 +328,12 @@ class AndroidPeerHostManager(
      * User-controlled setting to opt into Direct Phone-to-Phone Host Mode.
      * Defaults to false (OFF). Must be explicitly enabled by user action.
      */
+    @Volatile
+    var clipboardBufferListProvider: ((limit: Int) -> List<Map<String, Any?>>)? = null
+
+    @Volatile
+    var onInboundClipboardUpdate: ((callerDeviceId: String, action: String, data: Map<String, Any?>) -> Unit)? = null
+
     fun setHostModeSettingEnabled(enabled: Boolean) {
         hostModeSettingEnabled.set(enabled)
         if (!enabled) {
@@ -1037,6 +1043,8 @@ class AndroidPeerHostManager(
         val success = newServer.start()
         if (success) {
             server = newServer
+            newServer.clipboardBufferListProvider = clipboardBufferListProvider
+            newServer.onInboundClipboardUpdate = onInboundClipboardUpdate
             newServer.onPeerAuthenticated = { event ->
                 val count = (server ?: newServer).listAuthenticatedPeerDeviceIds().size
                 _hostState.value = _hostState.value.copy(peerCount = count)

@@ -125,7 +125,13 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK && result.data != null) {
             SafeLog.i(TAG, "MediaProjection live screen share consent granted; starting live stream.")
-            SnowForegroundService.startScreenShare(this, result.resultCode, result.data!!)
+            val qualityKey = SnowUiRepository.getInstance(this).selectedScreenQuality.value.key
+            SnowForegroundService.startScreenShare(
+                context = this,
+                resultCode = result.resultCode,
+                data = result.data!!,
+                qualityProfileKey = qualityKey
+            )
         } else {
             SafeLog.w(TAG, "MediaProjection live screen share consent cancelled or denied.")
         }

@@ -761,7 +761,7 @@
                         <div class="card-header-row">
                             <div class="flex items-center gap-2">
                                 <h3 class="card-title">Connect AI Assistants</h3>
-                                <span class="chip chip-sm chip-emerald">FastMCP 60 Tools</span>
+                                <span class="chip chip-sm chip-emerald">FastMCP 64 Tools</span>
                             </div>
                             <button id="btn-mcp-test-local" class="btn btn-sm btn-tonal">Test Local MCP</button>
                         </div>
@@ -862,7 +862,7 @@
                                     <summary id="advanced-settings-accordion-summary">
                                         <div class="flex items-center gap-2">
                                             <span class="font-semibold text-primary">Advanced Settings</span>
-                                            <span id="diag-version" class="chip chip-sm chip-cyan mono">SNOW v7.0.0</span>
+                                            <span id="diag-version" class="chip chip-sm chip-cyan mono">SNOW v7.1.0</span>
                                         </div>
                                         <span class="text-xs text-cyan">Show / Hide</span>
                                     </summary>
@@ -1330,6 +1330,14 @@
                 <button id="btn-close-pc-share-modal" class="icon-btn" style="width: 28px; height: 28px;" title="Close">
                     <svg class="svg-icon svg-icon-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                 </button>
+            </div>
+            <div class="flex flex-col gap-2">
+                <span class="text-xs text-muted">Stream Quality Profile</span>
+                <div id="pc-share-quality-pills" class="sender-switcher-bar" role="radiogroup" aria-label="PC Stream Quality Profile">
+                    <button type="button" class="sender-pill" data-quality="data_saver">Data Saver</button>
+                    <button type="button" class="sender-pill active" data-quality="balanced">Balanced (1080p)</button>
+                    <button type="button" class="sender-pill" data-quality="smooth_hd">Smooth HD (20 FPS)</button>
+                </div>
             </div>
             <p class="text-xs text-muted">Select devices to share with (Full Control authorized devices only):</p>
             <div id="pc-share-targets-list" class="share-targets-list"></div>

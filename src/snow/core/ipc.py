@@ -1344,6 +1344,14 @@ class SnowIpcServer:
             "snow_windows_notify",
             "windows_lock_screen",
             "snow_windows_lock_screen",
+            "windows_power_action",
+            "snow_windows_power_action",
+            "windows_network_info",
+            "snow_windows_network_info",
+            "device_storage_summary",
+            "snow_device_storage_summary",
+            "android_open_url",
+            "snow_android_open_url",
             "windows_file_read",
             "windows_file_write",
             "windows_file_list",
@@ -3434,24 +3442,16 @@ class SnowIpcServer:
                 ),
             }
 
-        dest_path = cs.storage_manager.resolve_destination_path(transfer_filename)
-        needs_finalize = dest_path.resolve() != safe_path.resolve()
-        if needs_finalize and not async_transfer:
-            await asyncio.to_thread(
-                finalize_staged_file,
-                safe_path,
-                dest_path,
-                precomputed_sha256=file_sha256,
-                remove_source=staged_handoff,
-            )
-
+        # Serve outbound files directly from safe_path (local file) or temp web staging without
+        # duplicating outbound payloads into pc_transfer_dir (storage_manager.root_dir).
+        is_web_temp_staged = staged_handoff or in_web_stage
         record = cs.transfer_manager.create_transfer(
             device_id=device_id,
             file_name=transfer_filename,
             file_size=file_size,
             sha256=file_sha256,
             direction=TransferDirection.DOWNLOAD,
-            file_path=str(safe_path if (async_transfer and needs_finalize) else dest_path),
+            file_path=str(safe_path),
             transport=eff_transport,
             transport_badge=eff_badge,
             pinned_host=eff_host,
@@ -3520,7 +3520,7 @@ class SnowIpcServer:
             return {"success": False, "status": "TRANSFER_FAILED", "error": err_msg}
 
         if async_transfer:
-            if staged_handoff and needs_finalize:
+            if is_web_temp_staged:
                 if not hasattr(self, "_async_transfer_cleanup_paths"):
                     self._async_transfer_cleanup_paths = {}
                 self._async_transfer_cleanup_paths[record.transfer_id] = safe_path
@@ -3528,18 +3528,6 @@ class SnowIpcServer:
             async def _bg_async_dispatch() -> None:
                 try:
                     cs.transfer_manager.update_offset(record.transfer_id, 0)
-                    if needs_finalize:
-                        await asyncio.to_thread(
-                            finalize_staged_file,
-                            safe_path,
-                            dest_path,
-                            precomputed_sha256=file_sha256,
-                            remove_source=staged_handoff,
-                            cancel_check=lambda: record.status == TransferState.CANCELLED,
-                        )
-                        record.file_path = str(dest_path)
-                        if hasattr(self, "_async_transfer_cleanup_paths"):
-                            self._async_transfer_cleanup_paths.pop(record.transfer_id, None)
                     if record.status == TransferState.CANCELLED:
                         return
                     dispatch_res = await _dispatch_once(max(min(timeout, 90.0), 60.0))
@@ -3572,6 +3560,15 @@ class SnowIpcServer:
                         cs.transfer_manager.mark_failed(record.transfer_id, str(exc))
                 finally:
                     self._async_transfer_tasks.pop(record.transfer_id, None)
+                    if is_web_temp_staged:
+                        cleanup_p = None
+                        if hasattr(self, "_async_transfer_cleanup_paths"):
+                            cleanup_p = self._async_transfer_cleanup_paths.pop(record.transfer_id, None)
+                        cleanup_p = cleanup_p or safe_path
+                        try:
+                            Path(cleanup_p).unlink(missing_ok=True)
+                        except Exception:
+                            pass
                     if router is not None and hasattr(router, "clear_pinned_transfer_route"):
                         try:
                             router.clear_pinned_transfer_route(record.transfer_id)
@@ -3608,6 +3605,11 @@ class SnowIpcServer:
                 if hasattr(router, "clear_pinned_transfer_route"):
                     try:
                         router.clear_pinned_transfer_route(record.transfer_id)
+                    except Exception:
+                        pass
+                if is_web_temp_staged:
+                    try:
+                        safe_path.unlink(missing_ok=True)
                     except Exception:
                         pass
             res_transport = route_res.get("transport_type") or route_res.get("transport") or record.transport
@@ -3703,6 +3705,12 @@ class SnowIpcServer:
         except Exception as exc:
             cs.transfer_manager.fail_transfer(record.transfer_id, str(exc))
             return {"success": False, "status": "INTERNAL_ERROR", "error": f"Error dispatching file transfer: {exc}"}
+        finally:
+            if is_web_temp_staged:
+                try:
+                    safe_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     async def _handle_android_file_receive(self, payload: dict, ctx: Optional[ExecutionContext] = None) -> dict:
         """Coordinate requesting a file from an Android phone and uploading to Desktop."""
@@ -3881,8 +3889,14 @@ class SnowIpcServer:
         raw_targets = payload.get("target_device_ids") if isinstance(payload, dict) else []
         if not isinstance(raw_targets, list):
             raw_targets = []
-        fps = float(payload.get("fps", 4.0)) if isinstance(payload, dict) else 4.0
-        return await cs.start_pc_screen_share(target_device_ids=[str(t) for t in raw_targets], fps=fps)
+        fps_raw = payload.get("fps") if isinstance(payload, dict) else None
+        fps = float(fps_raw) if fps_raw is not None else None
+        profile = str(payload.get("profile") or "balanced") if isinstance(payload, dict) else "balanced"
+        return await cs.start_pc_screen_share(
+            target_device_ids=[str(t) for t in raw_targets],
+            fps=fps,
+            profile=profile,
+        )
 
     def _handle_screen_stream_senders(self, payload: dict) -> dict:
         """Return active screen stream senders and eligible Full Control PC-share targets."""

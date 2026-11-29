@@ -413,7 +413,7 @@ class TestPhase28BRemoteMcpGateway(AioHTTPTestCase):
         result = data.get("result", {})
         tools = result.get("tools", [])
 
-        self.assertEqual(len(tools), 60, f"Expected 60 capabilities, found {len(tools)}")
+        self.assertEqual(len(tools), 64, f"Expected 64 capabilities, found {len(tools)}")
 
         # Verify each tool has annotations with strict boolean values
         for tool in tools:

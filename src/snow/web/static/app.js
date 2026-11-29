@@ -154,6 +154,8 @@
     let selectedScreenSenderId = "";
     let activeScreenSenders = [];
     let isPcScreenSharing = false;
+    let selectedPcShareProfile = "balanced";
+    let currentScreenFramePollIntervalMs = 65;
     let eligiblePcShareTargets = [];
     let lastCaptureTitle = "Capture Preview";
     let lastFocusedBeforeLightbox = null;
@@ -1045,6 +1047,15 @@
 
         document.getElementById("btn-share-pc-screen")?.addEventListener("click", openPcSharePicker);
         document.getElementById("btn-stop-pc-share")?.addEventListener("click", stopPcScreenShare);
+        document.querySelectorAll("#pc-share-quality-pills .sender-pill").forEach((pill) => {
+            pill.addEventListener("click", () => {
+                const q = pill.getAttribute("data-quality") || "balanced";
+                selectedPcShareProfile = q;
+                document.querySelectorAll("#pc-share-quality-pills .sender-pill").forEach((p) => {
+                    p.classList.toggle("active", p === pill);
+                });
+            });
+        });
         document.getElementById("btn-close-pc-share-modal")?.addEventListener("click", () => {
             document.getElementById("pc-share-targets-modal")?.classList.add("d-none");
         });
@@ -1404,13 +1415,22 @@
             return;
         }
         document.getElementById("pc-share-targets-modal")?.classList.add("d-none");
-        const res = await apiRequest("/api/screen/share/start", "POST", { target_device_ids: selectedIds });
+        const res = await apiRequest("/api/screen/share/start", "POST", {
+            target_device_ids: selectedIds,
+            profile: selectedPcShareProfile || "balanced",
+        });
         if (res && res.success) {
             showNotificationToast("PC live screen share started.", "success");
             pollScreenStreamStatus();
         } else {
             showNotificationToast(res?.error || "Failed starting PC screen share.", "error");
         }
+    }
+
+    function isRemoteScreenRoute(st, activeSender) {
+        const badge = String(activeSender?.route_badge || st?.route_badge || "").toLowerCase();
+        const tr = String(activeSender?.transport || st?.transport || "").toLowerCase();
+        return badge.includes("remote") || tr === "remote_relay" || tr === "relay";
     }
 
     async function stopPcScreenShare() {
@@ -1488,16 +1508,22 @@
 
             const state = String(st?.state || "IDLE").toUpperCase();
             if (state === "STREAMING") {
+                const activeSender = activeScreenSenders.find(s => (s.sender_device_id || s.device_id) === (selectedScreenSenderId || st?.sender_device_id));
+                const desiredIntervalMs = isRemoteScreenRoute(st, activeSender) ? 200 : 65;
                 const fpsText = st?.fps ? `${Number(st.fps).toFixed(1)} FPS` : "Live";
                 const dimText = (st?.frame_width && st?.frame_height) ? `${st.frame_width}x${st.frame_height}` : "";
                 const senderTag = st?.sender_name ? `${st.sender_name}` : "";
                 setScreenViewerState("STREAMING", [senderTag, fpsText, dimText].filter(Boolean).join(" • "));
-                if (st?.has_frame && !screenStreamTimer) {
-                    screenFrameErrorCount = 0;
-                    fetchNextScreenFrame();
-                    screenStreamTimer = setInterval(fetchNextScreenFrame, 500);
-                } else if (st?.has_frame) {
-                    fetchNextScreenFrame();
+                if (st?.has_frame) {
+                    if (!screenStreamTimer || currentScreenFramePollIntervalMs !== desiredIntervalMs) {
+                        if (screenStreamTimer) clearInterval(screenStreamTimer);
+                        currentScreenFramePollIntervalMs = desiredIntervalMs;
+                        screenFrameErrorCount = 0;
+                        fetchNextScreenFrame();
+                        screenStreamTimer = setInterval(fetchNextScreenFrame, desiredIntervalMs);
+                    } else {
+                        fetchNextScreenFrame();
+                    }
                 }
             } else {
                 stopScreenFramePolling();
@@ -2518,7 +2544,11 @@
             { timeoutMs: 12000 }
         );
 
-        const targetSnowId = String(res?.snow_id || res?.data?.snow_id || rawId).trim().toUpperCase();
+        const resolvedMembers = Array.isArray(res?.members) ? res.members : (Array.isArray(res?.data?.members) ? res.data.members : []);
+        const resolvedMemberId = resolvedMembers.length > 0
+            ? String(resolvedMembers[0].snow_id || resolvedMembers[0].device_id || "").trim().toUpperCase()
+            : "";
+        const targetSnowId = String(res?.snow_id || res?.data?.snow_id || resolvedMemberId || rawId).trim().toUpperCase();
         const requiresPin = Boolean(
             res && (
                 res.requires_pin === true ||
@@ -2528,6 +2558,12 @@
             )
         );
         if (requiresPin) {
+            if (res?.is_network && resolvedMembers.length > 0) {
+                const names = resolvedMembers.map(m => m.device_name || m.snow_id || m.device_id).filter(Boolean).slice(0, 3);
+                if (names.length > 0) {
+                    showNotificationToast(`Network ${rawId}: ${names.join(", ")} available.`, "info");
+                }
+            }
             enterTwoStepPin(ctxKey, targetSnowId);
             return;
         }
@@ -3092,7 +3128,7 @@
                 if (apkUrlEl) apkUrlEl.textContent = res.download_url || "Ready for LAN download";
                 if (dlBtn) {
                     dlBtn.href = res.local_download_url || res.download_url || "#";
-                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.0.0"})`;
+                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.0"})`;
                     dlBtn.classList.remove("d-none");
                 }
             } else {
@@ -3238,7 +3274,7 @@
             const pickBtn = document.getElementById("btn-change-transfers-folder");
             if (pickBtn) pickBtn.disabled = true;
             try {
-                const pickRes = await apiRequest("/api/files/pick-destination", "POST", {});
+                const pickRes = await apiRequest("/api/files/pick-destination", "POST", {}, { timeoutMs: 120000 });
                 if (!pickRes || !pickRes.success) {
                     showNotificationToast(pickRes?.error || "Unable to open folder picker", "error");
                     return;
@@ -3394,7 +3430,7 @@
             const bytesEl = row.querySelector(".transfer-row-bytes");
             const pctEl = row.querySelector(".transfer-row-pct");
 
-            if (dirEl) dirEl.textContent = entry.direction === "download" ? "Download" : "Upload";
+            if (dirEl) dirEl.textContent = entry.stageLabel || (entry.direction === "download" ? "Download" : "Upload");
             if (nameEl) {
                 nameEl.textContent = entry.filename || "File";
                 nameEl.title = entry.filename || "File";
@@ -3484,7 +3520,10 @@
                 }
                 return;
             }
-            if (s.name) s.name.textContent = `${primary.direction === "download" ? "Downloading" : "Sending"} ${primary.filename}`;
+            if (s.name) {
+                const baseLabel = `${primary.direction === "download" ? "Downloading" : "Sending"} ${primary.filename}`;
+                s.name.textContent = primary.stageLabel ? `${baseLabel} • ${primary.stageLabel}` : baseLabel;
+            }
             if (s.badge && primary.routeBadge) {
                 s.badge.textContent = primary.routeBadge.text;
                 s.badge.className = primary.routeBadge.cls;
@@ -3561,6 +3600,9 @@
     }
 
     function runUploadTransfer(entry) {
+        const devObj = registeredDevices.find(d => d.device_id === entry.deviceId);
+        const devLabel = devObj?.device_name || entry.deviceId || "Device";
+
         const formData = new FormData();
         formData.append("device_id", entry.deviceId);
         formData.append("async_transfer", "true");
@@ -3569,17 +3611,19 @@
         const startTime = performance.now();
         const xhr = new XMLHttpRequest();
         entry.xhr = xhr;
+        entry.stageLabel = "Staging on PC";
         xhr.open("POST", "/api/files/upload?async=1", true);
         if (csrfToken) xhr.setRequestHeader("X-CSRF-Token", csrfToken);
 
         xhr.upload.onprogress = (e) => {
             if (entry.cancelled || !activeTransfers.has(entry.id)) return;
             if (e.lengthComputable) {
-                const pct = Math.round((e.loaded / e.total) * 100);
+                const pct = Math.min(15, Math.round((e.loaded / e.total) * 15));
                 const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
                 entry.loaded = e.loaded;
                 entry.total = e.total;
-                entry.pct = pct;
+                entry.pct = Math.max(entry.pct || 0, pct);
+                entry.stageLabel = "Staging on PC";
                 entry.speedBps = e.loaded / elapsedSec;
                 entry.indeterminate = false;
                 renderActiveTransfers();
@@ -3607,6 +3651,9 @@
                 if ((xhr.status === 202 || data.status === "ACCEPTED") && serverTid) {
                     entry.serverTransferId = serverTid;
                     entry.status = "delivering";
+                    entry.stageLabel = `Delivering to ${devLabel}`;
+                    entry.pct = Math.max(entry.pct || 0, 15);
+                    renderActiveTransfers();
                     while (!entry.cancelled && activeTransfers.has(entry.id)) {
                         await new Promise(r => setTimeout(r, 750));
                         if (entry.cancelled || !activeTransfers.has(entry.id)) break;
@@ -3622,6 +3669,10 @@
                         }
                         const state = String(stData.state || stData.transfer_status || "").toUpperCase();
                         if (state === "COMPLETED") {
+                            entry.stageLabel = "Completed";
+                            entry.pct = 100;
+                            entry.loaded = entry.total || Number(stData.file_size || entry.loaded || 0);
+                            entry.indeterminate = false;
                             renderActiveTransfers();
                             showNotificationToast(`Sent ${entry.filename}!`, "success");
                             reload = true;
@@ -3635,12 +3686,18 @@
                             const tot = Number(stData.file_size || entry.total || 0);
                             entry.loaded = curOff;
                             entry.total = tot;
-                            entry.pct = tot > 0 ? Math.min(99, Math.round((curOff / tot) * 100)) : 50;
+                            const mapped = tot > 0 ? Math.min(99, 15 + Math.round((curOff / tot) * 84)) : 50;
+                            entry.pct = Math.max(entry.pct || 15, mapped);
+                            entry.stageLabel = `Delivering to ${devLabel}`;
                             entry.indeterminate = tot === 0;
                             renderActiveTransfers();
                         }
                     }
                 } else if (xhr.status >= 200 && xhr.status < 300 && data.success) {
+                    entry.stageLabel = "Completed";
+                    entry.pct = 100;
+                    entry.indeterminate = false;
+                    renderActiveTransfers();
                     const savedPath = data.data?.saved_path || data.saved_path;
                     showNotificationToast(
                         savedPath ? `Sent ${entry.filename} -> ${savedPath}` : `Sent ${entry.filename}!`,
@@ -4321,7 +4378,7 @@
             await withButtonLoading(e.currentTarget, "Testing...", async () => {
                 const res = await apiRequest("/api/mcp/test-local", "POST", {});
                 if (res && res.success) {
-                    showNotificationToast(`All ${res.tools_count || 60} FastMCP tools verified! (${res.latency_ms?.toFixed(1) || "OK"} ms)`, "success");
+                    showNotificationToast(`All ${res.tools_count || 64} FastMCP tools verified! (${res.latency_ms?.toFixed(1) || "OK"} ms)`, "success");
                 } else {
                     showNotificationToast(res?.error || "MCP self-test failed", "error");
                 }
@@ -4581,7 +4638,7 @@
                     applyBtn?.classList.add("d-none");
                     if (banner) {
                         banner.textContent = res && res.success
-                            ? `Current version ${res?.current_version || "7.0.0"} is up to date.`
+                            ? `Current version ${res?.current_version || "7.1.0"} is up to date.`
                             : (res?.error || "Update check failed.");
                         banner.classList.remove("d-none");
                     }
@@ -4739,7 +4796,7 @@
 
         if (isActive) {
             if (statusBadge) {
-                statusBadge.textContent = "Active • 60 Tools Ready";
+                statusBadge.textContent = "Active • 64 Tools Ready";
                 statusBadge.className = "chip chip-emerald";
             }
             if (detailEl) {
