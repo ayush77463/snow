@@ -12,8 +12,10 @@ from dataclasses import asdict, dataclass, field
 import datetime
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional
+import uuid
 
 from snow.capabilities.engine import CapabilityRequest, CapabilityResponse
 from snow.security.context import ExecutionContext, ExecutionPrincipal
@@ -329,11 +331,22 @@ WORKFLOW_REGISTRY: dict[str, WorkflowDefinition] = {
 }
 
 
+MAX_CUSTOM_WORKFLOW_STEPS = 15
+_DISALLOWED_CUSTOM_STEP_CAPABILITIES = frozenset({
+    "workflow_run",
+    "snow_workflow_run",
+    "workflow_manage",
+    "snow_workflow_manage",
+})
+_WORKFLOW_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$")
+
+
 class WorkflowOrchestrator:
     """Declarative workflow execution engine delegating all actions to CapabilityEngine."""
 
     def __init__(self, capability_engine: Any) -> None:
         self.capability_engine = capability_engine
+        self._cancel_flags: dict[str, bool] = {}
 
     def _find_connected_android_node(self) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Find an active connected Android node, returning (device_id, device_name, transport)."""
@@ -412,6 +425,498 @@ class WorkflowOrchestrator:
     def get_workflow(self, workflow_id: str) -> Optional[WorkflowDefinition]:
         """Retrieve workflow definition by ID."""
         return WORKFLOW_REGISTRY.get((workflow_id or "").strip())
+
+    def _get_db_manager(self) -> Any:
+        return getattr(self.capability_engine, "db_manager", None)
+
+    @staticmethod
+    def _normalize_custom_steps(raw_steps: Any, approval_engine: Any = None) -> list[dict[str, Any]]:
+        """Validate and normalize 1..15 custom workflow steps against CAPABILITY_REGISTRY."""
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ValueError("'steps' must be a non-empty list of 1 to 15 workflow steps.")
+        if len(raw_steps) > MAX_CUSTOM_WORKFLOW_STEPS:
+            raise ValueError(
+                f"Custom workflow exceeds maximum {MAX_CUSTOM_WORKFLOW_STEPS} steps ({len(raw_steps)} provided)."
+            )
+
+        from snow.mcp.registry import CAPABILITY_REGISTRY
+
+        normalized: list[dict[str, Any]] = []
+        for idx, raw in enumerate(raw_steps):
+            if not isinstance(raw, dict):
+                raise ValueError(f"Step at index {idx} must be an object.")
+            raw_cap = str(raw.get("capability") or "").strip()
+            if not raw_cap:
+                raise ValueError(f"Step at index {idx} is missing a 'capability' string.")
+            norm_cap = raw_cap.lower()
+            prefixed = norm_cap if norm_cap.startswith("snow_") else f"snow_{norm_cap}"
+            if norm_cap not in CAPABILITY_REGISTRY and prefixed not in CAPABILITY_REGISTRY:
+                raise ValueError(
+                    f"Disallowed capability '{raw_cap}' at step {idx}: must exist in CAPABILITY_REGISTRY."
+                )
+            if norm_cap in _DISALLOWED_CUSTOM_STEP_CAPABILITIES or prefixed in _DISALLOWED_CUSTOM_STEP_CAPABILITIES:
+                raise ValueError(
+                    f"Recursive workflow capability '{raw_cap}' cannot be nested inside workflow steps."
+                )
+            step_params = raw.get("params") if raw.get("params") is not None else raw.get("params_template", {})
+            if not isinstance(step_params, dict):
+                raise ValueError(f"Step '{raw_cap}' params must be a dictionary.")
+            clean_params = dict(step_params)
+            for spoof_key in ("principal", "trust_tier", "execution_principal"):
+                clean_params.pop(spoof_key, None)
+            if approval_engine and hasattr(approval_engine, "is_catastrophic"):
+                if approval_engine.is_catastrophic(norm_cap, clean_params):
+                    raise ValueError(f"Step {idx} ('{norm_cap}') contains permanently blocked catastrophic parameters.")
+
+            step_id = str(raw.get("step_id") or f"step_{idx + 1}").strip()
+            step_name = str(raw.get("name") or raw_cap).strip()
+            step_desc = str(raw.get("description") or "").strip()
+            target_dev = raw.get("target_device")
+            if target_dev is not None:
+                target_dev = str(target_dev).strip() or None
+            normalized.append(
+                {
+                    "step_id": step_id,
+                    "capability": norm_cap,
+                    "name": step_name,
+                    "description": step_desc,
+                    "params": clean_params,
+                    "target_device": target_dev,
+                }
+            )
+        return normalized
+
+    async def manage_workflows(
+        self,
+        action: str,
+        params: Optional[dict[str, Any]] = None,
+        ctx: Optional[ExecutionContext] = None,
+    ) -> dict[str, Any]:
+        """Unified CRUD, dry-run, checkpointed execution, status, and cancel handler for `snow_workflow_manage`."""
+        from snow.security.db import current_utc_timestamp, redact_sensitive_data
+
+        p = dict(params or {})
+        act = (action or "").strip().lower()
+        db = self._get_db_manager()
+        effective_ctx = ctx or ExecutionContext(
+            principal=ExecutionPrincipal.AI_MCP, origin="workflow_manage"
+        )
+
+        if act == "list":
+            presets = self.list_workflows()
+            customs = db.list_custom_workflows() if db and hasattr(db, "list_custom_workflows") else []
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "action": "list",
+                "presets": presets,
+                "custom_workflows": customs,
+                "workflows": presets + customs,
+                "preset_count": len(presets),
+                "custom_count": len(customs),
+                "count": len(presets) + len(customs),
+            }
+
+        if act == "create":
+            if not db or not hasattr(db, "create_custom_workflow"):
+                return {"success": False, "status": "DATABASE_UNAVAILABLE", "error": "Database manager is required to store workflows."}
+            name = str(p.get("name") or "").strip()
+            if not name:
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "'name' is required to create a workflow."}
+            raw_wf_id = str(p.get("workflow_id") or "").strip()
+            wf_id = raw_wf_id or f"wf_{uuid.uuid4().hex[:8]}"
+            if not _WORKFLOW_ID_RE.match(wf_id):
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "Invalid workflow_id format (use 2..63 alphanumeric, '_', '-' chars)."}
+            if wf_id in WORKFLOW_REGISTRY:
+                return {"success": False, "status": "CONFLICT", "error": f"'{wf_id}' is a built-in preset ID and cannot be overwritten."}
+            if db.get_custom_workflow(wf_id):
+                return {"success": False, "status": "CONFLICT", "error": f"Custom workflow '{wf_id}' already exists."}
+            try:
+                steps = self._normalize_custom_steps(
+                    p.get("steps"),
+                    approval_engine=getattr(self.capability_engine, "approval_engine", None),
+                )
+            except ValueError as v_err:
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": str(v_err)}
+            desc = str(p.get("description") or "").strip()
+            created = db.create_custom_workflow(wf_id, name, desc, steps)
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "action": "create",
+                "workflow_id": wf_id,
+                "workflow": created,
+            }
+
+        if act == "update":
+            if not db or not hasattr(db, "update_custom_workflow"):
+                return {"success": False, "status": "DATABASE_UNAVAILABLE", "error": "Database manager is required."}
+            wf_id = str(p.get("workflow_id") or "").strip()
+            if not wf_id:
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "'workflow_id' is required for update."}
+            if wf_id in WORKFLOW_REGISTRY:
+                return {"success": False, "status": "READ_ONLY_PRESET", "error": f"Built-in preset '{wf_id}' cannot be modified."}
+            if not db.get_custom_workflow(wf_id):
+                return {"success": False, "status": "NOT_FOUND", "error": f"Custom workflow '{wf_id}' not found."}
+            steps = None
+            if "steps" in p and p.get("steps") is not None:
+                try:
+                    steps = self._normalize_custom_steps(
+                        p.get("steps"),
+                        approval_engine=getattr(self.capability_engine, "approval_engine", None),
+                    )
+                except ValueError as v_err:
+                    return {"success": False, "status": "INVALID_PAYLOAD", "error": str(v_err)}
+            new_name = str(p["name"]).strip() if p.get("name") is not None else None
+            if new_name == "":
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "'name' cannot be empty."}
+            new_desc = str(p["description"]).strip() if p.get("description") is not None else None
+            updated = db.update_custom_workflow(wf_id, name=new_name, description=new_desc, steps=steps)
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "action": "update",
+                "workflow_id": wf_id,
+                "workflow": updated,
+            }
+
+        if act == "delete":
+            if not db or not hasattr(db, "delete_custom_workflow"):
+                return {"success": False, "status": "DATABASE_UNAVAILABLE", "error": "Database manager is required."}
+            wf_id = str(p.get("workflow_id") or "").strip()
+            if not wf_id:
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "'workflow_id' is required for delete."}
+            if wf_id in WORKFLOW_REGISTRY:
+                return {"success": False, "status": "READ_ONLY_PRESET", "error": f"Built-in preset '{wf_id}' cannot be deleted."}
+            deleted = db.delete_custom_workflow(wf_id)
+            if not deleted:
+                return {"success": False, "status": "NOT_FOUND", "error": f"Custom workflow '{wf_id}' not found."}
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "action": "delete",
+                "workflow_id": wf_id,
+                "deleted": True,
+            }
+
+        if act == "status":
+            if not db or not hasattr(db, "get_workflow_run"):
+                return {"success": False, "status": "DATABASE_UNAVAILABLE", "error": "Database manager is required."}
+            run_id = str(p.get("run_id") or "").strip()
+            if run_id:
+                rec = db.get_workflow_run(run_id)
+                if not rec:
+                    return {"success": False, "status": "NOT_FOUND", "error": f"Workflow run '{run_id}' not found."}
+                return {"success": True, "status": "SUCCESS", "action": "status", "run": rec}
+            wf_filter = str(p.get("workflow_id") or "").strip() or None
+            limit = int(p.get("limit") or 20)
+            runs = db.list_workflow_runs(workflow_id=wf_filter, limit=limit)
+            return {"success": True, "status": "SUCCESS", "action": "status", "runs": runs, "count": len(runs)}
+
+        if act == "cancel":
+            if not db or not hasattr(db, "request_workflow_run_cancel"):
+                return {"success": False, "status": "DATABASE_UNAVAILABLE", "error": "Database manager is required."}
+            run_id = str(p.get("run_id") or "").strip()
+            if not run_id:
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "'run_id' is required for cancel."}
+            self._cancel_flags[run_id] = True
+            updated = db.request_workflow_run_cancel(run_id)
+            if not updated:
+                return {"success": False, "status": "NOT_FOUND", "error": f"Workflow run '{run_id}' not found."}
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "action": "cancel",
+                "run_id": run_id,
+                "run": updated,
+            }
+
+        if act == "run":
+            from snow.capabilities.engine import CapabilityRequest, CapabilityResponse
+
+            resume_run_id = str(p.get("run_id") or "").strip()
+            resumed_row = db.get_workflow_run(resume_run_id) if (resume_run_id and db and hasattr(db, "get_workflow_run")) else None
+            wf_id = str(p.get("workflow_id") or (resumed_row["workflow_id"] if resumed_row else "")).strip()
+            if not wf_id:
+                return {"success": False, "status": "INVALID_PAYLOAD", "error": "'workflow_id' (or valid paused 'run_id') is required to run."}
+
+            preset = self.get_workflow(wf_id)
+            custom = db.get_custom_workflow(wf_id) if (not preset and db and hasattr(db, "get_custom_workflow")) else None
+            if not preset and not custom:
+                return {"success": False, "status": "NOT_FOUND", "error": f"Workflow '{wf_id}' not found."}
+
+            wf_name = preset.name if preset else str(custom["name"])
+            raw_step_list: list[dict[str, Any]]
+            if preset:
+                raw_step_list = [
+                    {
+                        "step_id": s.step_id,
+                        "capability": s.capability,
+                        "name": s.name,
+                        "description": s.description,
+                        "params": dict(s.params_template),
+                        "target_device": s.target_device,
+                    }
+                    for s in preset.steps
+                ]
+            else:
+                try:
+                    raw_step_list = self._normalize_custom_steps(
+                        custom.get("steps"),
+                        approval_engine=getattr(self.capability_engine, "approval_engine", None),
+                    )
+                except ValueError as v_err:
+                    return {"success": False, "status": "INVALID_PAYLOAD", "error": str(v_err)}
+
+            dry_run = bool(p.get("dry_run", False))
+            run_id = resume_run_id if resumed_row else f"wfr_{uuid.uuid4().hex[:12]}"
+            if dry_run:
+                planned = [
+                    {
+                        "step_id": s["step_id"],
+                        "order": idx + 1,
+                        "capability": s["capability"],
+                        "name": s["name"],
+                        "target_device": s.get("target_device") or p.get("target_device"),
+                        "params_keys": sorted(list((s.get("params") or {}).keys())),
+                        "status": "PLANNED",
+                    }
+                    for idx, s in enumerate(raw_step_list)
+                ]
+                now_iso = current_utc_timestamp()
+                if db and hasattr(db, "create_workflow_run") and not resumed_row:
+                    db.create_workflow_run(
+                        run_id=run_id,
+                        workflow_id=wf_id,
+                        workflow_name=wf_name,
+                        status="DRY_RUN",
+                        total_steps=len(raw_step_list),
+                        dry_run=True,
+                        step_results=planned,
+                        final_output={"dry_run": True, "step_count": len(raw_step_list)},
+                        finished_timestamp=now_iso,
+                    )
+                return {
+                    "success": True,
+                    "status": "DRY_RUN",
+                    "action": "run",
+                    "dry_run": True,
+                    "run_id": run_id,
+                    "workflow_id": wf_id,
+                    "workflow_name": wf_name,
+                    "total_steps": len(raw_step_list),
+                    "planned_steps": planned,
+                }
+
+            start_idx = 0
+            step_results: list[dict[str, Any]] = []
+            if resumed_row:
+                if resumed_row.get("status") != "PENDING_APPROVAL":
+                    return {
+                        "success": False,
+                        "status": "INVALID_STATE",
+                        "error": f"Run '{resume_run_id}' is in status '{resumed_row.get('status')}', not 'PENDING_APPROVAL'.",
+                    }
+                prior = list(resumed_row.get("step_results") or [])
+                if prior and prior[-1].get("status") == "PENDING_APPROVAL":
+                    prior.pop()
+                step_results = prior
+                start_idx = max(0, len(step_results))
+                if db and hasattr(db, "update_workflow_run"):
+                    db.update_workflow_run(
+                        run_id=run_id,
+                        status="RUNNING",
+                        current_step_index=start_idx,
+                        step_results=step_results,
+                        final_output={},
+                    )
+            elif db and hasattr(db, "create_workflow_run"):
+                db.create_workflow_run(
+                    run_id=run_id,
+                    workflow_id=wf_id,
+                    workflow_name=wf_name,
+                    status="RUNNING",
+                    total_steps=len(raw_step_list),
+                    dry_run=False,
+                )
+
+            self._cancel_flags[run_id] = False
+            caller_approval_id = p.get("approval_id")
+            override_params = p.get("params") if isinstance(p.get("params"), dict) else {}
+            final_output: dict[str, Any] = {}
+            overall_status = "COMPLETED"
+            overall_error: Optional[str] = None
+            pending_approval_payload: Optional[dict[str, Any]] = None
+
+            try:
+                for idx in range(start_idx, len(raw_step_list)):
+                    step = raw_step_list[idx]
+                    db_run_snap = db.get_workflow_run(run_id) if (db and hasattr(db, "get_workflow_run")) else None
+                    if self._cancel_flags.get(run_id) or (db_run_snap and db_run_snap.get("cancel_requested")):
+                        overall_status = "CANCELLED"
+                        overall_error = f"Workflow run '{run_id}' cancelled before step {idx + 1}."
+                        step_results.append(
+                            {
+                                "step_id": step["step_id"],
+                                "order": idx + 1,
+                                "capability": step["capability"],
+                                "name": step["name"],
+                                "status": "CANCELLED",
+                                "error": "Cancelled prior to step execution.",
+                            }
+                        )
+                        break
+
+                    step_params = dict(step.get("params") or {})
+                    if override_params:
+                        step_params.update(override_params)
+                    # Inject caller approval_id only for the step currently unblocking owner approval
+                    if caller_approval_id and (not resumed_row or idx == start_idx):
+                        step_params["approval_id"] = caller_approval_id
+                        caller_approval_id = None
+
+                    target_dev = step.get("target_device") or p.get("target_device")
+                    if target_dev == "android":
+                        actual_android = self._find_connected_android_device_id()
+                        if actual_android:
+                            target_dev = actual_android
+                            step_params["device_id"] = actual_android
+
+                    req = CapabilityRequest(
+                        action=step["capability"],
+                        params=step_params,
+                        target_device=target_dev,
+                    )
+                    t0 = time.monotonic()
+                    try:
+                        resp: CapabilityResponse = await self.capability_engine.execute(req, ctx=effective_ctx)
+                    except Exception as step_exc:
+                        resp = CapabilityResponse(success=False, status="STEP_EXCEPTION", error=str(step_exc))
+                    dur = round(time.monotonic() - t0, 4)
+
+                    if resp.status == "APPROVAL_REQUIRED":
+                        pending_approval_payload = resp.data if isinstance(resp.data, dict) else {}
+                        step_results.append(
+                            {
+                                "step_id": step["step_id"],
+                                "order": idx + 1,
+                                "capability": step["capability"],
+                                "name": step["name"],
+                                "status": "PENDING_APPROVAL",
+                                "duration_seconds": dur,
+                                "approval_request": pending_approval_payload,
+                                "error": resp.error,
+                            }
+                        )
+                        overall_status = "PENDING_APPROVAL"
+                        overall_error = f"Workflow paused at step '{step['name']}' awaiting owner approval."
+                        if db and hasattr(db, "update_workflow_run"):
+                            db.update_workflow_run(
+                                run_id=run_id,
+                                status="PENDING_APPROVAL",
+                                current_step_index=idx + 1,
+                                step_results=step_results,
+                                final_output={"approval_request": pending_approval_payload},
+                                error=overall_error,
+                            )
+                        break
+
+                    if not resp.success:
+                        step_results.append(
+                            {
+                                "step_id": step["step_id"],
+                                "order": idx + 1,
+                                "capability": step["capability"],
+                                "name": step["name"],
+                                "status": "FAILED",
+                                "duration_seconds": dur,
+                                "error": resp.error or f"Capability '{step['capability']}' failed ({resp.status}).",
+                            }
+                        )
+                        overall_status = "FAILED"
+                        overall_error = f"Step '{step['name']}' failed: {resp.error or resp.status}"
+                        if db and hasattr(db, "update_workflow_run"):
+                            db.update_workflow_run(
+                                run_id=run_id,
+                                status="FAILED",
+                                current_step_index=idx + 1,
+                                step_results=step_results,
+                                final_output=final_output,
+                                error=overall_error,
+                                finished_timestamp=current_utc_timestamp(),
+                            )
+                        break
+
+                    clean_step_data = redact_sensitive_data(resp.data if isinstance(resp.data, dict) else {"result": resp.data})
+                    final_output[step["step_id"]] = clean_step_data
+                    step_results.append(
+                        {
+                            "step_id": step["step_id"],
+                            "order": idx + 1,
+                            "capability": step["capability"],
+                            "name": step["name"],
+                            "status": "SUCCESS",
+                            "duration_seconds": dur,
+                            "data": clean_step_data,
+                        }
+                    )
+                    if db and hasattr(db, "update_workflow_run"):
+                        db.update_workflow_run(
+                            run_id=run_id,
+                            status="RUNNING",
+                            current_step_index=idx + 1,
+                            step_results=step_results,
+                            final_output=final_output,
+                        )
+
+                if overall_status == "COMPLETED":
+                    if db and hasattr(db, "update_workflow_run"):
+                        db.update_workflow_run(
+                            run_id=run_id,
+                            status="COMPLETED",
+                            current_step_index=len(raw_step_list),
+                            step_results=step_results,
+                            final_output=final_output,
+                            finished_timestamp=current_utc_timestamp(),
+                        )
+                elif overall_status == "CANCELLED":
+                    if db and hasattr(db, "update_workflow_run"):
+                        db.update_workflow_run(
+                            run_id=run_id,
+                            status="CANCELLED",
+                            current_step_index=len(step_results),
+                            step_results=step_results,
+                            final_output=final_output,
+                            error=overall_error,
+                            finished_timestamp=current_utc_timestamp(),
+                        )
+            finally:
+                self._cancel_flags.pop(run_id, None)
+
+            out: dict[str, Any] = {
+                "success": overall_status == "COMPLETED",
+                "status": overall_status,
+                "action": "run",
+                "run_id": run_id,
+                "workflow_id": wf_id,
+                "workflow_name": wf_name,
+                "current_step_index": len(step_results),
+                "total_steps": len(raw_step_list),
+                "step_results": step_results,
+                "final_output": final_output,
+                "error": overall_error,
+            }
+            if pending_approval_payload:
+                out["approval_request"] = pending_approval_payload
+                if pending_approval_payload.get("request_id"):
+                    out["approval_request_id"] = pending_approval_payload["request_id"]
+            return out
+
+        return {
+            "success": False,
+            "status": "INVALID_ACTION",
+            "error": f"Unsupported workflow_manage action '{action}'. Allowed: create, list, update, delete, run, status, cancel.",
+        }
 
     async def run_workflow(
         self,

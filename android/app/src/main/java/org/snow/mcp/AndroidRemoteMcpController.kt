@@ -38,7 +38,8 @@ class AndroidRemoteMcpController(
     oauthKeyProvider: SecretKeyProvider? = null,
     allowInsecureLocalhostForTest: Boolean = false,
     autoReconnect: Boolean = true,
-    private val onLocalApprovalsUpdated: () -> Unit = {}
+    private val onLocalApprovalsUpdated: () -> Unit = {},
+    private val localClipboardBufferHandler: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
 ) {
     companion object {
         private const val TAG = "AndroidRemoteMcpCtrl"
@@ -130,7 +131,8 @@ class AndroidRemoteMcpController(
             try {
                 ActionNotificationHelper.cancelApprovalNotification(appContext, reqId)
             } catch (_: Throwable) {}
-        }
+        },
+        localClipboardBufferHandler = localClipboardBufferHandler
     ).also {
         mcpResponderRef = it
         refreshAuthorizedClients()

@@ -77,7 +77,8 @@ class AndroidMcpResponder(
     private val onPendingToolApprovalsChanged: ((List<PendingToolApprovalSnapshot>) -> Unit)? = null,
     private val onToolApprovalNotification: ((PendingToolApprovalSnapshot) -> Unit)? = null,
     private val onToolApprovalCancelled: ((String) -> Unit)? = null,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val localClipboardBufferHandler: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
 ) {
     companion object {
         private const val TAG = "AndroidMcpResponder"
@@ -575,6 +576,54 @@ class AndroidMcpResponder(
                 val rawDelay = (argsMap["delay_seconds"] as? Number)?.toInt() ?: 5
                 argsMap["delay_seconds"] = rawDelay.coerceIn(0, 300)
             }
+            "snow_workflow_manage" -> {
+                val act = (argsMap["action"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty().ifBlank { "list" }
+                if (act !in setOf("create", "list", "update", "delete", "run", "status", "cancel")) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(
+                        rpcId = rpcId,
+                        status = "INVALID_PAYLOAD",
+                        error = "Workflow action '$act' is unsupported. Allowed: create, list, update, delete, run, status, cancel."
+                    )
+                }
+                argsMap["action"] = act
+                if (act in setOf("create", "update", "delete", "run", "cancel") && "snow:write" !in authRes.scopes && "snow:execute" !in authRes.scopes) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INSUFFICIENT_SCOPE")
+                    return toolErrorResult(rpcId, "PERMISSION_DENIED", "OAuth scope 'snow:write' or 'snow:execute' is required for workflow '$act'.")
+                }
+            }
+            "snow_smart_files" -> {
+                val act = (argsMap["action"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (act !in setOf("search_all_devices", "find_duplicates", "organize_preview", "organize_apply", "zip", "unzip", "metadata")) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(
+                        rpcId = rpcId,
+                        status = "INVALID_PAYLOAD",
+                        error = "Smart files action '$act' is unsupported. Allowed: search_all_devices, find_duplicates, organize_preview, organize_apply, zip, unzip, metadata."
+                    )
+                }
+                argsMap["action"] = act
+                if (act in setOf("organize_apply", "zip", "unzip") && "snow:write" !in authRes.scopes) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INSUFFICIENT_SCOPE")
+                    return toolErrorResult(rpcId, "PERMISSION_DENIED", "OAuth scope 'snow:write' is required for smart_files '$act'.")
+                }
+            }
+            "snow_clipboard_search" -> {
+                val act = (argsMap["action"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty().ifBlank { "search" }
+                if (act !in setOf("search", "pin", "unpin", "broadcast")) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(
+                        rpcId = rpcId,
+                        status = "INVALID_PAYLOAD",
+                        error = "Clipboard search action '$act' is unsupported. Allowed: search, pin, unpin, broadcast."
+                    )
+                }
+                argsMap["action"] = act
+                if (act in setOf("pin", "unpin", "broadcast") && "snow:write" !in authRes.scopes) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INSUFFICIENT_SCOPE")
+                    return toolErrorResult(rpcId, "PERMISSION_DENIED", "OAuth scope 'snow:write' is required for clipboard_search '$act'.")
+                }
+            }
         }
 
         // Resolve target cleanly (never silently fall back to another device)
@@ -583,6 +632,15 @@ class AndroidMcpResponder(
 
         if (toolName == "snow_device_storage_summary") {
             return executeDeviceStorageSummary(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+        if (toolName == "snow_connection_diagnostics") {
+            return executeConnectionDiagnostics(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+        if (toolName == "snow_smart_files" && (argsMap["action"] as? String) == "search_all_devices") {
+            return executeSmartFilesSearchAllDevices(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+        if (toolName == "snow_workflow_manage") {
+            return executeWorkflowManage(rpcId, spec, requestedTarget, argsMap, authRes)
         }
 
         val platformArg = (argsMap["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -602,9 +660,19 @@ class AndroidMcpResponder(
                         )
                 }
             }
-            toolName.startsWith("snow_clipboard_buffer_") -> {
+            toolName.startsWith("snow_clipboard_buffer_") || toolName == "snow_clipboard_search" -> {
+                val explicitLocal = requestedTarget != null && (
+                    requestedTarget.equals(localId, ignoreCase = true) ||
+                        requestedTarget.equals(localSnow, ignoreCase = true)
+                    )
                 val hasWindowsPeer = peerDirectoryProvider().any { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
-                !hasWindowsPeer && (requestedTarget == null || requestedTarget.equals(localId, true) || requestedTarget.equals(localSnow, true))
+                explicitLocal || (!hasWindowsPeer && requestedTarget == null)
+            }
+            toolName == "snow_smart_files" -> {
+                requestedTarget != null && (
+                    requestedTarget.equals(localId, ignoreCase = true) ||
+                        requestedTarget.equals(localSnow, ignoreCase = true)
+                    )
             }
             else -> {
                 requestedTarget == null ||
@@ -628,10 +696,12 @@ class AndroidMcpResponder(
         rawArgs: MutableMap<String, Any?>,
         authRes: TokenValidationResult
     ): McpHttpResponse? {
-        val dynamicRequiresApproval = spec.requiresApproval || (
-            spec.name == "snow_windows_hotkey" &&
-                (rawArgs["shortcut"] as? String)?.trim()?.lowercase(Locale.ROOT) == "alt+f4"
-            )
+        val subAction = (rawArgs["action"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val dynamicRequiresApproval = spec.requiresApproval ||
+            (spec.name == "snow_windows_hotkey" &&
+                (rawArgs["shortcut"] as? String)?.trim()?.lowercase(Locale.ROOT) == "alt+f4") ||
+            (spec.name == "snow_smart_files" && subAction in setOf("organize_apply", "unzip")) ||
+            (spec.name == "snow_clipboard_search" && subAction == "broadcast")
         if (!dynamicRequiresApproval) return null
 
         val sanitizedParams = LinkedHashMap<String, Any?>()
@@ -733,8 +803,19 @@ class AndroidMcpResponder(
             return toolErrorResult(rpcId, "SERVICE_DISABLED", "Android Remote MCP was disabled.")
         }
 
-        val dispatched = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
-            if (localActionExecutor != null) {
+        val dispatched: Pair<Map<String, Any?>?, SnowError?>? = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+            val cbHandler = localClipboardBufferHandler
+            if (cbHandler != null && spec.wireAction in setOf("clipboard_buffer_list", "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search")) {
+                val (cbMap, cbErr) = cbHandler.invoke(spec.wireAction, rawArgs)
+                if (cbErr != null) {
+                    val errStatus = cbErr.substringBefore(':').trim().takeIf {
+                        it.matches(Regex("^[A-Z0-9_]{3,40}$"))
+                    } ?: org.snow.protocol.ErrorCode.INVALID_PAYLOAD
+                    Pair(null, SnowError(code = errStatus, message = cbErr))
+                } else {
+                    Pair(cbMap ?: mapOf("status" to "success", "success" to true), null)
+                }
+            } else if (localActionExecutor != null) {
                 localActionExecutor.invoke(spec.wireAction, rawArgs)
             } else {
                 localCapabilityDispatcher.dispatch(spec.wireAction, rawArgs)
@@ -972,6 +1053,192 @@ class AndroidMcpResponder(
         return toolSuccessResult(rpcId, resultObj)
     }
 
+    private suspend fun executeConnectionDiagnostics(
+        rpcId: Any?,
+        spec: ToolSpec,
+        requestedTarget: String?,
+        argsMap: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val localId = localDeviceIdProvider().trim()
+        val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        val localWanted = requestedTarget == null ||
+            requestedTarget.equals(localId, ignoreCase = true) ||
+            requestedTarget.equals(localSnow, ignoreCase = true)
+        if (requestedTarget != null && !localWanted) {
+            return executeRemotePeerTool(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+        val peers = peerDirectoryProvider()
+        val onlineWin = peers.firstOrNull { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
+        val health = buildRedactedMeshHealthJson()
+        val recs = JSONArray()
+        if (peers.none { it.isOnline }) {
+            recs.put("No peers currently online; verify Wi-Fi LAN, USB ADB, or Render Hub relay connectivity.")
+        } else {
+            recs.put("Active mesh transport detected; peer routing ready.")
+        }
+        val resultObj = JSONObject()
+            .put("status", "success")
+            .put("success", true)
+            .put("local_device", JSONObject()
+                .put("device_id", localId)
+                .put("snow_id", localSnowIdProvider())
+                .put("device_name", localDeviceNameProvider())
+                .put("network_id", localNetworkIdProvider() ?: JSONObject.NULL)
+                .put("permission_profile", localCapabilityDispatcher.activePermissionProfile)
+                .put("remote_mcp_enabled", remoteMcpEnabledProvider()))
+            .put("mesh_health", health)
+            .put("recommendations", recs)
+        val forwarder = peerActionForwarder
+        if (onlineWin != null && forwarder != null) {
+            val (peerResp, _) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                forwarder.invoke(onlineWin.deviceId, "connection_diagnostics", emptyMap(), authRes.clientId!!)
+            } ?: (null to "timeout")
+            if (peerResp != null) {
+                val filteredPeer = peerResp.filterKeys { it.lowercase(Locale.ROOT) !in BLOCKED_CROSS_NETWORK_FIELDS }
+                resultObj.put("peer_windows_diagnostics", mapToJsonObject(filteredPeer))
+            }
+        }
+        recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
+        return toolSuccessResult(rpcId, resultObj)
+    }
+
+    private suspend fun executeSmartFilesSearchAllDevices(
+        rpcId: Any?,
+        spec: ToolSpec,
+        requestedTarget: String?,
+        argsMap: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val query = (argsMap["query"] as? String)?.trim().orEmpty()
+        if (query.isEmpty()) {
+            recordAudit(authRes.clientId!!, spec.name, localDeviceIdProvider(), "INVALID_PAYLOAD")
+            return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'query' is required for search_all_devices.")
+        }
+        val limit = ((argsMap["limit"] as? Number)?.toInt() ?: 25).coerceIn(1, 100)
+        val localId = localDeviceIdProvider().trim()
+        val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        val localWanted = requestedTarget == null ||
+            requestedTarget.equals(localId, ignoreCase = true) ||
+            requestedTarget.equals(localSnow, ignoreCase = true)
+
+        if (!localWanted && requestedTarget != null) {
+            return executeRemotePeerTool(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+
+        val combined = JSONArray()
+        val peerResults = JSONArray()
+        val searchedDevices = JSONArray().put(localId)
+        val localMatches = JSONArray()
+
+        if (localCapabilityDispatcher.isActionAllowedByProfile("android_file_search")) {
+            val localRes = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                if (localActionExecutor != null) {
+                    localActionExecutor.invoke("android_file_search", mapOf("query" to query, "limit" to limit))
+                } else {
+                    localCapabilityDispatcher.dispatch("android_file_search", mapOf("query" to query, "limit" to limit))
+                }
+            }
+            val matchesAny = localRes?.first?.get("matches") as? List<*> ?: localRes?.first?.get("files") as? List<*>
+            matchesAny?.forEach { entry ->
+                if (entry is Map<*, *>) {
+                    @Suppress("UNCHECKED_CAST")
+                    val m = LinkedHashMap<String, Any?>(entry as Map<String, Any?>)
+                    m["device_id"] = localId
+                    m["platform"] = "android"
+                    val obj = mapToJsonObject(m)
+                    localMatches.put(obj)
+                    combined.put(obj)
+                }
+            }
+        }
+
+        val includePeers = (argsMap["include_peers"] as? Boolean) ?: true
+        val forwarder = peerActionForwarder
+        if (includePeers && forwarder != null) {
+            for (peer in peerDirectoryProvider().filter { it.isOnline && !it.isFederated }) {
+                searchedDevices.put(peer.deviceId)
+                val peerAction = if (peer.deviceType.equals("windows", ignoreCase = true)) "windows_file_search" else "android_file_search"
+                val (pResp, pErr) = withTimeoutOrNull(6_000L) {
+                    forwarder.invoke(peer.deviceId, peerAction, mapOf("query" to query, "limit" to limit), authRes.clientId!!)
+                } ?: (null to "timeout")
+                val dataMap = (pResp?.get("data") as? Map<*, *>) ?: pResp
+                val found = (dataMap?.get("matches") as? List<*>) ?: (dataMap?.get("files") as? List<*>) ?: emptyList<Any?>()
+                for (item in found) {
+                    if (item is Map<*, *>) {
+                        @Suppress("UNCHECKED_CAST")
+                        val enriched = LinkedHashMap<String, Any?>(item as Map<String, Any?>)
+                        enriched["device_id"] = peer.deviceId
+                        enriched["platform"] = peer.deviceType
+                        combined.put(mapToJsonObject(enriched))
+                    }
+                }
+                peerResults.put(
+                    JSONObject()
+                        .put("device_id", peer.deviceId)
+                        .put("platform", peer.deviceType)
+                        .put("success", pErr == null && pResp != null)
+                        .put("match_count", found.size)
+                        .put("error", pErr ?: JSONObject.NULL)
+                )
+            }
+        }
+
+        recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
+        return toolSuccessResult(
+            rpcId,
+            JSONObject()
+                .put("status", "success")
+                .put("success", true)
+                .put("action", "search_all_devices")
+                .put("query", query)
+                .put("local_matches", localMatches)
+                .put("peer_results", peerResults)
+                .put("matches", combined)
+                .put("total_count", combined.length())
+                .put("searched_devices", searchedDevices)
+        )
+    }
+
+    private suspend fun executeWorkflowManage(
+        rpcId: Any?,
+        spec: ToolSpec,
+        requestedTarget: String?,
+        argsMap: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val onlineWin = peerDirectoryProvider().firstOrNull { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
+        val localId = localDeviceIdProvider().trim()
+        val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        val explicitRemote = requestedTarget != null &&
+            !requestedTarget.equals(localId, ignoreCase = true) &&
+            !requestedTarget.equals(localSnow, ignoreCase = true)
+        if (explicitRemote || (requestedTarget == null && onlineWin != null)) {
+            return executeRemotePeerTool(rpcId, spec, requestedTarget ?: onlineWin?.deviceId, argsMap, authRes)
+        }
+        val act = (argsMap["action"] as? String) ?: "list"
+        if (act == "list") {
+            recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
+            return toolSuccessResult(
+                rpcId,
+                JSONObject()
+                    .put("status", "success")
+                    .put("success", true)
+                    .put("action", "list")
+                    .put("presets", JSONArray())
+                    .put("custom_workflows", JSONArray())
+                    .put("count", 0)
+                    .put("note", "Windows Core workflow engine is offline; connect a Windows PC peer to manage persistent workflows.")
+            )
+        }
+        recordAudit(authRes.clientId!!, spec.name, localId, "DEVICE_OFFLINE")
+        return toolErrorResult(
+            rpcId = rpcId,
+            status = "DEVICE_OFFLINE",
+            error = "No online Windows PC peer is available to run persistent workflow_manage '$act'."
+        )
+    }
+
     private fun buildRedactedMeshHealthJson(): JSONObject {
         val peers = peerDirectoryProvider()
         val onlineCount = peers.count { it.isOnline }
@@ -1046,6 +1313,8 @@ class AndroidMcpResponder(
         fun strProp(desc: String) = JSONObject().put("type", "string").put("description", desc)
         fun boolProp(desc: String) = JSONObject().put("type", "boolean").put("description", desc)
         fun intProp(desc: String) = JSONObject().put("type", "integer").put("description", desc)
+        fun arrProp(desc: String) = JSONObject().put("type", "array").put("description", desc)
+        fun objProp(desc: String) = JSONObject().put("type", "object").put("description", desc)
 
         val targetProp = strProp("Optional target device_id or SNW-XXXX-XXXX on this SNOW network.")
         val approvalProp = strProp("Single-use approval_id after owner approval.")
@@ -1156,7 +1425,60 @@ class AndroidMcpResponder(
             ToolSpec("snow_android_open_url", "share_link", "Open a validated http:// or https:// URL on Android (blocks file://, intent://, javascript:).", "snow:write", false, false, false, "LOW", "android",
                 schema(JSONObject().put("url", strProp("Validated http:// or https:// URL")).put("device_id", targetProp), listOf("url"))),
             ToolSpec("snow_windows_power_action", "windows_power_action", "Execute an owner-approved Windows power action (sleep, hibernate, restart, shutdown).", "snow:execute", false, true, true, "CRITICAL", "windows",
-                schema(JSONObject().put("action", strProp("sleep|hibernate|restart|shutdown")).put("delay_seconds", intProp("Delay seconds (0..300)")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("action")))
+                schema(JSONObject().put("action", strProp("sleep|hibernate|restart|shutdown")).put("delay_seconds", intProp("Delay seconds (0..300)")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("action"))),
+            // 4 Closure Pass Composite Productivity Tools (65..68)
+            ToolSpec("snow_connection_diagnostics", "connection_diagnostics", "Inspect redacted local, USB ADB, LAN, Render Hub relay, and peer diagnostics with recommendations.", "snow:read", true, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("device_id", targetProp))),
+            ToolSpec("snow_workflow_manage", "workflow_manage", "Create, list, update, delete, dry-run, execute, inspect status, or cancel multi-step workflows.", "snow:read", false, false, false, "MEDIUM", "cross_platform",
+                schema(
+                    JSONObject()
+                        .put("action", strProp("create|list|update|delete|run|status|cancel"))
+                        .put("workflow_id", strProp("Workflow identifier"))
+                        .put("name", strProp("Workflow display name"))
+                        .put("description", strProp("Workflow description"))
+                        .put("steps", arrProp("Ordered list of 1..15 step objects"))
+                        .put("dry_run", boolProp("Validate plan without executing steps"))
+                        .put("run_id", strProp("Run identifier for status/cancel/resume"))
+                        .put("approval_id", approvalProp)
+                        .put("target_device", strProp("Optional target device_id"))
+                        .put("params", objProp("Optional parameter overrides"))
+                        .put("limit", intProp("Max runs for status"))
+                        .put("device_id", targetProp),
+                    listOf("action")
+                )),
+            ToolSpec("snow_smart_files", "smart_files", "Cross-device file search, duplicate scan, organize preview/apply, bounded zip/unzip, and metadata inspection.", "snow:read", false, false, false, "MEDIUM", "cross_platform",
+                schema(
+                    JSONObject()
+                        .put("action", strProp("search_all_devices|find_duplicates|organize_preview|organize_apply|zip|unzip|metadata"))
+                        .put("query", strProp("Filename search query"))
+                        .put("root_path", strProp("Directory root within permitted scope"))
+                        .put("path", strProp("File or directory path"))
+                        .put("strategy", strProp("by_type|by_extension|by_date"))
+                        .put("source_paths", arrProp("Source paths for zip"))
+                        .put("archive_path", strProp("Archive zip path"))
+                        .put("dest_dir", strProp("Destination directory for unzip"))
+                        .put("include_peers", boolProp("Include connected peers in search_all_devices"))
+                        .put("limit", intProp("Max search results"))
+                        .put("min_size_bytes", intProp("Minimum file size filter"))
+                        .put("approval_id", approvalProp)
+                        .put("device_id", targetProp),
+                    listOf("action")
+                )),
+            ToolSpec("snow_clipboard_search", "clipboard_search", "Search shared clipboard buffer items, pin/unpin entries, or run an owner-approved echo-suppressed mesh broadcast.", "snow:read", false, false, false, "MEDIUM", "cross_platform",
+                schema(
+                    JSONObject()
+                        .put("action", strProp("search|pin|unpin|broadcast"))
+                        .put("query", strProp("Case-insensitive search filter"))
+                        .put("item_id", strProp("Clipboard buffer item_id"))
+                        .put("text", strProp("Text payload to broadcast"))
+                        .put("pinned_only", boolProp("Filter to pinned entries only"))
+                        .put("content_type", strProp("text|image|file|file_bundle"))
+                        .put("is_pinned", boolProp("Pin broadcast item"))
+                        .put("limit", intProp("Max results (1..30)"))
+                        .put("approval_id", approvalProp)
+                        .put("device_id", targetProp),
+                    listOf("action")
+                ))
         )
     }
 

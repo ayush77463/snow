@@ -418,21 +418,32 @@ class TestM47CScreenTransferAndClipboard(unittest.TestCase):
         self.assertEqual(ws._last_processed_canonical_hash, "canon456")
 
 
-class TestM47CMcp64ToolsMutexAndVersion(unittest.TestCase):
-    """Verify 64 MCP tools, power approval gate, URL guard, tray mutex, and v7.1.0 parity."""
+class TestM47CMcp68ToolsMutexAndVersion(unittest.TestCase):
+    """Verify 68 MCP tools, power approval gate, URL guard, tray mutex, and v7.1.0 parity."""
 
-    def test_all_64_mcp_tools_registered_and_validated(self) -> None:
+    def test_all_68_mcp_tools_registered_and_validated(self) -> None:
         from snow.mcp.registry import CAPABILITY_REGISTRY, validate_registry
+        from snow.mcp.tools import ALL_TOOL_NAMES
+        from snow.mcp.server import create_snow_mcp_server
         from snow.capabilities.windows.system import WindowsSystemControls
         from snow.capabilities.engine import CapabilityEngine, CapabilityRequest, ExecutionContext, ExecutionPrincipal
 
-        self.assertEqual(len(CAPABILITY_REGISTRY), 64)
-        validate_registry()
+        ok, errs = validate_registry()
+        self.assertTrue(ok, errs)
+        self.assertEqual(len(CAPABILITY_REGISTRY), 68)
+        self.assertEqual(len(ALL_TOOL_NAMES), 68)
+        srv = create_snow_mcp_server()
+        srv_tools = asyncio.run(srv.list_tools())
+        self.assertEqual(len(srv_tools), 68)
         for tool_name in (
             "snow_device_storage_summary",
             "snow_windows_network_info",
             "snow_android_open_url",
             "snow_windows_power_action",
+            "snow_connection_diagnostics",
+            "snow_workflow_manage",
+            "snow_smart_files",
+            "snow_clipboard_search",
         ):
             self.assertIn(tool_name, CAPABILITY_REGISTRY)
 
@@ -487,6 +498,442 @@ class TestM47CMcp64ToolsMutexAndVersion(unittest.TestCase):
         gradle = (REPO_ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn("versionCode = 6", gradle)
         self.assertIn('versionName = "7.1.0"', gradle)
+
+
+class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):
+    """Verify final v7.1.0 closure bugfixes and the 4 new composite productivity tools (65..68)."""
+
+    def test_audit_fix_windows_network_info_usb_watcher_and_port_and_files_clean(self) -> None:
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest, ExecutionContext, ExecutionPrincipal
+
+        files_src = (REPO_ROOT / "src" / "snow" / "capabilities" / "windows" / "files.py").read_text(encoding="utf-8")
+        self.assertNotIn("except Exception:\n                pass\n                pass", files_src)
+
+        fake_core = types.SimpleNamespace(
+            config=types.SimpleNamespace(port=9875, transfer_port=9876, relay_url="https://hub.example/v1/tunnel", relay_enabled=True),
+            usb_watcher=types.SimpleNamespace(get_status_snapshot=lambda: {"usb_ready": True, "adb_available": True}),
+            relay_client=types.SimpleNamespace(_is_connected=True, group_id="pair_a_b", _tunnels={"phone-1": object()}),
+            relay_enabled=True,
+        )
+        engine = CapabilityEngine(core_server=fake_core)
+
+        async def _run() -> dict:
+            res = await engine.execute(
+                CapabilityRequest(action="windows_network_info", params={}),
+                ctx=ExecutionContext(principal=ExecutionPrincipal.AI_MCP),
+            )
+            self.assertTrue(res.success, res.error)
+            return res.data
+
+        data = asyncio.run(_run())
+        self.assertTrue(data["usb_active"])
+        self.assertEqual(data["ports"]["wss"], 9875)
+        self.assertEqual(data["ports"]["transfer_https"], 9876)
+
+    def test_connection_diagnostics_secret_redacted_and_accurate(self) -> None:
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest, ExecutionContext, ExecutionPrincipal
+        from snow.security.db import DatabaseManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "diag.db")
+            db.set_setting("local_snow_id", "SNW-WINP-AAAA")
+            fake_node = types.SimpleNamespace(
+                device_id="phone-1",
+                device_name="Phone One",
+                platform="android",
+                is_online=True,
+                transport="usb_adb",
+                network_id="SNW-NET-12345678",
+                relationship="member",
+                to_summary_dict=lambda: {
+                    "device_id": "phone-1",
+                    "transport": "usb_adb",
+                    "is_online": True,
+                    "permission_profile": "full_control",
+                    "auth_token": "raw-secret-should-redact",
+                },
+            )
+            fake_reg = types.SimpleNamespace(
+                local_identity=types.SimpleNamespace(device_id="win-pc", device_name="Laptop"),
+                list_nodes=lambda **kw: [fake_node],
+            )
+            fake_core = types.SimpleNamespace(
+                config=types.SimpleNamespace(device_id="win-pc", device_name="Laptop", port=8765, transfer_port=8766, ipc_port=8767, discovery_enabled=True),
+                usb_watcher=types.SimpleNamespace(get_status_snapshot=lambda: {"usb_ready": True, "adb_available": True, "authorized_count": 1}),
+                relay_enabled=True,
+                relay_url="https://hub.example/v1/tunnel?secret=should_strip",
+                relay_client=types.SimpleNamespace(_is_connected=True, group_id="net_1", network_ids=["SNW-NET-12345678"], _tunnels={"phone-1": object()}),
+                discovery_service=types.SimpleNamespace(_running=True),
+            )
+            engine = CapabilityEngine(db_manager=db, node_registry=fake_reg, core_server=fake_core)
+            res = asyncio.run(
+                engine.execute(
+                    CapabilityRequest(action="connection_diagnostics", params={}),
+                    ctx=ExecutionContext(principal=ExecutionPrincipal.AI_MCP),
+                )
+            )
+            self.assertTrue(res.success, res.error)
+            raw_json = json.dumps(res.data)
+            self.assertNotIn("raw-secret-should-redact", raw_json)
+            self.assertNotIn("should_strip", raw_json)
+            self.assertEqual(res.data["mcp"]["tool_count"], 68)
+            self.assertTrue(res.data["usb_adb"]["usb_ready"])
+            self.assertEqual(res.data["peers"][0]["recommended_route"], "usb_adb")
+            self.assertGreaterEqual(len(res.data["recommendations"]), 1)
+
+    def test_workflow_manage_crud_dry_run_checkpoints_pause_resume_and_cancel(self) -> None:
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest, ExecutionContext, ExecutionPrincipal
+        from snow.capabilities.windows.system import WindowsSystemControls
+        from snow.security.db import DatabaseManager, SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "wf.db")
+            self.assertEqual(SCHEMA_VERSION, 9)
+            conn = sqlite3.connect(db.db_path)
+            try:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            finally:
+                conn.close()
+            self.assertIn("custom_workflows", tables)
+            self.assertIn("workflow_runs", tables)
+
+            lock_count = 0
+
+            def fake_lock() -> dict:
+                nonlocal lock_count
+                lock_count += 1
+                return {"success": True, "status": "SUCCESS", "locked": True}
+
+            engine = CapabilityEngine(db_manager=db, system=WindowsSystemControls(lock_fn=fake_lock))
+            ai_ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP)
+
+            async def _exercise() -> None:
+                # 1. Validation checks: >15 steps, unregistered capability, preset modification
+                too_many = [{"capability": "windows_system_info"} for _ in range(16)]
+                r_16 = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "create", "name": "TooLong", "steps": too_many}),
+                    ctx=ai_ctx,
+                )
+                self.assertFalse(r_16.success)
+                self.assertEqual(r_16.status, "INVALID_PAYLOAD")
+
+                r_bad_cap = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "create", "name": "BadCap", "steps": [{"capability": "arbitrary_shell_exec"}]}),
+                    ctx=ai_ctx,
+                )
+                self.assertFalse(r_bad_cap.success)
+                self.assertEqual(r_bad_cap.status, "INVALID_PAYLOAD")
+
+                r_preset = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "delete", "workflow_id": "device_health_snapshot"}),
+                    ctx=ai_ctx,
+                )
+                self.assertFalse(r_preset.success)
+                self.assertEqual(r_preset.status, "READ_ONLY_PRESET")
+
+                # 2. CRUD + dry-run
+                created = await engine.execute(
+                    CapabilityRequest(
+                        "workflow_manage",
+                        {
+                            "action": "create",
+                            "workflow_id": "wf_closure_check",
+                            "name": "Closure Check Workflow",
+                            "description": "Info then lock workstation",
+                            "steps": [
+                                {"capability": "windows_system_info", "name": "Step1 Info"},
+                                {"capability": "windows_lock_screen", "name": "Step2 Lock"},
+                            ],
+                        },
+                    ),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(created.success, created.error)
+
+                listed = await engine.execute(CapabilityRequest("workflow_manage", {"action": "list"}), ctx=ai_ctx)
+                self.assertTrue(listed.success)
+                self.assertTrue(any(w["workflow_id"] == "wf_closure_check" for w in listed.data["custom_workflows"]))
+                self.assertGreaterEqual(len(listed.data["presets"]), 7)
+
+                dry = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "run", "workflow_id": "wf_closure_check", "dry_run": True}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(dry.success)
+                self.assertEqual(dry.status, "DRY_RUN")
+                self.assertEqual(lock_count, 0)
+
+                # 3. Live run executes step 1, checkpoints, and pauses on step 2 PENDING_APPROVAL
+                paused = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "run", "workflow_id": "wf_closure_check"}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(paused.status, "PENDING_APPROVAL")
+                self.assertEqual(lock_count, 0)
+                run_id = paused.data["run_id"]
+                req_id = paused.data["approval_request_id"]
+
+                status_mid = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "status", "run_id": run_id}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(status_mid.success)
+                self.assertEqual(status_mid.data["run"]["status"], "PENDING_APPROVAL")
+                self.assertEqual(status_mid.data["run"]["step_results"][0]["status"], "SUCCESS")
+
+                # 4. Approve and resume run_id cleanly to COMPLETED
+                ok_appr, _ = engine.approval_engine.approve_request(req_id)
+                self.assertTrue(ok_appr)
+                resumed = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "run", "run_id": run_id, "approval_id": req_id}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(resumed.success, resumed.error)
+                self.assertEqual(resumed.status, "COMPLETED")
+                self.assertEqual(lock_count, 1)
+
+                # 5. Start another run -> cancel while paused at PENDING_APPROVAL
+                paused2 = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "run", "workflow_id": "wf_closure_check"}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(paused2.status, "PENDING_APPROVAL")
+                cancelled = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "cancel", "run_id": paused2.data["run_id"]}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(cancelled.success)
+                self.assertEqual(cancelled.data["run"]["status"], "CANCELLED")
+
+                # 6. Update & Delete
+                upd = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "update", "workflow_id": "wf_closure_check", "name": "Renamed"}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(upd.success)
+                self.assertEqual(upd.data["workflow"]["name"], "Renamed")
+                deleted = await engine.execute(
+                    CapabilityRequest("workflow_manage", {"action": "delete", "workflow_id": "wf_closure_check"}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(deleted.success)
+
+            asyncio.run(_exercise())
+
+    def test_smart_files_duplicates_organize_zip_unzip_zipslip_and_search_all_devices(self) -> None:
+        import zipfile
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest, ExecutionContext, ExecutionPrincipal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "notes_alpha.txt").write_bytes(b"duplicate-payload-123")
+            sub_dir = root / "sub"
+            sub_dir.mkdir()
+            (sub_dir / "notes_alpha_copy.txt").write_bytes(b"duplicate-payload-123")
+            (root / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n1234")
+            (root / "Images").mkdir()
+            (root / "Images" / "photo.png").write_bytes(b"existing-do-not-overwrite")
+
+            fake_peer_node = types.SimpleNamespace(
+                device_id="phone-peer",
+                platform="android",
+                relationship="member",
+            )
+            fake_reg = types.SimpleNamespace(
+                local_identity=types.SimpleNamespace(device_id="win-pc", device_name="PC"),
+                list_nodes=lambda **kw: [fake_peer_node],
+            )
+            fake_router = types.SimpleNamespace(
+                node_registry=fake_reg,
+                route_request=AsyncMock(return_value={
+                    "success": True,
+                    "status": "SUCCESS",
+                    "data": {"matches": [{"name": "notes_phone.txt", "path": "Docs/notes_phone.txt"}]},
+                }),
+            )
+            engine = CapabilityEngine(
+                allowed_roots=[root],
+                node_registry=fake_reg,
+                session_router=fake_router,
+            )
+            ai_ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP)
+
+            async def _exercise() -> None:
+                # 1. search_all_devices combines Windows + Android peer results
+                sr = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "search_all_devices", "query": "notes", "root_path": str(root)}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(sr.success, sr.error)
+                self.assertGreaterEqual(len(sr.data["windows_matches"]), 1)
+                self.assertEqual(len(sr.data["peer_results"]), 1)
+
+                # 2. find_duplicates finds duplicate without deleting
+                dups = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "find_duplicates", "root_path": str(root)}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(dups.success)
+                self.assertEqual(dups.data["duplicate_group_count"], 1)
+                self.assertFalse(dups.data["deleted"])
+                self.assertTrue((root / "notes_alpha.txt").exists())
+
+                # 3. organize_preview is non-mutating and flags existing destination conflicts
+                prev = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "organize_preview", "root_path": str(root), "strategy": "by_type"}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(prev.success)
+                self.assertTrue(prev.data["dry_run"])
+                self.assertGreaterEqual(prev.data["conflict_count"], 1)
+                self.assertGreaterEqual(prev.data["planned_count"], 1)
+
+                # 4. organize_apply requires owner approval, moves non-conflicting files, never overwrites photo.png
+                blocked_org = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "organize_apply", "root_path": str(root), "strategy": "by_type"}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(blocked_org.status, "APPROVAL_REQUIRED")
+                org_req = blocked_org.data["request_id"]
+                self.assertTrue(engine.approval_engine.approve_request(org_req)[0])
+                applied_org = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "organize_apply", "root_path": str(root), "strategy": "by_type", "approval_id": org_req}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(applied_org.success)
+                self.assertEqual((root / "Images" / "photo.png").read_bytes(), b"existing-do-not-overwrite")
+                self.assertTrue((root / "Documents" / "notes_alpha.txt").exists())
+
+                # 5. metadata returns SHA-256 & blocks outside permitted root
+                meta = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "metadata", "path": str(root / "Documents" / "notes_alpha.txt")}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(meta.success)
+                self.assertEqual(len(meta.data["sha256"]), 64)
+
+                # 6. zip + approval-gated unzip + Zip-Slip traversal block
+                arch_path = root / "bundle.zip"
+                zipped = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "zip", "source_paths": [str(root / "Documents")], "archive_path": str(arch_path)}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(zipped.success)
+                self.assertTrue(arch_path.exists())
+
+                blocked_unzip = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "unzip", "archive_path": str(arch_path), "dest_dir": str(root / "extracted")}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(blocked_unzip.status, "APPROVAL_REQUIRED")
+                uz_req = blocked_unzip.data["request_id"]
+                self.assertTrue(engine.approval_engine.approve_request(uz_req)[0])
+                ok_unzip = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "unzip", "archive_path": str(arch_path), "dest_dir": str(root / "extracted"), "approval_id": uz_req}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(ok_unzip.success)
+                self.assertTrue((root / "extracted" / "Documents" / "notes_alpha.txt").exists())
+
+                evil_zip = root / "evil.zip"
+                with zipfile.ZipFile(evil_zip, "w") as zf:
+                    zf.writestr("../../outside_evil.txt", "pwned")
+                evil_blk = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "unzip", "archive_path": str(evil_zip), "dest_dir": str(root / "safe_out")}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(evil_blk.status, "APPROVAL_REQUIRED")
+                ev_req = evil_blk.data["request_id"]
+                self.assertTrue(engine.approval_engine.approve_request(ev_req)[0])
+                evil_res = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "unzip", "archive_path": str(evil_zip), "dest_dir": str(root / "safe_out"), "approval_id": ev_req}),
+                    ctx=ai_ctx,
+                )
+                self.assertFalse(evil_res.success)
+                self.assertEqual(evil_res.status, "PERMISSION_DENIED")
+
+            asyncio.run(_exercise())
+
+    def test_clipboard_search_pin_and_approved_broadcast_echo_suppression(self) -> None:
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest, ExecutionContext, ExecutionPrincipal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            from snow.capabilities.clipboard_buffer import ClipboardRingBuffer
+
+            buf = ClipboardRingBuffer(storage_dir=Path(tmp))
+            added = buf.add_text("alpha secret meeting notes", source_device_id="win-pc", source_device_name="PC")
+            item_id = added["item"]["item_id"]
+
+            fake_ws = types.SimpleNamespace(
+                _record_snow_clipboard_write=MagicMock(),
+                broadcast_clipboard_buffer_event=AsyncMock(),
+            )
+            peer_phone = types.SimpleNamespace(device_id="phone-1", platform="android")
+            peer_self = types.SimpleNamespace(device_id="win-pc", platform="windows")
+            fake_reg = types.SimpleNamespace(
+                local_identity=types.SimpleNamespace(device_id="win-pc", device_name="PC"),
+                list_nodes=lambda **kw: [peer_self, peer_phone],
+            )
+            fake_router = types.SimpleNamespace(
+                node_registry=fake_reg,
+                route_request=AsyncMock(return_value={"success": True, "status": "SUCCESS"}),
+            )
+            fake_core = types.SimpleNamespace(
+                config=types.SimpleNamespace(device_id="win-pc", device_name="PC"),
+                ws_server=fake_ws,
+            )
+            engine = CapabilityEngine(
+                clipboard_buffer=buf,
+                node_registry=fake_reg,
+                session_router=fake_router,
+                core_server=fake_core,
+            )
+            ai_ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP)
+
+            async def _exercise() -> None:
+                found = await engine.execute(
+                    CapabilityRequest("clipboard_search", {"action": "search", "query": "meeting"}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(found.success)
+                self.assertEqual(found.data["count"], 1)
+
+                pinned = await engine.execute(
+                    CapabilityRequest("clipboard_search", {"action": "pin", "item_id": item_id}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(pinned.success)
+
+                unpinned = await engine.execute(
+                    CapabilityRequest("clipboard_search", {"action": "unpin", "item_id": item_id}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(unpinned.success)
+
+                # broadcast gates on owner approval
+                blocked = await engine.execute(
+                    CapabilityRequest("clipboard_search", {"action": "broadcast", "text": "mesh clipboard sync payload"}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(blocked.status, "APPROVAL_REQUIRED")
+                req_id = blocked.data["request_id"]
+                self.assertTrue(engine.approval_engine.approve_request(req_id)[0])
+
+                sent = await engine.execute(
+                    CapabilityRequest(
+                        "clipboard_search",
+                        {"action": "broadcast", "text": "mesh clipboard sync payload", "approval_id": req_id},
+                    ),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(sent.success, sent.error)
+                self.assertEqual(sent.data["origin_device_id"], "win-pc")
+                self.assertEqual(sent.data["broadcast_count"], 1)
+                self.assertEqual(sent.data["sent_peers"], ["phone-1"])
+                fake_ws._record_snow_clipboard_write.assert_called_once()
+                fake_router.route_request.assert_awaited_once()
+
+            asyncio.run(_exercise())
 
 
 if __name__ == "__main__":

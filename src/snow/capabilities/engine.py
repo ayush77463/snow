@@ -148,6 +148,14 @@ ENGINE_ACTION_MAP: dict[str, str] = {
     "snow_android_camera_capture": "android_camera_capture",
     "workflow_run": "workflow_run",
     "snow_workflow_run": "workflow_run",
+    "workflow_manage": "workflow_manage",
+    "snow_workflow_manage": "workflow_manage",
+    "connection_diagnostics": CAPABILITY_DESKTOP_STATUS,
+    "snow_connection_diagnostics": CAPABILITY_DESKTOP_STATUS,
+    "smart_files": CAPABILITY_DESKTOP_FILES_LIST,
+    "snow_smart_files": CAPABILITY_DESKTOP_FILES_LIST,
+    "clipboard_search": CAPABILITY_DESKTOP_CLIPBOARD_READ,
+    "snow_clipboard_search": CAPABILITY_DESKTOP_CLIPBOARD_READ,
 }
 
 
@@ -189,6 +197,8 @@ AUDIT_EXCLUDED_ACTIONS = {
     "get_device_status",
     "list_devices",
     "system_info",
+    "connection_diagnostics",
+    "snow_connection_diagnostics",
 }
 
 
@@ -239,6 +249,7 @@ class CapabilityEngine:
 
         # Confirmation ticket registry for trusted two-step confirmation
         self._tickets: dict[str, dict[str, Any]] = {}
+        self._workflow_orchestrator: Optional[Any] = None
 
     def issue_confirmation_ticket(
         self, device_id: Optional[str], command: str, ttl_seconds: float = 60.0
@@ -552,10 +563,24 @@ class CapabilityEngine:
             ]
             usb_ready = False
             try:
-                from snow.network.usb_transport import UsbAdbBridge
-                usb_ready = bool(getattr(self.core_server, "_usb_tunnel_active", False))
+                usb_watcher = getattr(self.core_server, "usb_watcher", None)
+                if usb_watcher is None:
+                    ws_srv = getattr(self.core_server, "ws_server", None)
+                    usb_watcher = getattr(ws_srv, "usb_watcher", None) if ws_srv else None
+                if usb_watcher is not None and hasattr(usb_watcher, "get_status_snapshot"):
+                    usb_ready = bool(usb_watcher.get_status_snapshot().get("usb_ready", False))
             except Exception:
                 usb_ready = False
+            if not usb_ready:
+                try:
+                    reg = self.node_registry or getattr(self.core_server, "node_registry", None)
+                    if reg is not None and hasattr(reg, "list_nodes"):
+                        usb_ready = any(
+                            getattr(n, "transport", "") == "usb_adb"
+                            for n in reg.list_nodes(filter_connected=True)
+                        )
+                except Exception:
+                    usb_ready = False
 
             raw_hub = resolve_default_hub_url(db_manager=self.db_manager) or ""
             redacted_hub = ""
@@ -578,7 +603,7 @@ class CapabilityEngine:
                     "wifi_active": any(i["transport_hint"] == "wifi_lan" and i["is_up"] for i in active_ifaces),
                     "usb_active": usb_ready,
                     "ports": {
-                        "wss": getattr(cfg, "ws_port", 8765),
+                        "wss": getattr(cfg, "port", 8765),
                         "transfer_https": getattr(cfg, "transfer_port", 8766),
                     },
                     "render_hub": {
@@ -821,6 +846,9 @@ class CapabilityEngine:
                 data=res,
                 error=res.get("error"),
             )
+
+        if action in ("smart_files", "snow_smart_files"):
+            return await self._handle_smart_files(params, ctx)
 
         # --- Terminal Command Execution ---
         if action in ("windows_terminal_exec", "desktop_exec"):
@@ -1065,6 +1093,9 @@ class CapabilityEngine:
                 status="SUCCESS",
                 data=c_res,
             )
+
+        if action in ("clipboard_search", "snow_clipboard_search"):
+            return await self._handle_clipboard_search(params, ctx)
 
         if action == "clipboard_buffer_apply":
             item_id = params.get("item_id")
@@ -1406,6 +1437,12 @@ class CapabilityEngine:
                     data=res_data,
                     error=route_res.get("error"),
                 )
+
+        if action in ("connection_diagnostics", "snow_connection_diagnostics"):
+            return await self._handle_connection_diagnostics(params)
+
+        if action in ("workflow_manage", "snow_workflow_manage"):
+            return await self._handle_workflow_manage(params, ctx)
 
         # --- Device Registry Queries ---
         if action in ("list_devices", "device_list", "devices"):
@@ -1978,4 +2015,609 @@ class CapabilityEngine:
             success=False,
             status="ROUTER_UNAVAILABLE",
             error="No active SessionRouter available for federated execution.",
+        )
+
+    # =========================================================================
+    # v7.1.0 Closure Pass Composite Tool Handlers
+    # =========================================================================
+
+    def _local_identity_pair(self) -> tuple[str, str]:
+        """Return (device_id, device_name) for the local Windows Core host."""
+        cfg = getattr(self.core_server, "config", None) if self.core_server else None
+        if cfg is not None:
+            dev_id = str(getattr(cfg, "device_id", "") or "").strip()
+            dev_name = str(getattr(cfg, "device_name", "") or "").strip()
+            if dev_id:
+                return dev_id, (dev_name or dev_id)
+        if self.node_registry is not None and getattr(self.node_registry, "local_identity", None):
+            li = self.node_registry.local_identity
+            return str(getattr(li, "device_id", "desktop_windows")), str(getattr(li, "device_name", "Windows PC"))
+        return "desktop_windows", "Windows PC"
+
+    async def _handle_connection_diagnostics(self, params: dict[str, Any]) -> CapabilityResponse:
+        """Collect secret-redacted local, USB ADB, LAN, Relay, and peer diagnostics."""
+        import socket as _socket
+        from urllib.parse import urlparse as _urlparse
+        from snow.security.db import redact_sensitive_data
+
+        cfg = getattr(self.core_server, "config", None) if self.core_server else None
+        local_id, local_name = self._local_identity_pair()
+        snow_id = ""
+        active_network_id = ""
+        if self.db_manager and hasattr(self.db_manager, "get_setting"):
+            try:
+                snow_id = str(self.db_manager.get_setting("local_snow_id") or "")
+            except Exception:
+                snow_id = ""
+        if self.db_manager and hasattr(self.db_manager, "get_active_network"):
+            try:
+                net = self.db_manager.get_active_network()
+                if net:
+                    active_network_id = str(net.get("network_id") or "")
+            except Exception:
+                active_network_id = ""
+        if not active_network_id and self.db_manager and hasattr(self.db_manager, "get_network_identity"):
+            try:
+                nid = self.db_manager.get_network_identity()
+                if nid:
+                    active_network_id = str(nid.get("network_id") or "")
+            except Exception:
+                active_network_id = ""
+
+        # Local IPv4 interface enumeration
+        ipv4_addrs: list[str] = []
+        try:
+            import psutil as _psutil  # type: ignore[import-untyped]
+            for if_addrs in _psutil.net_if_addrs().values():
+                for addr in if_addrs:
+                    if getattr(addr, "family", None) == _socket.AF_INET:
+                        ip = str(getattr(addr, "address", "") or "")
+                        if ip and not ip.startswith("127.") and ip not in ipv4_addrs:
+                            ipv4_addrs.append(ip)
+        except Exception:
+            try:
+                _, _, ips = _socket.gethostbyname_ex(_socket.gethostname())
+                for ip in ips:
+                    if ip and not ip.startswith("127.") and ip not in ipv4_addrs:
+                        ipv4_addrs.append(ip)
+            except Exception:
+                pass
+
+        # USB ADB watcher telemetry
+        usb_snap: dict[str, Any] = {}
+        usb_watcher = getattr(self.core_server, "usb_watcher", None) if self.core_server else None
+        if usb_watcher is None and self.core_server and getattr(self.core_server, "ws_server", None):
+            usb_watcher = getattr(self.core_server.ws_server, "usb_watcher", None)
+        if usb_watcher is not None and hasattr(usb_watcher, "get_status_snapshot"):
+            try:
+                usb_snap = dict(usb_watcher.get_status_snapshot() or {})
+            except Exception:
+                usb_snap = {}
+
+        # Relay client telemetry
+        relay_client = getattr(self.core_server, "relay_client", None) if self.core_server else None
+        raw_relay_url = str(
+            getattr(self.core_server, "relay_url", "")
+            or (getattr(cfg, "relay_url", "") if cfg else "")
+            or ""
+        ).strip()
+        sanitized_relay_url = ""
+        if raw_relay_url:
+            try:
+                parsed_r = _urlparse(raw_relay_url)
+                if parsed_r.scheme and parsed_r.netloc:
+                    sanitized_relay_url = f"{parsed_r.scheme}://{parsed_r.netloc}"
+            except Exception:
+                sanitized_relay_url = ""
+
+        relay_tunnels = sorted(list(getattr(relay_client, "_tunnels", {}).keys())) if relay_client else []
+        relay_info = {
+            "enabled": bool(getattr(self.core_server, "relay_enabled", False) if self.core_server else False),
+            "connected": bool(relay_client and getattr(relay_client, "_is_connected", False)),
+            "relay_url": sanitized_relay_url,
+            "group_id": str(getattr(relay_client, "group_id", "") or "") if relay_client else "",
+            "network_ids": sorted(list(getattr(relay_client, "network_ids", []) or [])) if relay_client else [],
+            "active_tunnel_peers": relay_tunnels,
+            "active_tunnel_count": len(relay_tunnels),
+        }
+
+        # Discovery / mDNS telemetry
+        disc = getattr(self.core_server, "discovery_service", None) if self.core_server else None
+        discovery_info = {
+            "enabled": bool(getattr(cfg, "discovery_enabled", True) if cfg else True),
+            "running": bool(disc and getattr(disc, "_running", getattr(disc, "is_running", True))),
+        }
+
+        # MCP health summary
+        from snow.mcp.registry import CAPABILITY_REGISTRY
+        mcp_info = {
+            "tool_count": len(CAPABILITY_REGISTRY),
+            "remote_mcp_enabled": bool(
+                self.db_manager.get_setting("remote_mcp_enabled") != "0"
+            ) if (self.db_manager and hasattr(self.db_manager, "get_setting")) else True,
+        }
+
+        # Peer diagnostics
+        filter_dev = str(params.get("device_id") or params.get("target_device") or "").strip().lower()
+        reg = self.node_registry or (getattr(self.session_router, "node_registry", None) if self.session_router else None)
+        peers_out: list[dict[str, Any]] = []
+        if reg and hasattr(reg, "list_nodes"):
+            for node in reg.list_nodes():
+                if node.device_id == local_id:
+                    continue
+                if filter_dev and filter_dev not in (
+                    node.device_id.lower(),
+                    str(getattr(node, "device_name", "") or "").lower(),
+                ):
+                    continue
+                summary = node.to_summary_dict() if hasattr(node, "to_summary_dict") else {}
+                tr = str(getattr(node, "transport", summary.get("transport", "offline")) or "offline")
+                is_online = bool(getattr(node, "is_online", summary.get("is_online", False)))
+                if not is_online and node.device_id in relay_tunnels:
+                    is_online = True
+                    tr = "remote_relay"
+                peers_out.append(
+                    {
+                        "device_id": node.device_id,
+                        "device_name": getattr(node, "device_name", node.device_id),
+                        "platform": getattr(node, "platform", "android"),
+                        "is_online": is_online,
+                        "transport": tr,
+                        "recommended_route": (
+                            "usb_adb" if usb_snap.get("usb_ready") else (
+                                tr if is_online else ("remote_relay" if relay_info["connected"] else "offline")
+                            )
+                        ),
+                        "network_id": getattr(node, "network_id", ""),
+                        "relationship": getattr(node, "relationship", "member"),
+                        "permission_profile": summary.get("permission_profile", "not_allowed"),
+                    }
+                )
+
+        recommendations: list[str] = []
+        if usb_snap.get("usb_ready"):
+            recommendations.append("USB ADB reverse tunnel is active for ultra-low latency screen share and transfers.")
+        if not ipv4_addrs:
+            recommendations.append("No non-loopback LAN IPv4 address detected; rely on USB ADB or Render Hub remote relay.")
+        if relay_info["enabled"] and not relay_info["connected"]:
+            recommendations.append("Remote relay is enabled but currently disconnected; check outbound internet connectivity to Render Hub.")
+        if peers_out and not any(p["is_online"] for p in peers_out):
+            recommendations.append("All paired peers appear offline; verify SNOW is running on your phone and Wi-Fi / Relay is reachable.")
+        if not recommendations:
+            recommendations.append("All active local and remote transports look healthy.")
+
+        payload = redact_sensitive_data(
+            {
+                "success": True,
+                "status": "SUCCESS",
+                "local_device": {
+                    "device_id": local_id,
+                    "device_name": local_name,
+                    "snow_id": snow_id,
+                    "active_network_id": active_network_id,
+                    "ports": {
+                        "wss": getattr(cfg, "port", 8765) if cfg else 8765,
+                        "transfer_https": getattr(cfg, "transfer_port", 8766) if cfg else 8766,
+                        "ipc": getattr(cfg, "ipc_port", 8767) if cfg else 8767,
+                    },
+                },
+                "interfaces": {"lan_ipv4": ipv4_addrs},
+                "usb_adb": {
+                    "usb_ready": bool(usb_snap.get("usb_ready", False)),
+                    "adb_available": bool(usb_snap.get("adb_available", False)),
+                    "authorized_count": int(usb_snap.get("authorized_count", 0) or 0),
+                },
+                "relay": relay_info,
+                "discovery": discovery_info,
+                "mcp": mcp_info,
+                "peers": peers_out,
+                "peer_count": len(peers_out),
+                "online_peer_count": sum(1 for p in peers_out if p["is_online"]),
+                "recommendations": recommendations,
+            }
+        )
+        return CapabilityResponse(success=True, status="SUCCESS", data=payload)
+
+    async def _handle_workflow_manage(
+        self, params: dict[str, Any], ctx: ExecutionContext
+    ) -> CapabilityResponse:
+        """Delegate custom/preset workflow CRUD, dry-run, run, status, and cancel."""
+        from snow.capabilities.workflows import WorkflowOrchestrator
+
+        if self._workflow_orchestrator is None:
+            self._workflow_orchestrator = WorkflowOrchestrator(self)
+        action_name = str(params.get("action") or "list").strip().lower()
+        res = await self._workflow_orchestrator.manage_workflows(
+            action=action_name,
+            params=params,
+            ctx=ctx,
+        )
+        is_ok = bool(res.get("success", False)) or res.get("status") in ("DRY_RUN",)
+        status = str(res.get("status") or ("SUCCESS" if is_ok else "ERROR"))
+        return CapabilityResponse(
+            success=is_ok,
+            status=status,
+            data=res,
+            error=res.get("error"),
+        )
+
+    async def _handle_smart_files(
+        self, params: dict[str, Any], ctx: ExecutionContext
+    ) -> CapabilityResponse:
+        """Execute composite smart file operations cleanly within permitted roots."""
+        import zipfile as _zipfile
+        from snow.capabilities.windows.smart_files import (
+            file_metadata_sync,
+            find_duplicates_sync,
+            organize_directory_sync,
+            unzip_archive_sync,
+            zip_paths_sync,
+        )
+
+        sub = str(params.get("action") or "").strip().lower()
+        try:
+            if sub == "search_all_devices":
+                query = str(params.get("query") or "").strip()
+                if not query:
+                    return CapabilityResponse(
+                        success=False,
+                        status="INVALID_ARGUMENT",
+                        error="'query' is required for search_all_devices.",
+                    )
+                limit = max(1, min(int(params.get("limit") or 25), 100))
+                root_path = str(params.get("root_path") or "").strip()
+                local_id, local_name = self._local_identity_pair()
+                win_res = await asyncio.to_thread(
+                    self.files.search_files_sync,
+                    query=query,
+                    root_path=root_path,
+                    limit=limit,
+                    ctx=ctx,
+                )
+                win_matches = []
+                for item in (win_res.get("matches") or []):
+                    if isinstance(item, dict):
+                        win_matches.append({**item, "device_id": local_id, "device_name": local_name, "platform": "windows"})
+
+                peer_results: list[dict[str, Any]] = []
+                peer_matches: list[dict[str, Any]] = []
+                searched_devices = [local_id]
+
+                target_filter = str(params.get("device_id") or "").strip()
+                include_peers = bool(params.get("include_peers", True)) and target_filter.lower() not in ("windows", "pc", local_id.lower())
+                reg = self.node_registry or (getattr(self.session_router, "node_registry", None) if self.session_router else None)
+                if include_peers and reg and self.session_router and hasattr(reg, "list_nodes"):
+                    for node in reg.list_nodes(filter_connected=True):
+                        if node.device_id == local_id:
+                            continue
+                        if str(getattr(node, "platform", "") or "").lower() == "windows":
+                            continue
+                        if target_filter and node.device_id.lower() != target_filter.lower():
+                            continue
+                        rel = str(getattr(node, "relationship", "member") or "member").lower()
+                        if rel != "member":
+                            continue
+                        searched_devices.append(node.device_id)
+                        try:
+                            p_resp = await self.session_router.route_request(
+                                action="android_file_search",
+                                target=node.device_id,
+                                data={"query": query, "limit": limit},
+                                ctx=ctx,
+                                timeout=5.0,
+                            )
+                            p_ok = bool(p_resp.get("success", False))
+                            p_data = p_resp.get("data") if isinstance(p_resp.get("data"), dict) else {}
+                            found_list = p_data.get("matches") or p_data.get("files") or []
+                            for fm in found_list:
+                                if isinstance(fm, dict):
+                                    peer_matches.append({**fm, "device_id": node.device_id, "platform": "android"})
+                            peer_results.append(
+                                {
+                                    "device_id": node.device_id,
+                                    "success": p_ok,
+                                    "status": p_resp.get("status", "SUCCESS" if p_ok else "ERROR"),
+                                    "match_count": len(found_list),
+                                    "error": p_resp.get("error"),
+                                }
+                            )
+                        except Exception as peer_exc:
+                            peer_results.append(
+                                {
+                                    "device_id": node.device_id,
+                                    "success": False,
+                                    "status": "PEER_SEARCH_FAILED",
+                                    "match_count": 0,
+                                    "error": str(peer_exc),
+                                }
+                            )
+
+                combined = win_matches + peer_matches
+                return CapabilityResponse(
+                    success=True,
+                    status="SUCCESS",
+                    data={
+                        "success": True,
+                        "status": "SUCCESS",
+                        "action": "search_all_devices",
+                        "query": query,
+                        "windows_matches": win_matches,
+                        "peer_matches": peer_matches,
+                        "peer_results": peer_results,
+                        "matches": combined[: limit * 2],
+                        "total_count": len(combined),
+                        "searched_devices": searched_devices,
+                    },
+                )
+
+            if sub == "find_duplicates":
+                res = await asyncio.to_thread(
+                    find_duplicates_sync,
+                    self.files,
+                    root_path=params.get("root_path"),
+                    min_size_bytes=int(params.get("min_size_bytes") or 1),
+                    max_files=int(params.get("max_files") or 2000),
+                    max_depth=int(params.get("max_depth") or 5),
+                    ctx=ctx,
+                )
+                return CapabilityResponse(success=True, status="SUCCESS", data=res)
+
+            if sub == "organize_preview":
+                res = await asyncio.to_thread(
+                    organize_directory_sync,
+                    self.files,
+                    root_path=str(params.get("root_path") or ""),
+                    strategy=str(params.get("strategy") or "by_type"),
+                    apply=False,
+                    ctx=ctx,
+                )
+                return CapabilityResponse(success=True, status="SUCCESS", data=res)
+
+            if sub == "organize_apply":
+                res = await asyncio.to_thread(
+                    organize_directory_sync,
+                    self.files,
+                    root_path=str(params.get("root_path") or ""),
+                    strategy=str(params.get("strategy") or "by_type"),
+                    apply=True,
+                    ctx=ctx,
+                )
+                return CapabilityResponse(
+                    success=bool(res.get("success", True)),
+                    status=str(res.get("status", "SUCCESS")),
+                    data=res,
+                )
+
+            if sub == "zip":
+                raw_sources = params.get("source_paths")
+                if raw_sources is None and params.get("path"):
+                    raw_sources = [str(params.get("path"))]
+                if raw_sources is None and params.get("root_path"):
+                    raw_sources = [str(params.get("root_path"))]
+                res = await asyncio.to_thread(
+                    zip_paths_sync,
+                    self.files,
+                    raw_sources or [],
+                    str(params.get("archive_path") or ""),
+                    ctx=ctx,
+                )
+                return CapabilityResponse(success=True, status="SUCCESS", data=res)
+
+            if sub == "unzip":
+                res = await asyncio.to_thread(
+                    unzip_archive_sync,
+                    self.files,
+                    str(params.get("archive_path") or ""),
+                    params.get("dest_dir"),
+                    ctx=ctx,
+                )
+                return CapabilityResponse(success=True, status="SUCCESS", data=res)
+
+            if sub == "metadata":
+                res = await asyncio.to_thread(
+                    file_metadata_sync,
+                    self.files,
+                    str(params.get("path") or ""),
+                    ctx=ctx,
+                )
+                return CapabilityResponse(success=True, status="SUCCESS", data=res)
+
+            return CapabilityResponse(
+                success=False,
+                status="INVALID_ARGUMENT",
+                error=(
+                    f"Unsupported smart_files action '{sub}'. Allowed: "
+                    "search_all_devices, find_duplicates, organize_preview, organize_apply, zip, unzip, metadata."
+                ),
+            )
+        except PermissionError as exc:
+            return CapabilityResponse(success=False, status="PERMISSION_DENIED", error=str(exc))
+        except FileExistsError as exc:
+            return CapabilityResponse(success=False, status="FILE_EXISTS", error=str(exc))
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            return CapabilityResponse(success=False, status="NOT_FOUND", error=str(exc))
+        except _zipfile.BadZipFile as exc:
+            return CapabilityResponse(success=False, status="BAD_ARCHIVE", error=f"Invalid zip archive: {exc}")
+        except ValueError as exc:
+            return CapabilityResponse(success=False, status="INVALID_ARGUMENT", error=str(exc))
+
+    async def _handle_clipboard_search(
+        self, params: dict[str, Any], ctx: ExecutionContext
+    ) -> CapabilityResponse:
+        """Search, pin/unpin, or owner-approved broadcast entries in the shared clipboard buffer."""
+        sub = str(params.get("action") or "search").strip().lower()
+        local_id, local_name = self._local_identity_pair()
+
+        if sub == "search":
+            query = str(params.get("query") or "").strip().lower()
+            pinned_only = bool(params.get("pinned_only", False))
+            ctype_filter = str(params.get("type") or params.get("content_type") or "").strip().lower() or None
+            limit = max(1, min(int(params.get("limit") or 15), 30))
+
+            all_items = self.clipboard_buffer.list_items()
+            matched: list[dict[str, Any]] = []
+            for item in all_items:
+                if pinned_only and not item.get("is_pinned"):
+                    continue
+                if ctype_filter and str(item.get("content_type") or "").lower() != ctype_filter:
+                    continue
+                if query:
+                    haystack_parts = [
+                        str(item.get("preview_text") or ""),
+                        str(item.get("source_device") or ""),
+                    ]
+                    detail = self.clipboard_buffer.get_item(str(item.get("item_id") or ""), include_content=True)
+                    if detail:
+                        if detail.get("text_content"):
+                            haystack_parts.append(str(detail.get("text_content")))
+                        for fe in (detail.get("file_manifest") or []):
+                            if isinstance(fe, dict) and (fe.get("name") or fe.get("filename")):
+                                haystack_parts.append(str(fe.get("name") or fe.get("filename")))
+                    if query not in "\n".join(haystack_parts).lower():
+                        continue
+                matched.append(item)
+                if len(matched) >= limit:
+                    break
+
+            return CapabilityResponse(
+                success=True,
+                status="SUCCESS",
+                data={
+                    "success": True,
+                    "status": "SUCCESS",
+                    "action": "search",
+                    "query": query,
+                    "items": matched,
+                    "count": len(matched),
+                },
+            )
+
+        if sub in ("pin", "unpin"):
+            item_id = str(params.get("item_id") or "").strip()
+            if not item_id:
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_ARGUMENT",
+                    error=f"'item_id' is required for clipboard_search {sub}.",
+                )
+            p_res = (
+                self.clipboard_buffer.pin(item_id)
+                if sub == "pin"
+                else self.clipboard_buffer.unpin(item_id)
+            )
+            ok = bool(p_res.get("success", False))
+            return CapabilityResponse(
+                success=ok,
+                status=p_res.get("status", "SUCCESS" if ok else "ERROR"),
+                data=p_res,
+                error=p_res.get("error"),
+            )
+
+        if sub == "broadcast":
+            item_id_arg = str(params.get("item_id") or "").strip()
+            text_val = params.get("text")
+            if text_val is None and item_id_arg:
+                existing = self.clipboard_buffer.get_item(item_id_arg, include_content=True)
+                if not existing:
+                    return CapabilityResponse(
+                        success=False,
+                        status="ITEM_NOT_FOUND",
+                        error=f"Clipboard buffer item '{item_id_arg}' not found.",
+                    )
+                text_val = existing.get("text_content") or existing.get("preview_text")
+            if not isinstance(text_val, str) or not text_val:
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_ARGUMENT",
+                    error="Provide non-empty 'text' or a text 'item_id' for clipboard broadcast.",
+                )
+            text_bytes = text_val.encode("utf-8")
+            if len(text_bytes) > 64 * 1024:
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_ARGUMENT",
+                    error="Clipboard broadcast text exceeds 64 KiB UTF-8 limit.",
+                )
+
+            origin_id = str(params.get("origin_device_id") or local_id).strip() or local_id
+            add_res = self.clipboard_buffer.add_text(
+                text=text_val,
+                source_device_id=origin_id,
+                source_device_name=local_name,
+                pin=bool(params.get("is_pinned", False)),
+            )
+            if not add_res.get("success"):
+                return CapabilityResponse(
+                    success=False,
+                    status=str(add_res.get("status", "ERROR")),
+                    data=add_res,
+                    error=add_res.get("error"),
+                )
+
+            item_meta = dict(add_res.get("item") or {})
+            text_sha = hashlib.sha256(text_bytes).hexdigest()
+            ws_srv = getattr(self.core_server, "ws_server", None) if self.core_server else None
+            if ws_srv is not None:
+                if hasattr(ws_srv, "_record_snow_clipboard_write"):
+                    ws_srv._record_snow_clipboard_write(sha256=text_sha, canonical_sha256="")
+                if hasattr(ws_srv, "broadcast_clipboard_buffer_event"):
+                    try:
+                        await ws_srv.broadcast_clipboard_buffer_event(
+                            item_meta,
+                            exclude_device_id=origin_id,
+                        )
+                    except Exception as b_exc:
+                        logger.debug("broadcast_clipboard_buffer_event error: %s", b_exc)
+
+            # Fan out direct text sync payload to connected peers while enforcing origin echo suppression
+            sent_peers: list[str] = []
+            peer_errors: dict[str, str] = {}
+            reg = self.node_registry or (getattr(self.session_router, "node_registry", None) if self.session_router else None)
+            if reg and self.session_router and hasattr(reg, "list_nodes"):
+                for node in reg.list_nodes(filter_connected=True):
+                    if node.device_id in (local_id, origin_id):
+                        continue
+                    plat = str(getattr(node, "platform", "android") or "android").lower()
+                    peer_action = "desktop_clipboard_set" if plat == "windows" else "clipboard_push"
+                    try:
+                        r_res = await self.session_router.route_request(
+                            action=peer_action,
+                            target=node.device_id,
+                            data={
+                                "type": "text",
+                                "text": text_val,
+                                "content": text_val,
+                                "origin_device_id": origin_id,
+                                "event_id": item_meta.get("event_id") or item_meta.get("item_id", ""),
+                            },
+                            ctx=ctx,
+                            timeout=5.0,
+                        )
+                        if r_res.get("success"):
+                            sent_peers.append(node.device_id)
+                        else:
+                            peer_errors[node.device_id] = str(r_res.get("error") or r_res.get("status") or "ERROR")
+                    except Exception as r_exc:
+                        peer_errors[node.device_id] = str(r_exc)
+
+            return CapabilityResponse(
+                success=True,
+                status="SUCCESS",
+                data={
+                    "success": True,
+                    "status": "SUCCESS",
+                    "action": "broadcast",
+                    "item_id": item_meta.get("item_id"),
+                    "event_id": item_meta.get("event_id"),
+                    "origin_device_id": origin_id,
+                    "broadcast_count": len(sent_peers),
+                    "sent_peers": sent_peers,
+                    "peer_errors": peer_errors,
+                },
+            )
+
+        return CapabilityResponse(
+            success=False,
+            status="INVALID_ARGUMENT",
+            error=f"Unsupported clipboard_search action '{sub}'. Allowed: search, pin, unpin, broadcast.",
         )

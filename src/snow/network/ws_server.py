@@ -917,10 +917,18 @@ class SnowWebSocketServer:
                 "snow_windows_screenshot",
                 "windows_network_info",
                 "snow_windows_network_info",
+                "connection_diagnostics",
+                "snow_connection_diagnostics",
                 "device_storage_summary",
                 "snow_device_storage_summary",
                 "windows_power_action",
                 "snow_windows_power_action",
+                "smart_files",
+                "snow_smart_files",
+                "clipboard_search",
+                "snow_clipboard_search",
+                "workflow_manage",
+                "snow_workflow_manage",
             ):
                 canonical = action[5:] if action.startswith("snow_") else action
                 await self._send_engine_wss_result(client, message, canonical, data, ctx, session)

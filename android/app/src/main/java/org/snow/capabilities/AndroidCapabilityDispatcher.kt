@@ -77,7 +77,8 @@ class AndroidCapabilityDispatcher(
         val clipboard = setOf(
             "clipboard_pull", "clipboard_push", "android_clipboard_pull",
             "android_clipboard_push", "android_clipboard_get", "snow_android_clipboard_get",
-            "android_clipboard_set", "clipboard_buffer_updated", "clipboard_buffer_list", "clipboard_ack"
+            "android_clipboard_set", "clipboard_buffer_updated", "clipboard_buffer_list",
+            "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "clipboard_ack"
         )
         val files = setOf(
             "file_list", "android_file_list", "file_send_request",

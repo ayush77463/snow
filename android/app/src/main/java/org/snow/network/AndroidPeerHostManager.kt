@@ -330,9 +330,17 @@ class AndroidPeerHostManager(
      */
     @Volatile
     var clipboardBufferListProvider: ((limit: Int) -> List<Map<String, Any?>>)? = null
+        set(value) {
+            field = value
+            server?.clipboardBufferListProvider = value
+        }
 
     @Volatile
     var onInboundClipboardUpdate: ((callerDeviceId: String, action: String, data: Map<String, Any?>) -> Unit)? = null
+        set(value) {
+            field = value
+            server?.onInboundClipboardUpdate = value
+        }
 
     fun setHostModeSettingEnabled(enabled: Boolean) {
         hostModeSettingEnabled.set(enabled)

@@ -749,6 +749,39 @@ class DatabaseManager:
                     PRIMARY KEY (proposal_id, voter_device_id)
                 );
             """)
+            # Additive v7.1.0 workflow playbook & execution checkpoint tables (keeps Schema v9 intact)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS custom_workflows (
+                    workflow_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    steps_json TEXT NOT NULL,
+                    created_timestamp TEXT NOT NULL,
+                    updated_timestamp TEXT NOT NULL
+                );
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS workflow_runs (
+                    run_id TEXT PRIMARY KEY,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    dry_run INTEGER NOT NULL DEFAULT 0,
+                    current_step_index INTEGER NOT NULL DEFAULT 0,
+                    total_steps INTEGER NOT NULL DEFAULT 0,
+                    step_results_json TEXT NOT NULL DEFAULT '[]',
+                    final_output_json TEXT NOT NULL DEFAULT '{}',
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    started_timestamp TEXT NOT NULL,
+                    updated_timestamp TEXT NOT NULL,
+                    finished_timestamp TEXT
+                );
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_workflow_runs_wf_started
+                ON workflow_runs(workflow_id, started_timestamp DESC);
+            """)
 
             # Transactional v7 -> v8 backfill: preserve every paired device without inventing standalone networks
             if current_ver < 8:
@@ -3212,6 +3245,300 @@ class DatabaseManager:
             return False
         with self._lock:
             return self.delete_setting(f"clip_ack:{clean_id}")
+
+    # =========================================================================
+    # Custom Workflows & Checkpoint Runs (Additive v7.1.0 tables)
+    # =========================================================================
+
+    def _row_to_custom_workflow(self, row: sqlite3.Row) -> dict[str, Any]:
+        """Convert a custom_workflows row into a JSON-serializable dict."""
+        try:
+            steps = json.loads(row["steps_json"] or "[]")
+        except Exception:
+            steps = []
+        return {
+            "workflow_id": row["workflow_id"],
+            "name": row["name"],
+            "description": row["description"] or "",
+            "steps": steps if isinstance(steps, list) else [],
+            "step_count": len(steps) if isinstance(steps, list) else 0,
+            "created_timestamp": row["created_timestamp"],
+            "updated_timestamp": row["updated_timestamp"],
+            "is_custom": True,
+        }
+
+    def create_custom_workflow(
+        self,
+        workflow_id: str,
+        name: str,
+        description: str,
+        steps: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Persist a new custom multi-step workflow definition."""
+        now = current_utc_timestamp()
+        steps_json = json.dumps(steps)
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO custom_workflows (
+                        workflow_id, name, description, steps_json,
+                        created_timestamp, updated_timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (workflow_id, name, description, steps_json, now, now),
+                )
+        return self.get_custom_workflow(workflow_id) or {}
+
+    def get_custom_workflow(self, workflow_id: str) -> Optional[dict[str, Any]]:
+        """Fetch a persisted custom workflow by ID."""
+        clean_id = (workflow_id or "").strip()
+        if not clean_id:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM custom_workflows WHERE workflow_id = ?;",
+                (clean_id,),
+            ).fetchone()
+            return self._row_to_custom_workflow(row) if row else None
+
+    def list_custom_workflows(self) -> list[dict[str, Any]]:
+        """List all persisted custom workflows ordered by recent update."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM custom_workflows ORDER BY updated_timestamp DESC, workflow_id ASC;"
+            ).fetchall()
+            return [self._row_to_custom_workflow(r) for r in rows]
+
+    def update_custom_workflow(
+        self,
+        workflow_id: str,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        steps: Optional[list[dict[str, Any]]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Update fields of an existing custom workflow."""
+        clean_id = (workflow_id or "").strip()
+        if not clean_id:
+            return None
+        now = current_utc_timestamp()
+        with self._lock:
+            with self._get_connection() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM custom_workflows WHERE workflow_id = ?;",
+                    (clean_id,),
+                ).fetchone()
+                if not existing:
+                    return None
+                new_name = name if name is not None else existing["name"]
+                new_desc = description if description is not None else existing["description"]
+                new_steps = json.dumps(steps) if steps is not None else existing["steps_json"]
+                conn.execute(
+                    """
+                    UPDATE custom_workflows
+                    SET name = ?, description = ?, steps_json = ?, updated_timestamp = ?
+                    WHERE workflow_id = ?;
+                    """,
+                    (new_name, new_desc, new_steps, now, clean_id),
+                )
+        return self.get_custom_workflow(clean_id)
+
+    def delete_custom_workflow(self, workflow_id: str) -> bool:
+        """Delete a persisted custom workflow by ID."""
+        clean_id = (workflow_id or "").strip()
+        if not clean_id:
+            return False
+        with self._lock:
+            with self._get_connection() as conn:
+                cur = conn.execute(
+                    "DELETE FROM custom_workflows WHERE workflow_id = ?;",
+                    (clean_id,),
+                )
+                return cur.rowcount > 0
+
+    def _row_to_workflow_run(self, row: sqlite3.Row) -> dict[str, Any]:
+        """Convert a workflow_runs SQLite row to dictionary."""
+        try:
+            step_results = json.loads(row["step_results_json"] or "[]")
+        except Exception:
+            step_results = []
+        try:
+            final_output = json.loads(row["final_output_json"] or "{}")
+        except Exception:
+            final_output = {}
+        return {
+            "run_id": row["run_id"],
+            "workflow_id": row["workflow_id"],
+            "workflow_name": row["workflow_name"],
+            "status": row["status"],
+            "dry_run": bool(row["dry_run"]),
+            "current_step_index": int(row["current_step_index"] or 0),
+            "total_steps": int(row["total_steps"] or 0),
+            "step_results": step_results if isinstance(step_results, list) else [],
+            "final_output": final_output if isinstance(final_output, dict) else {},
+            "cancel_requested": bool(row["cancel_requested"]),
+            "error": row["error"],
+            "started_timestamp": row["started_timestamp"],
+            "updated_timestamp": row["updated_timestamp"],
+            "finished_timestamp": row["finished_timestamp"],
+        }
+
+    def create_workflow_run(
+        self,
+        run_id: str,
+        workflow_id: str,
+        workflow_name: str,
+        status: str,
+        total_steps: int,
+        dry_run: bool = False,
+        step_results: Optional[list[dict[str, Any]]] = None,
+        final_output: Optional[dict[str, Any]] = None,
+        error: Optional[str] = None,
+        finished_timestamp: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create a persisted workflow execution checkpoint record."""
+        now = current_utc_timestamp()
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO workflow_runs (
+                        run_id, workflow_id, workflow_name, status, dry_run,
+                        current_step_index, total_steps, step_results_json,
+                        final_output_json, cancel_requested, error,
+                        started_timestamp, updated_timestamp, finished_timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?);
+                    """,
+                    (
+                        run_id,
+                        workflow_id,
+                        workflow_name,
+                        status,
+                        1 if dry_run else 0,
+                        len(step_results or []),
+                        int(total_steps),
+                        json.dumps(redact_sensitive_data(step_results or [])),
+                        json.dumps(redact_sensitive_data(final_output or {})),
+                        error,
+                        now,
+                        now,
+                        finished_timestamp,
+                    ),
+                )
+        return self.get_workflow_run(run_id) or {}
+
+    def update_workflow_run(
+        self,
+        run_id: str,
+        status: str,
+        current_step_index: int,
+        step_results: list[dict[str, Any]],
+        final_output: Optional[dict[str, Any]] = None,
+        error: Optional[str] = None,
+        finished_timestamp: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Persist step checkpoint progress for a workflow run."""
+        now = current_utc_timestamp()
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET status = ?, current_step_index = ?, step_results_json = ?,
+                        final_output_json = ?, error = ?, updated_timestamp = ?,
+                        finished_timestamp = ?
+                    WHERE run_id = ?;
+                    """,
+                    (
+                        status,
+                        int(current_step_index),
+                        json.dumps(redact_sensitive_data(step_results or [])),
+                        json.dumps(redact_sensitive_data(final_output or {})),
+                        error,
+                        now,
+                        finished_timestamp,
+                        run_id,
+                    ),
+                )
+        return self.get_workflow_run(run_id)
+
+    def get_workflow_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Retrieve a workflow run record by ID."""
+        clean_id = (run_id or "").strip()
+        if not clean_id:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM workflow_runs WHERE run_id = ?;",
+                (clean_id,),
+            ).fetchone()
+            return self._row_to_workflow_run(row) if row else None
+
+    def list_workflow_runs(
+        self, workflow_id: Optional[str] = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List recent workflow runs, optionally filtered by workflow_id."""
+        safe_limit = max(1, min(int(limit or 20), 100))
+        with self._get_connection() as conn:
+            if workflow_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM workflow_runs
+                    WHERE workflow_id = ?
+                    ORDER BY started_timestamp DESC
+                    LIMIT ?;
+                    """,
+                    (workflow_id.strip(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM workflow_runs
+                    ORDER BY started_timestamp DESC
+                    LIMIT ?;
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+            return [self._row_to_workflow_run(r) for r in rows]
+
+    def request_workflow_run_cancel(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Mark a workflow run for cancellation (or immediately cancel if paused)."""
+        clean_id = (run_id or "").strip()
+        if not clean_id:
+            return None
+        now = current_utc_timestamp()
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT status FROM workflow_runs WHERE run_id = ?;",
+                    (clean_id,),
+                ).fetchone()
+                if not row:
+                    return None
+                cur_status = str(row["status"] or "").upper()
+                if cur_status in ("COMPLETED", "FAILED", "CANCELLED", "DRY_RUN"):
+                    pass
+                elif cur_status == "PENDING_APPROVAL":
+                    conn.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET cancel_requested = 1, status = 'CANCELLED',
+                            error = 'Cancelled by caller while awaiting approval.',
+                            updated_timestamp = ?, finished_timestamp = ?
+                        WHERE run_id = ?;
+                        """,
+                        (now, now, clean_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET cancel_requested = 1, updated_timestamp = ?
+                        WHERE run_id = ?;
+                        """,
+                        (now, clean_id),
+                    )
+        return self.get_workflow_run(clean_id)
 
 
 SENSITIVE_KEY_PATTERNS = {

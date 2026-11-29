@@ -211,6 +211,31 @@ class ApprovalPolicyEngine:
                 except Exception:
                     return True, "Workflow requires owner approval.", "HIGH"
 
+            # Composite v7.1.0 multi-action tools: only mutating/destructive sub-actions gate on owner approval
+            if canonical_action in ("smart_files", "snow_smart_files"):
+                sub = str(params.get("action", "") or "").strip().lower()
+                if sub in ("organize_apply", "unzip"):
+                    return (
+                        True,
+                        f"Smart file operation '{sub}' modifies files on disk and requires explicit owner approval.",
+                        "HIGH",
+                    )
+                return False, None, "LOW"
+
+            if canonical_action in ("clipboard_search", "snow_clipboard_search"):
+                sub = str(params.get("action", "") or "").strip().lower()
+                if sub == "broadcast":
+                    return (
+                        True,
+                        "Broadcasting clipboard text across connected peers requires explicit owner approval.",
+                        "MEDIUM",
+                    )
+                return False, None, "LOW"
+
+            if canonical_action in ("workflow_manage", "snow_workflow_manage"):
+                # CRUD, dry-run, status, and cancel run immediately; live step execution gates per-step via CapabilityEngine
+                return False, None, "LOW"
+
             # Read-only operations are auto-allowed (except visual capture above)
             if meta and meta.read_only_hint:
                 return False, None, "LOW"

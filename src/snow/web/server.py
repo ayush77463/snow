@@ -5632,7 +5632,7 @@ class SnowWebServer:
                 "status": "SUCCESS",
                 "tools_count": tools_count,
                 "tools": tool_names,
-                "expected_count": 64,
+                "expected_count": 68,
                 "is_frozen": getattr(sys, "frozen", False),
                 "command": cmd,
                 "args": args,

@@ -154,12 +154,12 @@ class TestM44NativeAndroidMcpTunnelAndSixTools(unittest.IsolatedAsyncioTestCase)
     async def test_60_tool_registry_parity_and_six_new_android_tools_bridge_and_ipc(self) -> None:
         ok, errs = validate_registry()
         self.assertTrue(ok, errs)
-        self.assertEqual(len(CAPABILITY_REGISTRY), 64)
-        self.assertEqual(len(ALL_TOOL_NAMES), 64)
-        self.assertEqual(len(list_capabilities()), 64)
+        self.assertEqual(len(CAPABILITY_REGISTRY), 68)
+        self.assertEqual(len(ALL_TOOL_NAMES), 68)
+        self.assertEqual(len(list_capabilities()), 68)
         srv = create_snow_mcp_server()
         srv_tools = {t.name for t in srv._tool_manager.list_tools()}
-        self.assertEqual(len(srv_tools), 64)
+        self.assertEqual(len(srv_tools), 68)
         for new_tool in (
             "snow_android_file_read",
             "snow_android_file_write",

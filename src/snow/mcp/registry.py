@@ -164,8 +164,8 @@ def validate_registry() -> tuple[bool, list[str]]:
         if not isinstance(meta.tier, str) or not meta.tier.strip():
             errors.append(f"Capability '{name}': tier must be non-empty string.")
 
-    if len(_CAPABILITY_REGISTRY) != 64:
-        errors.append(f"Expected exactly 64 registered capabilities (60 V7.0.0 baseline + 4 V7.1.0 additions), found {len(_CAPABILITY_REGISTRY)}.")
+    if len(_CAPABILITY_REGISTRY) != 68:
+        errors.append(f"Expected exactly 68 registered capabilities (60 V7.0.0 baseline + 8 V7.1.0 additions), found {len(_CAPABILITY_REGISTRY)}.")
 
     return (len(errors) == 0, errors)
 
@@ -837,6 +837,49 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         requires_approval=True,
         os_classification="windows",
         description="Execute an owner-approved Windows power control action (sleep, hibernate, restart, or shutdown).",
+    ),
+    # -------------------------------------------------------------------------
+    # V7.1.0 Closure Pass Composite Productivity Tools (65..68 -> 68 Total Tools)
+    # -------------------------------------------------------------------------
+    CapabilityMetadata(
+        name="snow_connection_diagnostics",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=True,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="cross_platform",
+        description="Collect secret-redacted local LAN, USB ADB, Render Hub relay, discovery, MCP, and peer connectivity diagnostics with remediation hints.",
+    ),
+    CapabilityMetadata(
+        name="snow_workflow_manage",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=False,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="cross_platform",
+        description="Create, list, update, delete, dry-run, execute with SQLite checkpoints, inspect, or cancel multi-step SNOW workflows.",
+    ),
+    CapabilityMetadata(
+        name="snow_smart_files",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=False,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="cross_platform",
+        description="Cross-device file search, duplicate detection, safe folder organization preview/apply, bounded zip/unzip, and file metadata inspection.",
+    ),
+    CapabilityMetadata(
+        name="snow_clipboard_search",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=False,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="cross_platform",
+        description="Search the shared clipboard ring buffer, pin/unpin entries, or perform an owner-approved echo-suppressed mesh clipboard broadcast.",
     ),
 ]
 

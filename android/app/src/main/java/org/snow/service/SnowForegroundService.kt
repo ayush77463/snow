@@ -825,6 +825,13 @@ class SnowForegroundService : Service() {
             prefName = SharedPreferencesTokenStorage.PEER_HOST_PREFS_NAME
         )
         val transferDir = java.io.File(applicationContext.filesDir, "peer_transfers").apply { mkdirs() }
+        // Wire clipboard callbacks BEFORE enableHostMode so initial startup peers never see null callbacks
+        peerHostManager.clipboardBufferListProvider = { limit ->
+            repo.exportClipboardBufferMaps(limit)
+        }
+        peerHostManager.onInboundClipboardUpdate = { callerId, action, data ->
+            repo.onInboundPeerClipboardEvent(callerId, action, data)
+        }
         val success = peerHostManager.enableHostMode(
             port = org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT,
             tokenStorage = tokenStorage,
@@ -845,12 +852,6 @@ class SnowForegroundService : Service() {
             }
         )
         if (success) {
-            peerHostManager.clipboardBufferListProvider = { limit ->
-                repo.exportClipboardBufferMaps(limit)
-            }
-            peerHostManager.onInboundClipboardUpdate = { callerId, action, data ->
-                repo.onInboundPeerClipboardEvent(callerId, action, data)
-            }
             val hs = peerHostManager.hostState.value
             discoveryManager.startPeerHostBeacon(
                 deviceId = identity.deviceId,
@@ -957,6 +958,9 @@ class SnowForegroundService : Service() {
             },
             onLocalApprovalsUpdated = {
                 repo.syncMergedPendingApprovals()
+            },
+            localClipboardBufferHandler = { action, params ->
+                repo.executeLocalClipboardBufferAction(action, params)
             }
         )
     }

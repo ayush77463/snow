@@ -1183,6 +1183,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
 
     private val _clipboardBufferItems = MutableStateFlow<List<ClipboardItemDto>>(emptyList())
     val clipboardBufferItems: StateFlow<List<ClipboardItemDto>> = _clipboardBufferItems.asStateFlow()
+    private val localClipboardFullTextById = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     // Desktop Wallpaper Preview StateFlow
     private val _desktopWallpaper = MutableStateFlow<android.graphics.Bitmap?>(null)
@@ -6742,6 +6743,235 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
     }
 
+    private fun storeLocalClipboardDto(entry: ClipboardItemDto, fullText: String? = null) {
+        if (fullText != null) {
+            localClipboardFullTextById[entry.itemId] = fullText
+        }
+        val combined = listOf(entry) + _clipboardBufferItems.value.filterNot { it.itemId == entry.itemId }
+        val pinned = combined.filter { it.isPinned }
+        val unpinned = combined.filterNot { it.isPinned }
+        val trimmed = (pinned + unpinned).sortedByDescending { it.timestamp }.take(MAX_CLIPBOARD_ITEMS)
+        _clipboardBufferItems.value = trimmed
+        val keepIds = trimmed.mapTo(HashSet()) { it.itemId }
+        localClipboardFullTextById.keys.removeAll { it !in keepIds }
+    }
+
+    internal suspend fun executeLocalClipboardBufferAction(
+        action: String,
+        params: Map<String, Any?>
+    ): Pair<Map<String, Any?>?, String?> {
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "clipboard_buffer_list" -> {
+                val limit = ((params["limit"] as? Number)?.toInt() ?: 15).coerceIn(1, MAX_CLIPBOARD_ITEMS)
+                val items = exportClipboardBufferMaps(limit)
+                mapOf(
+                    "status" to "success",
+                    "success" to true,
+                    "items" to items,
+                    "count" to items.size,
+                    "device_id" to identity.deviceId
+                ) to null
+            }
+            "clipboard_buffer_add" -> {
+                val text = (params["text"] as? String).orEmpty()
+                if (text.isBlank()) {
+                    return null to "INVALID_PAYLOAD: 'text' must be a non-empty string."
+                }
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                if (bytes.size > MAX_CLIPBOARD_TEXT_BYTES) {
+                    return null to "INVALID_PAYLOAD: Clipboard text (${bytes.size} bytes) exceeds 64 KiB limit."
+                }
+                val isPinned = params["is_pinned"] as? Boolean ?: false
+                val itemId = "cb_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                val dto = ClipboardItemDto(
+                    itemId = itemId,
+                    type = "text",
+                    sourceDevice = identity.deviceName,
+                    previewText = text.take(160),
+                    sizeBytes = bytes.size.toLong(),
+                    timestamp = System.currentTimeMillis() / 1000.0,
+                    isPinned = isPinned,
+                    eventId = itemId,
+                    originDeviceId = identity.deviceId
+                )
+                storeLocalClipboardDto(dto, text)
+                val itemMap = exportClipboardBufferMaps(MAX_CLIPBOARD_ITEMS).firstOrNull { it["item_id"] == itemId }
+                mapOf(
+                    "status" to "success",
+                    "success" to true,
+                    "item_id" to itemId,
+                    "is_pinned" to isPinned,
+                    "device_id" to identity.deviceId,
+                    "item" to itemMap
+                ) to null
+            }
+            "clipboard_buffer_apply" -> {
+                val itemId = (params["item_id"] as? String)?.trim().orEmpty()
+                if (itemId.isBlank()) {
+                    return null to "INVALID_PAYLOAD: 'item_id' is required."
+                }
+                val dto = _clipboardBufferItems.value.firstOrNull { it.itemId == itemId }
+                    ?: return null to "NOT_FOUND: Clipboard item '$itemId' not found."
+                val fullText = localClipboardFullTextById[itemId] ?: dto.previewText
+                val target = (params["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (target == "pc") {
+                    val sent = broadcastClipboardToAllPeers(
+                        textPayload = mapOf(
+                            "type" to "text",
+                            "text" to fullText,
+                            "content" to fullText,
+                            "origin_device_id" to identity.deviceId,
+                            "event_id" to dto.eventId.ifBlank { itemId }
+                        )
+                    )
+                    if (sent.first <= 0) {
+                        return null to "DEVICE_OFFLINE: ${sent.second ?: "No connected PC peer available."}"
+                    }
+                    return mapOf(
+                        "status" to "success",
+                        "success" to true,
+                        "applied" to true,
+                        "item_id" to itemId,
+                        "target" to "pc",
+                        "peer_count" to sent.first
+                    ) to null
+                }
+                val handler = serviceRef?.capabilityDispatcher?.clipboardHandler
+                if (handler != null) {
+                    val res = handler.pushClipboard(fullText)
+                    if (res["status"] != "success") {
+                        return null to (res["error"]?.toString() ?: "CLIPBOARD_APPLY_FAILED")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            ?: error("ClipboardManager unavailable")
+                        cm.setPrimaryClip(ClipData.newPlainText("SNOW", fullText))
+                    }
+                }
+                recordIncomingClipboardText(fullText)
+                mapOf(
+                    "status" to "success",
+                    "success" to true,
+                    "applied" to true,
+                    "item_id" to itemId,
+                    "target" to target.ifBlank { "android" },
+                    "device_id" to identity.deviceId
+                ) to null
+            }
+            "clipboard_search" -> {
+                val subAction = (params["action"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                when (subAction) {
+                    "search", "" -> {
+                        val query = (params["query"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                        val pinnedOnly = params["pinned_only"] as? Boolean ?: false
+                        val typeFilter = (params["type"] as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                        val limit = ((params["limit"] as? Number)?.toInt() ?: 15).coerceIn(1, 30)
+                        val matched = _clipboardBufferItems.value.filter { dto ->
+                            val hay = (localClipboardFullTextById[dto.itemId] ?: dto.previewText).lowercase(Locale.ROOT)
+                            (!pinnedOnly || dto.isPinned) &&
+                                (typeFilter == null || dto.type.equals(typeFilter, ignoreCase = true)) &&
+                                (query.isEmpty() || hay.contains(query))
+                        }.take(limit)
+                        val items = matched.map { dto ->
+                            mapOf(
+                                "item_id" to dto.itemId,
+                                "type" to dto.type,
+                                "source_device" to dto.sourceDevice,
+                                "preview_text" to dto.previewText,
+                                "size_bytes" to dto.sizeBytes,
+                                "timestamp" to dto.timestamp,
+                                "is_pinned" to dto.isPinned,
+                                "origin_device_id" to dto.originDeviceId
+                            )
+                        }
+                        mapOf(
+                            "status" to "success",
+                            "success" to true,
+                            "action" to "search",
+                            "items" to items,
+                            "count" to items.size,
+                            "device_id" to identity.deviceId
+                        ) to null
+                    }
+                    "pin", "unpin" -> {
+                        val itemId = (params["item_id"] as? String)?.trim().orEmpty()
+                        if (itemId.isBlank()) {
+                            return null to "INVALID_PAYLOAD: 'item_id' is required for $subAction."
+                        }
+                        val exists = _clipboardBufferItems.value.any { it.itemId == itemId }
+                        if (!exists) {
+                            return null to "NOT_FOUND: Clipboard item '$itemId' not found."
+                        }
+                        val pinState = subAction == "pin"
+                        _clipboardBufferItems.value = _clipboardBufferItems.value.map {
+                            if (it.itemId == itemId) it.copy(isPinned = pinState) else it
+                        }
+                        mapOf(
+                            "status" to "success",
+                            "success" to true,
+                            "action" to subAction,
+                            "item_id" to itemId,
+                            "is_pinned" to pinState,
+                            "device_id" to identity.deviceId
+                        ) to null
+                    }
+                    "broadcast" -> {
+                        val itemIdArg = (params["item_id"] as? String)?.trim().orEmpty()
+                        val rawText = params["text"] as? String
+                        val resolvedText = when {
+                            !rawText.isNullOrBlank() -> rawText
+                            itemIdArg.isNotEmpty() -> {
+                                val dto = _clipboardBufferItems.value.firstOrNull { it.itemId == itemIdArg }
+                                    ?: return null to "NOT_FOUND: Clipboard item '$itemIdArg' not found."
+                                localClipboardFullTextById[itemIdArg] ?: dto.previewText
+                            }
+                            else -> return null to "INVALID_PAYLOAD: Provide 'text' or 'item_id' to broadcast."
+                        }
+                        val bytes = resolvedText.toByteArray(Charsets.UTF_8)
+                        if (bytes.size > MAX_CLIPBOARD_TEXT_BYTES) {
+                            return null to "INVALID_PAYLOAD: Clipboard text (${bytes.size} bytes) exceeds 64 KiB limit."
+                        }
+                        val eventId = itemIdArg.ifBlank { "cb_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
+                        val dto = ClipboardItemDto(
+                            itemId = eventId,
+                            type = "text",
+                            sourceDevice = identity.deviceName,
+                            previewText = resolvedText.take(160),
+                            sizeBytes = bytes.size.toLong(),
+                            timestamp = System.currentTimeMillis() / 1000.0,
+                            isPinned = false,
+                            eventId = eventId,
+                            originDeviceId = identity.deviceId
+                        )
+                        storeLocalClipboardDto(dto, resolvedText)
+                        recordIncomingClipboardText(resolvedText)
+                        val sent = broadcastClipboardToAllPeers(
+                            textPayload = mapOf(
+                                "type" to "text",
+                                "text" to resolvedText,
+                                "content" to resolvedText,
+                                "origin_device_id" to identity.deviceId,
+                                "event_id" to eventId
+                            )
+                        )
+                        mapOf(
+                            "status" to "success",
+                            "success" to true,
+                            "action" to "broadcast",
+                            "item_id" to eventId,
+                            "origin_device_id" to identity.deviceId,
+                            "peer_count" to sent.first,
+                            "broadcast_note" to (if (sent.first == 0) (sent.second ?: "Stored locally (no online peers)") else "Broadcast to ${sent.first} peer(s)")
+                        ) to null
+                    }
+                    else -> null to "INVALID_PAYLOAD: Unsupported clipboard_search action '$subAction'."
+                }
+            }
+            else -> null to "UNSUPPORTED_ACTION: '$action' is not handled by local clipboard buffer."
+        }
+    }
+
     internal fun onInboundPeerClipboardEvent(callerDeviceId: String, action: String, data: Map<String, Any?>) {
         val originId = (data["origin_device_id"] as? String)?.trim().orEmpty()
         val eventId = (data["event_id"] as? String)?.trim().orEmpty()
@@ -6770,8 +7000,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 eventId = eventId,
                 originDeviceId = originId.ifBlank { callerDeviceId }
             )
-            _clipboardBufferItems.value = (listOf(entry) + _clipboardBufferItems.value.filterNot { it.itemId == entry.itemId })
-                .take(MAX_CLIPBOARD_ITEMS)
+            storeLocalClipboardDto(entry, text)
         } else if (clipType == "image" && sha.isNotEmpty()) {
             recordIncomingClipboardImageSha256(sha, canonicalSha)
         }
@@ -6812,8 +7041,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             eventId = eventId,
             originDeviceId = identity.deviceId
         )
-        _clipboardBufferItems.value = (listOf(localEntry) + _clipboardBufferItems.value.filterNot { it.itemId == eventId })
-            .take(MAX_CLIPBOARD_ITEMS)
+        storeLocalClipboardDto(localEntry, text)
 
         appendLog("INFO", TAG, "Broadcasting clipboard across connected peers...")
         repoScope.launch {

@@ -450,7 +450,7 @@ class SnowMcpBridge:
         )
 
     async def _execute_local_or_ipc(
-        self, op: str, payload: Optional[dict[str, Any]] = None
+        self, op: str, payload: Optional[dict[str, Any]] = None, timeout: float = 10.0
     ) -> dict[str, Any]:
         """Dual-path execution for local Windows tools.
 
@@ -458,7 +458,7 @@ class SnowMcpBridge:
         If Core is offline or unavailable, executes in-process directly via CapabilityEngine.
         """
         if await self.daemon_manager.is_ipc_ready(timeout=0.1):
-            ipc_res = await self.call(op, payload=payload, timeout=10.0)
+            ipc_res = await self.call(op, payload=payload, timeout=timeout)
             if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
                 return ipc_res
 
@@ -2408,3 +2408,129 @@ class SnowMcpBridge:
         if approval_id and str(approval_id).strip():
             params["approval_id"] = str(approval_id).strip()
         return await self._execute_local_or_ipc("windows_power_action", params)
+
+    # =========================================================================
+    # V7.1.0 Closure Pass Composite Productivity Tools (65..68 -> 68 Tools)
+    # =========================================================================
+
+    async def connection_diagnostics(self, device_id: str = "") -> dict[str, Any]:
+        """Collect secret-redacted local, USB ADB, LAN, Relay, and peer diagnostics."""
+        params: dict[str, Any] = {}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("connection_diagnostics", params)
+
+    async def workflow_manage(
+        self,
+        action: str = "list",
+        workflow_id: str = "",
+        name: str = "",
+        description: str = "",
+        steps: Optional[list[dict[str, Any]]] = None,
+        dry_run: bool = False,
+        run_id: str = "",
+        approval_id: str = "",
+        target_device: str = "",
+        params: Optional[dict[str, Any]] = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Create, list, update, delete, dry-run, execute, inspect, or cancel workflows."""
+        payload: dict[str, Any] = {
+            "action": str(action or "list").strip().lower(),
+            "dry_run": bool(dry_run),
+            "limit": max(1, min(int(limit or 20), 100)),
+        }
+        if workflow_id and str(workflow_id).strip():
+            payload["workflow_id"] = str(workflow_id).strip()
+        if name and str(name).strip():
+            payload["name"] = str(name).strip()
+        if description:
+            payload["description"] = str(description)
+        if steps is not None:
+            payload["steps"] = steps
+        if run_id and str(run_id).strip():
+            payload["run_id"] = str(run_id).strip()
+        if approval_id and str(approval_id).strip():
+            payload["approval_id"] = str(approval_id).strip()
+        if target_device and str(target_device).strip():
+            payload["target_device"] = str(target_device).strip()
+        if isinstance(params, dict) and params:
+            payload["params"] = params
+        return await self._execute_local_or_ipc("workflow_manage", payload, timeout=35.0)
+
+    async def smart_files(
+        self,
+        action: str,
+        query: str = "",
+        root_path: str = "",
+        path: str = "",
+        strategy: str = "by_type",
+        source_paths: Optional[list[str]] = None,
+        archive_path: str = "",
+        dest_dir: str = "",
+        device_id: str = "",
+        include_peers: bool = True,
+        limit: int = 25,
+        min_size_bytes: int = 1,
+        max_files: int = 2000,
+        max_depth: int = 5,
+        approval_id: str = "",
+    ) -> dict[str, Any]:
+        """Execute safe composite file operations within permitted roots."""
+        payload: dict[str, Any] = {
+            "action": str(action or "").strip().lower(),
+            "strategy": str(strategy or "by_type").strip().lower(),
+            "include_peers": bool(include_peers),
+            "limit": max(1, min(int(limit or 25), 100)),
+            "min_size_bytes": max(0, int(min_size_bytes or 0)),
+            "max_files": max(1, min(int(max_files or 2000), 2000)),
+            "max_depth": max(1, min(int(max_depth or 5), 5)),
+        }
+        if query and str(query).strip():
+            payload["query"] = str(query).strip()
+        if root_path and str(root_path).strip():
+            payload["root_path"] = str(root_path).strip()
+        if path and str(path).strip():
+            payload["path"] = str(path).strip()
+        if source_paths is not None:
+            payload["source_paths"] = list(source_paths)
+        if archive_path and str(archive_path).strip():
+            payload["archive_path"] = str(archive_path).strip()
+        if dest_dir and str(dest_dir).strip():
+            payload["dest_dir"] = str(dest_dir).strip()
+        if device_id and str(device_id).strip():
+            payload["device_id"] = str(device_id).strip()
+        if approval_id and str(approval_id).strip():
+            payload["approval_id"] = str(approval_id).strip()
+        return await self._execute_local_or_ipc("smart_files", payload, timeout=30.0)
+
+    async def clipboard_search(
+        self,
+        action: str = "search",
+        query: str = "",
+        item_id: str = "",
+        text: str = "",
+        pinned_only: bool = False,
+        content_type: str = "",
+        is_pinned: bool = False,
+        limit: int = 15,
+        approval_id: str = "",
+    ) -> dict[str, Any]:
+        """Search, pin/unpin, or owner-approved broadcast shared clipboard ring buffer items."""
+        payload: dict[str, Any] = {
+            "action": str(action or "search").strip().lower(),
+            "pinned_only": bool(pinned_only),
+            "is_pinned": bool(is_pinned),
+            "limit": max(1, min(int(limit or 15), 30)),
+        }
+        if query and str(query).strip():
+            payload["query"] = str(query).strip()
+        if item_id and str(item_id).strip():
+            payload["item_id"] = str(item_id).strip()
+        if text:
+            payload["text"] = str(text)
+        if content_type and str(content_type).strip():
+            payload["content_type"] = str(content_type).strip().lower()
+        if approval_id and str(approval_id).strip():
+            payload["approval_id"] = str(approval_id).strip()
+        return await self._execute_local_or_ipc("clipboard_search", payload)

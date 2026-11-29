@@ -1,7 +1,7 @@
 """Unified static MCP tool registry for SNOW.
 
 Exposes standardized MCP tools for both Windows and Android capabilities to AI assistants.
-All 64 tools are statically discoverable via list_tools, even when the Core or Android
+All 68 tools are statically discoverable via list_tools, even when the Core or Android
 device is currently offline.
 
 In Phase 8:
@@ -25,7 +25,7 @@ ALL_TOOL_NAMES: List[str] = [meta.name for meta in list_capabilities()]
 
 
 def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
-    """Register all 64 static MCP tools onto the provided FastMCP server instance."""
+    """Register all 68 static MCP tools onto the provided FastMCP server instance."""
     # Wrap server.tool to automatically populate MCP ToolAnnotations (readOnlyHint, destructiveHint)
     _orig_tool = server.tool
 
@@ -1211,6 +1211,134 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         result = await bridge.windows_power_action(
             action=action,
             delay_seconds=delay_seconds,
+            approval_id=approval_id,
+        )
+        return json.dumps(result, indent=2)
+
+    # =========================================================================
+    # V7.1.0 Closure Pass Composite Productivity Tools (65..68 -> 68 Total Tools)
+    # =========================================================================
+
+    @server.tool(
+        name="snow_connection_diagnostics",
+        description=(
+            "Inspect secret-redacted local LAN IPv4 interfaces, USB ADB tunnel readiness, "
+            "Render Hub relay state, mDNS discovery, MCP catalog health, and peer transport recommendations."
+        ),
+    )
+    async def snow_connection_diagnostics(device_id: str = "") -> str:
+        """Read secret-redacted multi-transport connection diagnostics."""
+        result = await bridge.connection_diagnostics(device_id=device_id)
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_workflow_manage",
+        description=(
+            "Manage multi-step SNOW workflows: action='create|list|update|delete|run|status|cancel'. "
+            "Supports up to 15 validated steps, SQLite checkpoints, dry_run previews, and pausing on PENDING_APPROVAL."
+        ),
+    )
+    async def snow_workflow_manage(
+        action: str = "list",
+        workflow_id: str = "",
+        name: str = "",
+        description: str = "",
+        steps: Optional[list[dict[str, Any]]] = None,
+        dry_run: bool = False,
+        run_id: str = "",
+        approval_id: str = "",
+        target_device: str = "",
+        params: Optional[dict[str, Any]] = None,
+        limit: int = 20,
+    ) -> str:
+        """Create, update, delete, list, dry-run, execute, inspect, or cancel workflows."""
+        result = await bridge.workflow_manage(
+            action=action,
+            workflow_id=workflow_id,
+            name=name,
+            description=description,
+            steps=steps,
+            dry_run=dry_run,
+            run_id=run_id,
+            approval_id=approval_id,
+            target_device=target_device,
+            params=params,
+            limit=limit,
+        )
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_smart_files",
+        description=(
+            "Composite safe file manager: action='search_all_devices|find_duplicates|organize_preview|"
+            "organize_apply|zip|unzip|metadata'. Strictly scoped to permitted roots; organize_apply and unzip require owner approval."
+        ),
+    )
+    async def snow_smart_files(
+        action: str,
+        query: str = "",
+        root_path: str = "",
+        path: str = "",
+        strategy: str = "by_type",
+        source_paths: Optional[list[str]] = None,
+        archive_path: str = "",
+        dest_dir: str = "",
+        device_id: str = "",
+        include_peers: bool = True,
+        limit: int = 25,
+        min_size_bytes: int = 1,
+        max_files: int = 2000,
+        max_depth: int = 5,
+        approval_id: str = "",
+    ) -> str:
+        """Run safe cross-device file search, deduplication, organization, zip/unzip, or metadata."""
+        result = await bridge.smart_files(
+            action=action,
+            query=query,
+            root_path=root_path,
+            path=path,
+            strategy=strategy,
+            source_paths=source_paths,
+            archive_path=archive_path,
+            dest_dir=dest_dir,
+            device_id=device_id,
+            include_peers=include_peers,
+            limit=limit,
+            min_size_bytes=min_size_bytes,
+            max_files=max_files,
+            max_depth=max_depth,
+            approval_id=approval_id,
+        )
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_clipboard_search",
+        description=(
+            "Search the shared clipboard ring buffer, pin/unpin entries, or broadcast text across the mesh "
+            "(action='search|pin|unpin|broadcast'; broadcast requires owner approval with origin echo suppression)."
+        ),
+    )
+    async def snow_clipboard_search(
+        action: str = "search",
+        query: str = "",
+        item_id: str = "",
+        text: str = "",
+        pinned_only: bool = False,
+        content_type: str = "",
+        is_pinned: bool = False,
+        limit: int = 15,
+        approval_id: str = "",
+    ) -> str:
+        """Search, pin/unpin, or mesh-broadcast shared clipboard items."""
+        result = await bridge.clipboard_search(
+            action=action,
+            query=query,
+            item_id=item_id,
+            text=text,
+            pinned_only=pinned_only,
+            content_type=content_type,
+            is_pinned=is_pinned,
+            limit=limit,
             approval_id=approval_id,
         )
         return json.dumps(result, indent=2)

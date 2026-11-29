@@ -963,4 +963,3 @@ def pick_folder_dialog_win32(
                 ole32.CoUninitialize()
             except Exception:
                 pass
-                pass

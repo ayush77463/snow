@@ -467,7 +467,9 @@ class M47CScreenTransferClipboardAndMcpTest {
             "snow_media_control", "snow_web_open", "snow_youtube_play",
             "snow_clipboard_buffer_list", "snow_mesh_health_summary",
             "snow_device_storage_summary", "snow_windows_network_info",
-            "snow_android_open_url", "snow_windows_power_action"
+            "snow_android_open_url", "snow_windows_power_action",
+            "snow_connection_diagnostics", "snow_workflow_manage",
+            "snow_smart_files", "snow_clipboard_search"
         )) {
             assertTrue("Missing parity tool: $expected", expected in names)
         }
@@ -530,5 +532,238 @@ class M47CScreenTransferClipboardAndMcpTest {
             ).body.toString(Charsets.UTF_8)
         ).getJSONObject("result")
         assertFalse(healthRes.getBoolean("isError"))
+    }
+
+    @Test
+    fun peerHostClipboardCallbacksAssignedBeforeStartAndLivePropagated() {
+        val hostManager = AndroidPeerHostManager(InMemoryPeerHostCertStorage())
+        val tokens = InMemoryTokenStorage()
+        val dispatcher = AndroidCapabilityDispatcher(context) { null }
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        val initialListProvider: (Int) -> List<Map<String, Any?>> = {
+            listOf(mapOf("item_id" to "cb_initial_1", "preview_text" to "initial-text"))
+        }
+        var inboundEvents = 0
+        hostManager.clipboardBufferListProvider = initialListProvider
+        hostManager.onInboundClipboardUpdate = { _, _, _ -> inboundEvents++ }
+        hostManager.setHostModeSettingEnabled(true)
+
+        val hostPort = freeTcpPort()
+        val mediaPort = freeTcpPort()
+        try {
+            val started = hostManager.enableHostMode(
+                port = hostPort,
+                tokenStorage = tokens,
+                dispatcher = dispatcher,
+                localDeviceId = "phone-cb-host",
+                parentScope = scope,
+                mediaPort = mediaPort,
+                snowId = "SNW-CBHT-1111",
+                networkId = "SNW-NET-AABB1122"
+            )
+            assertTrue(started)
+            assertEquals(1, hostManager.clipboardBufferListProvider?.invoke(5)?.size)
+
+            // Updating callbacks on running manager must propagate dynamically via custom setter
+            val updatedProvider: (Int) -> List<Map<String, Any?>> = {
+                listOf(
+                    mapOf("item_id" to "cb_live_1", "preview_text" to "live-1"),
+                    mapOf("item_id" to "cb_live_2", "preview_text" to "live-2")
+                )
+            }
+            hostManager.clipboardBufferListProvider = updatedProvider
+            assertEquals(2, hostManager.clipboardBufferListProvider?.invoke(5)?.size)
+            assertEquals(0, inboundEvents)
+        } finally {
+            hostManager.disableHostMode()
+            kotlinx.coroutines.Job(scope.coroutineContext[kotlinx.coroutines.Job]).cancel()
+        }
+    }
+
+    @Test
+    fun androidStandaloneClipboardBufferAndFourCompositeToolsParityAndGates() {
+        val devKey = DeviceKeyIdentity.generate()
+        val hubHost = "hub.snow.example"
+        val resourceUrl = "https://$hubHost/u/${devKey.snowId}/mcp"
+        val oauth = AndroidOAuthManager(context, { devKey.snowId }, { "https://$hubHost" }, keyProvider = InMemoryAesKeyProvider())
+
+        val scopes = "snow:read snow:write snow:execute snow:mesh"
+        val reg = oauth.handleRegister(
+            McpHttpRequest(
+                "POST",
+                "/oauth/register",
+                headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/${devKey.snowId}", "content-type" to "application/json"),
+                body = """{"client_name":"Closure Standalone Test","redirect_uris":["http://127.0.0.1:9999/cb"],"scope":"$scopes"}""".toByteArray()
+            )
+        )
+        val cid = JSONObject(reg.body.toString(Charsets.UTF_8)).getString("client_id")
+        val verifier = "b".repeat(48) + "Z9_-"
+        val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        )
+        val authGet = oauth.handleAuthorize(
+            McpHttpRequest(
+                "GET",
+                "/oauth/authorize",
+                query = "client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&response_type=code&code_challenge=$challenge&code_challenge_method=S256&scope=${scopes.replace(" ", "%20")}&resource=$resourceUrl",
+                headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/${devKey.snowId}")
+            )
+        )
+        val pollTok = Regex("""pollTok="([^"]+)"""").find(authGet.body.toString(Charsets.UTF_8))!!.groupValues[1]
+        val consentId = oauth.listPendingConsents().last().requestId
+        assertTrue(oauth.approveAuthorization(consentId))
+        val statusObj = JSONObject(
+            oauth.handleAuthorizeStatus(
+                McpHttpRequest(
+                    "GET",
+                    "/oauth/status",
+                    query = "request_id=$consentId&poll_token=$pollTok",
+                    headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/${devKey.snowId}")
+                )
+            ).body.toString(Charsets.UTF_8)
+        )
+        val authCode = AndroidOAuthManager.parseQueryParams(statusObj.getString("redirect_url").substringAfter('?', ""))["code"]!!
+        val tokResp = oauth.handleToken(
+            McpHttpRequest(
+                "POST",
+                "/oauth/token",
+                headers = mapOf("content-type" to "application/x-www-form-urlencoded", "x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/${devKey.snowId}"),
+                body = "grant_type=authorization_code&code=$authCode&client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&code_verifier=$verifier&resource=$resourceUrl".toByteArray()
+            )
+        )
+        val bearer = JSONObject(tokResp.body.toString(Charsets.UTF_8)).getString("access_token")
+
+        val ringItems = mutableListOf<MutableMap<String, Any?>>()
+        var appliedTarget = ""
+        val dispatcher = AndroidCapabilityDispatcher(context) { null }
+        val responder = AndroidMcpResponder(
+            oauthManager = oauth,
+            localDeviceIdProvider = { "phone-standalone" },
+            localSnowIdProvider = { devKey.snowId },
+            localCapabilityDispatcher = dispatcher,
+            peerDirectoryProvider = {
+                listOf(
+                    McpPeerDescriptor("phone-peer-2", "SNW-PHON-2222", "Peer Phone", "android", "SNW-NET-AABB1122", true, "peer_host", false)
+                )
+            },
+            peerActionForwarder = { targetId, action, _, _ ->
+                if (action == "android_file_search") {
+                    mapOf("status" to "success", "matches" to listOf(mapOf("name" to "remote_notes.pdf", "path" to "Docs/remote_notes.pdf", "device_id" to targetId))) to null
+                } else {
+                    mapOf("status" to "success", "forwarded" to true, "action" to action) to null
+                }
+            },
+            localActionExecutor = { action, params ->
+                if (action == "android_file_search") {
+                    mapOf("status" to "success", "matches" to listOf(mapOf("name" to "local_notes.txt", "path" to "Notes/local_notes.txt", "q" to params?.get("query")))) to null
+                } else {
+                    dispatcher.dispatch(action, params)
+                }
+            },
+            localClipboardBufferHandler = { action, params ->
+                when (action) {
+                    "clipboard_buffer_list" -> mapOf("status" to "success", "items" to ringItems.toList(), "count" to ringItems.size) to null
+                    "clipboard_buffer_add" -> {
+                        val id = "cb_standalone_${ringItems.size + 1}"
+                        val rec = linkedMapOf<String, Any?>("item_id" to id, "preview_text" to params["text"], "is_pinned" to (params["is_pinned"] ?: false), "type" to "text")
+                        ringItems.add(0, rec)
+                        mapOf("status" to "success", "item_id" to id, "item" to rec) to null
+                    }
+                    "clipboard_buffer_apply" -> {
+                        appliedTarget = params["item_id"]?.toString() ?: ""
+                        mapOf("status" to "success", "applied" to true, "item_id" to appliedTarget) to null
+                    }
+                    "clipboard_search" -> {
+                        when (params["action"]) {
+                            "search" -> {
+                                val q = (params["query"] as? String).orEmpty().lowercase()
+                                val hits = ringItems.filter { q.isEmpty() || it["preview_text"].toString().lowercase().contains(q) }
+                                mapOf("status" to "success", "action" to "search", "items" to hits, "count" to hits.size) to null
+                            }
+                            "pin", "unpin" -> {
+                                val iid = params["item_id"].toString()
+                                val p = params["action"] == "pin"
+                                ringItems.firstOrNull { it["item_id"] == iid }?.set("is_pinned", p)
+                                mapOf("status" to "success", "action" to params["action"], "item_id" to iid, "is_pinned" to p) to null
+                            }
+                            "broadcast" -> mapOf("status" to "success", "action" to "broadcast", "peer_count" to 1, "origin_device_id" to "phone-standalone") to null
+                            else -> null to "INVALID_PAYLOAD: unknown action"
+                        }
+                    }
+                    else -> null to "UNSUPPORTED"
+                }
+            }
+        )
+
+        fun post(body: JSONObject, sess: String? = null) = runBlocking {
+            val hdrs = linkedMapOf(
+                "x-forwarded-proto" to "https",
+                "x-forwarded-host" to hubHost,
+                "x-forwarded-prefix" to "/u/${devKey.snowId}",
+                "content-type" to "application/json",
+                "authorization" to "Bearer $bearer"
+            )
+            if (sess != null) hdrs["mcp-session-id"] = sess
+            responder.handleForwardedHttp(McpHttpRequest("POST", "/mcp", headers = hdrs, body = body.toString().toByteArray()))
+        }
+
+        val initResp = post(JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize").put("params", JSONObject().put("protocolVersion", "2025-11-25")))
+        val sess = initResp.headers["Mcp-Session-Id"]!!
+
+        fun callTool(id: Int, name: String, args: JSONObject): JSONObject = JSONObject(
+            post(JSONObject().put("jsonrpc", "2.0").put("id", id).put("method", "tools/call").put("params", JSONObject().put("name", name).put("arguments", args)), sess).body.toString(Charsets.UTF_8)
+        ).getJSONObject("result")
+
+        // 1. Standalone clipboard buffer add (approval-gated) -> list -> apply (approval-gated)
+        val addGate = callTool(2, "snow_clipboard_buffer_add", JSONObject().put("text", "standalone-alpha-note"))
+        assertTrue(addGate.getBoolean("isError"))
+        val addApprId = JSONObject(addGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(addApprId))
+        val addOk = callTool(3, "snow_clipboard_buffer_add", JSONObject().put("text", "standalone-alpha-note").put("approval_id", addApprId))
+        assertFalse(addOk.getBoolean("isError"))
+
+        val listOk = callTool(4, "snow_clipboard_buffer_list", JSONObject().put("limit", 10))
+        assertFalse(listOk.getBoolean("isError"))
+        val listPayload = JSONObject(listOk.getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals(1, listPayload.getInt("count"))
+        val addedItemId = listPayload.getJSONArray("items").getJSONObject(0).getString("item_id")
+
+        val applyGate = callTool(5, "snow_clipboard_buffer_apply", JSONObject().put("item_id", addedItemId).put("target", "android"))
+        assertTrue(applyGate.getBoolean("isError"))
+        val applyApprId = JSONObject(applyGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(applyApprId))
+        val applyOk = callTool(6, "snow_clipboard_buffer_apply", JSONObject().put("item_id", addedItemId).put("target", "android").put("approval_id", applyApprId))
+        assertFalse(applyOk.getBoolean("isError"))
+        assertEquals(addedItemId, appliedTarget)
+
+        // 2. snow_clipboard_search: search + pin run direct, broadcast requires approval
+        val searchOk = callTool(7, "snow_clipboard_search", JSONObject().put("action", "search").put("query", "alpha"))
+        assertFalse(searchOk.getBoolean("isError"))
+        assertEquals(1, JSONObject(searchOk.getJSONArray("content").getJSONObject(0).getString("text")).getInt("count"))
+        assertFalse(callTool(8, "snow_clipboard_search", JSONObject().put("action", "pin").put("item_id", addedItemId)).getBoolean("isError"))
+        val bcastGate = callTool(9, "snow_clipboard_search", JSONObject().put("action", "broadcast").put("text", "broadcast-note"))
+        assertTrue(bcastGate.getBoolean("isError"))
+        val bcastApprId = JSONObject(bcastGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(bcastApprId))
+        assertFalse(callTool(10, "snow_clipboard_search", JSONObject().put("action", "broadcast").put("text", "broadcast-note").put("approval_id", bcastApprId)).getBoolean("isError"))
+
+        // 3. snow_connection_diagnostics & snow_workflow_manage standalone list & snow_smart_files search_all_devices + organize_apply gate
+        val diagOk = callTool(11, "snow_connection_diagnostics", JSONObject())
+        assertFalse(diagOk.getBoolean("isError"))
+
+        val wfListOk = callTool(12, "snow_workflow_manage", JSONObject().put("action", "list"))
+        assertFalse(wfListOk.getBoolean("isError"))
+
+        val sfSearchOk = callTool(13, "snow_smart_files", JSONObject().put("action", "search_all_devices").put("query", "notes"))
+        assertFalse(sfSearchOk.getBoolean("isError"))
+        val sfPayload = JSONObject(sfSearchOk.getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals(2, sfPayload.getInt("total_count"))
+
+        val sfOrgGate = callTool(14, "snow_smart_files", JSONObject().put("action", "organize_apply").put("device_id", "phone-peer-2").put("root_path", "/Downloads"))
+        assertTrue(sfOrgGate.getBoolean("isError"))
+        val orgApprId = JSONObject(sfOrgGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(orgApprId))
+        val sfOrgOk = callTool(15, "snow_smart_files", JSONObject().put("action", "organize_apply").put("device_id", "phone-peer-2").put("root_path", "/Downloads").put("approval_id", orgApprId))
+        assertFalse(sfOrgOk.getBoolean("isError"))
     }
 }
