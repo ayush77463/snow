@@ -55,6 +55,7 @@ class AndroidFileHandler @JvmOverloads constructor(
         fun createChildDirectory(displayName: String): SafNode?
         fun openInputStream(): java.io.InputStream?
         fun openOutputStream(truncate: Boolean): java.io.OutputStream?
+        fun delete(): Boolean = false
     }
 
     private inner class DocumentFileSafNode(
@@ -83,6 +84,7 @@ class AndroidFileHandler @JvmOverloads constructor(
             } else {
                 context.contentResolver?.openOutputStream(doc.uri)
             }
+        override fun delete(): Boolean = try { doc.delete() } catch (_: Exception) { false }
     }
     data class StagedRelayEntry(
         val transferId: String,
@@ -1299,7 +1301,7 @@ class AndroidFileHandler @JvmOverloads constructor(
         return if (targetFile.exists() && targetFile.isFile && targetFile.canRead()) targetFile else null
     }
 
-    private fun resolveSafRootForM44(requireWrite: Boolean): Pair<SafNode?, Map<String, Any?>?> {
+    internal fun resolveSafRootForM44(requireWrite: Boolean): Pair<SafNode?, Map<String, Any?>?> {
         safNodeProviderOverride?.let { override ->
             val root = try { override.invoke() } catch (_: Exception) { null }
             if (root == null || !root.exists || !root.canRead || (requireWrite && !root.canWrite)) {
@@ -1344,7 +1346,7 @@ class AndroidFileHandler @JvmOverloads constructor(
         return DocumentFileSafNode(rootDoc) to null
     }
 
-    private fun validateRelativeSafSegments(rawPath: String?, allowEmpty: Boolean = false): Pair<List<String>?, Map<String, Any?>?> {
+    internal fun validateRelativeSafSegments(rawPath: String?, allowEmpty: Boolean = false): Pair<List<String>?, Map<String, Any?>?> {
         if (rawPath == null) {
             return if (allowEmpty) emptyList<String>() to null else null to mapOf(
                 "status" to "INVALID_PATH",

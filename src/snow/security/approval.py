@@ -236,6 +236,19 @@ class ApprovalPolicyEngine:
                 # CRUD, dry-run, status, and cancel run immediately; live step execution gates per-step via CapabilityEngine
                 return False, None, "LOW"
 
+            if canonical_action in ("android_notify", "snow_android_notify"):
+                return False, None, "LOW"
+
+            if canonical_action in ("android_device_controls", "snow_android_device_controls"):
+                sub = str(params.get("action", "") or "").strip().lower()
+                if sub in ("set_dnd", "set_ringer_mode"):
+                    return (
+                        True,
+                        f"Android device control '{sub}' changes system interruption state and requires explicit owner approval.",
+                        "MEDIUM",
+                    )
+                return False, None, "LOW"
+
             # Read-only operations are auto-allowed (except visual capture above)
             if meta and meta.read_only_hint:
                 return False, None, "LOW"

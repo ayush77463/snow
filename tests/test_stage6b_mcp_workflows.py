@@ -45,13 +45,13 @@ class TestStage6BWS5McpCatalogAndTools(unittest.IsolatedAsyncioTestCase):
     async def test_54_tool_catalog_exact_parity_and_annotations(self) -> None:
         ok, errs = validate_registry()
         self.assertTrue(ok, f"validate_registry errors: {errs}")
-        self.assertEqual(len(CAPABILITY_REGISTRY), 68)
-        self.assertEqual(len(ALL_TOOL_NAMES), 68)
-        self.assertEqual(len(list_capabilities()), 68)
+        self.assertEqual(len(CAPABILITY_REGISTRY), 70)
+        self.assertEqual(len(ALL_TOOL_NAMES), 70)
+        self.assertEqual(len(list_capabilities()), 70)
 
         srv = create_snow_mcp_server()
         srv_tools = await srv.list_tools()
-        self.assertEqual(len(srv_tools), 68)
+        self.assertEqual(len(srv_tools), 70)
         names = {t.name for t in srv_tools}
         self.assertEqual(names, set(CAPABILITY_REGISTRY.keys()))
 

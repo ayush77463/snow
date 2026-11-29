@@ -784,6 +784,26 @@ class SnowWebSocketServer:
                         await client.websocket.send(error_response.to_json())
                         return
 
+                # 4b. 5-tier device_profile:<device_id> enforcement (default full_control when unset)
+                from snow.network.router import is_inbound_capability_allowed_by_profile
+                allowed_by_profile, eff_prof = is_inbound_capability_allowed_by_profile(
+                    self.db_manager, session.device_id, action
+                )
+                if not allowed_by_profile:
+                    logger.warning(
+                        "5-tier profile denied: Device [%s] (profile='%s') blocked action '%s'",
+                        session.device_id,
+                        eff_prof,
+                        action,
+                    )
+                    error_response = SnowMessage.create_error(
+                        code=ErrorCode.UNAUTHORIZED,
+                        message=f"PERMISSION_DENIED: Action '{action}' is blocked by active permission profile '{eff_prof}'.",
+                        correlation_id=message.id,
+                    )
+                    await client.websocket.send(error_response.to_json())
+                    return
+
                 self.session_manager.touch_session(session.session_id)
             else:
                 ctx = ExecutionContext(
@@ -893,6 +913,28 @@ class SnowWebSocketServer:
             elif action == "network_membership_vote":
                 await self._handle_network_membership_vote(client, message, data, session)
             elif action in (
+                "windows_system_info",
+                "snow_windows_system_info",
+                "windows_battery",
+                "snow_windows_battery",
+                "windows_clipboard_get",
+                "snow_windows_clipboard_get",
+                "windows_clipboard_set",
+                "snow_windows_clipboard_set",
+                "windows_file_list",
+                "snow_windows_file_list",
+                "windows_file_read",
+                "snow_windows_file_read",
+                "windows_file_write",
+                "snow_windows_file_write",
+                "system_volume_set",
+                "snow_system_volume_set",
+                "workflow_run",
+                "snow_workflow_run",
+                "android_notify",
+                "snow_android_notify",
+                "android_device_controls",
+                "snow_android_device_controls",
                 "windows_lock_screen",
                 "snow_windows_lock_screen",
                 "windows_processes",
@@ -1476,7 +1518,16 @@ class SnowWebSocketServer:
             await client.websocket.send(error_response.to_json())
             return
 
-        source_device = (session.device_id if session and session.device_id else "android")
+        source_device_id = session.device_id if (session and getattr(session, "device_id", None)) else "android"
+        source_device_name = source_device_id
+        db_mgr = getattr(self, "db_manager", None)
+        if db_mgr and source_device_id != "android":
+            try:
+                p_rec = db_mgr.get_paired_device(source_device_id)
+                if p_rec and getattr(p_rec, "device_name", None):
+                    source_device_name = str(p_rec.device_name)
+            except Exception:
+                pass
         is_pinned = bool(data.get("is_pinned", False))
         buf = getattr(self, "clipboard_buffer", None)
         if not buf and hasattr(self, "capability_engine"):
@@ -1491,7 +1542,12 @@ class SnowWebSocketServer:
             await client.websocket.send(error_response.to_json())
             return
 
-        res = buf.add_text(text=str(text), source_device=source_device, is_pinned=is_pinned)
+        res = buf.add_text(
+            text=str(text),
+            source_device_id=source_device_id,
+            source_device_name=source_device_name,
+            pin=is_pinned,
+        )
         if not res.get("success", False):
             error_response = SnowMessage.create_error(
                 code=ErrorCode.INVALID_PAYLOAD,
@@ -1502,7 +1558,7 @@ class SnowWebSocketServer:
             return
 
         if res.get("status") == "ADDED" and res.get("item"):
-            await self.broadcast_clipboard_buffer_event(res["item"], exclude_device_id=source_device)
+            await self.broadcast_clipboard_buffer_event(res["item"], exclude_device_id=source_device_id)
 
         response = SnowMessage.create_response(
             correlation_id=message.id,

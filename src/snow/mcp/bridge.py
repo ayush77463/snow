@@ -475,23 +475,31 @@ class SnowMcpBridge:
     # Local Windows Tools (Standalone In-Process with IPC Fallback / Dual-Path)
     # =========================================================================
 
-    async def windows_battery(self) -> dict[str, Any]:
+    async def windows_battery(self, device_id: str = "") -> dict[str, Any]:
         """Query host battery telemetry via Core IPC or in-process."""
-        return await self._execute_local_or_ipc("windows_battery", {})
+        params: dict[str, Any] = {}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_battery", params)
 
     async def windows_active_window(self) -> dict[str, Any]:
         """Query currently focused foreground window title and process on Windows."""
         return await self._execute_local_or_ipc("windows_active_window", {})
 
-    async def windows_notify(self, title: str, message: str) -> dict[str, Any]:
+    async def windows_notify(self, title: str, message: str, device_id: str = "") -> dict[str, Any]:
         """Display a bounded Windows desktop notification via Core IPC or in-process."""
-        return await self._execute_local_or_ipc("windows_notify", {"title": title, "message": message})
+        params: dict[str, Any] = {"title": title, "message": message}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_notify", params)
 
-    async def windows_lock_screen(self, approval_id: str = "") -> dict[str, Any]:
+    async def windows_lock_screen(self, approval_id: str = "", device_id: str = "") -> dict[str, Any]:
         """Lock the Windows workstation (OWNER_MANUAL direct, AI_MCP approval-gated)."""
         params: dict[str, Any] = {}
         if approval_id:
             params["approval_id"] = approval_id
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
         return await self._execute_local_or_ipc("windows_lock_screen", params)
 
     async def snow_mesh_health_summary(self, ctx: Optional[ExecutionContext] = None) -> dict[str, Any]:
@@ -553,17 +561,21 @@ class SnowMcpBridge:
             "nodes": compact_nodes,
         }
 
-    async def windows_system_info(self) -> dict[str, Any]:
+    async def windows_system_info(self, device_id: str = "") -> dict[str, Any]:
         """Query host system and hardware telemetry via Core IPC or in-process."""
-        return await self._execute_local_or_ipc("windows_system_info", {})
+        params: dict[str, Any] = {}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_system_info", params)
 
     async def windows_processes(
-        self, limit: int = 25, sort_by: str = "memory"
+        self, limit: int = 25, sort_by: str = "memory", device_id: str = ""
     ) -> dict[str, Any]:
         """Query host active processes via Core IPC or in-process."""
-        return await self._execute_local_or_ipc(
-            "windows_processes", {"limit": limit, "sort_by": sort_by}
-        )
+        params: dict[str, Any] = {"limit": limit, "sort_by": sort_by}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_processes", params)
 
     async def windows_launch_app(self, app_name: str) -> dict[str, Any]:
         """Launch an allowlisted Windows desktop app via Core IPC or in-process."""
@@ -572,12 +584,13 @@ class SnowMcpBridge:
         )
 
     async def windows_file_read(
-        self, file_path: str, max_bytes: int = 256 * 1024
+        self, file_path: str, max_bytes: int = 256 * 1024, device_id: str = ""
     ) -> dict[str, Any]:
         """Read a scoped text file via Core IPC or in-process."""
-        return await self._execute_local_or_ipc(
-            "windows_file_read", {"file_path": file_path, "max_bytes": max_bytes}
-        )
+        params: dict[str, Any] = {"file_path": file_path, "max_bytes": max_bytes}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_file_read", params)
 
     async def windows_file_write(
         self,
@@ -585,34 +598,36 @@ class SnowMcpBridge:
         content: str,
         overwrite: bool = False,
         max_bytes: int = 256 * 1024,
+        device_id: str = "",
     ) -> dict[str, Any]:
         """Write a scoped text file atomically via Core IPC or in-process."""
-        return await self._execute_local_or_ipc(
-            "windows_file_write",
-            {
-                "file_path": file_path,
-                "content": content,
-                "overwrite": overwrite,
-                "max_bytes": max_bytes,
-            },
-        )
+        params: dict[str, Any] = {
+            "file_path": file_path,
+            "content": content,
+            "overwrite": overwrite,
+            "max_bytes": max_bytes,
+        }
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_file_write", params)
 
     async def windows_file_list(
-        self, directory_path: str = "", limit: int = 50
+        self, directory_path: str = "", limit: int = 50, device_id: str = ""
     ) -> dict[str, Any]:
         """List contents of a scoped directory via Core IPC or in-process."""
-        return await self._execute_local_or_ipc(
-            "windows_file_list", {"directory_path": directory_path, "limit": limit}
-        )
+        params: dict[str, Any] = {"directory_path": directory_path, "limit": limit}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_file_list", params)
 
     async def windows_file_search(
-        self, query: str, root_path: str = "", limit: int = 50
+        self, query: str, root_path: str = "", limit: int = 50, device_id: str = ""
     ) -> dict[str, Any]:
         """Search files recursively via Core IPC or in-process."""
-        return await self._execute_local_or_ipc(
-            "windows_file_search",
-            {"query": query, "root_path": root_path, "limit": limit},
-        )
+        params: dict[str, Any] = {"query": query, "root_path": root_path, "limit": limit}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_file_search", params)
 
     async def windows_terminal_exec(
         self,
@@ -626,13 +641,19 @@ class SnowMcpBridge:
             {"command": command, "cwd": cwd, "timeout": timeout},
         )
 
-    async def windows_clipboard_get(self) -> dict[str, Any]:
+    async def windows_clipboard_get(self, device_id: str = "") -> dict[str, Any]:
         """Read text from Windows clipboard via Core IPC or in-process."""
-        return await self._execute_local_or_ipc("windows_clipboard_get", {})
+        params: dict[str, Any] = {}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_clipboard_get", params)
 
-    async def windows_clipboard_set(self, text: str) -> dict[str, Any]:
+    async def windows_clipboard_set(self, text: str, device_id: str = "") -> dict[str, Any]:
         """Write text to Windows clipboard via Core IPC or in-process."""
-        return await self._execute_local_or_ipc("windows_clipboard_set", {"text": text})
+        params: dict[str, Any] = {"text": text}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_clipboard_set", params)
 
     # =========================================================================
     # Android Tools (Cross-Device via Core IPC)
@@ -742,6 +763,7 @@ class SnowMcpBridge:
         precomputed_size: Optional[int] = None,
         file_name: str = "",
         staged_handoff: bool = False,
+        approval_id: str = "",
     ) -> dict[str, Any]:
         """Send a local file from Desktop to Android phone."""
         target_id, err = await self._resolve_android_target(device_id)
@@ -756,6 +778,8 @@ class SnowMcpBridge:
             payload["file_name"] = file_name
         if staged_handoff:
             payload["staged_handoff"] = True
+        if approval_id and str(approval_id).strip():
+            payload["approval_id"] = str(approval_id).strip()
         return await self.call_cross_device(
             "android_file_send",
             payload=payload,
@@ -828,6 +852,7 @@ class SnowMcpBridge:
         message: str,
         mode: str = "intent",
         device_id: str = "",
+        approval_id: str = "",
     ) -> dict[str, Any]:
         """Send an SMS or compose a message on the paired Android phone.
 
@@ -852,10 +877,13 @@ class SnowMcpBridge:
         target_id, err = await self._resolve_android_target(device_id)
         if not target_id:
             return err
+        data_payload: dict[str, Any] = {"recipient": recipient, "message": message, "mode": "intent"}
+        if approval_id and str(approval_id).strip():
+            data_payload["approval_id"] = str(approval_id).strip()
         return await self.send_device_request(
             device_id=target_id,
             action="send_message",
-            data={"recipient": recipient, "message": message, "mode": "intent"},
+            data=data_payload,
             timeout=30.0,
         )
 
@@ -898,20 +926,6 @@ class SnowMcpBridge:
             device_id=target_id,
             action="notification_dismiss",
             data={"key": key},
-            timeout=15.0,
-        )
-
-    async def android_notification_reply(
-        self, key: str, text: str, device_id: str = ""
-    ) -> dict[str, Any]:
-        """Send a Quick Reply to an active notification on the connected Android phone."""
-        target_id, err = await self._resolve_android_target(device_id)
-        if not target_id:
-            return err
-        return await self.send_device_request(
-            device_id=target_id,
-            action="notification_reply",
-            data={"key": key, "text": text},
             timeout=15.0,
         )
 
@@ -1296,6 +1310,7 @@ class SnowMcpBridge:
         direction: str = "to_device",
         target_device: str = "",
         source_device: str = "",
+        approval_id: str = "",
     ) -> dict[str, Any]:
         """Unified cross-device file transfer between Windows, Android, and mesh peer devices."""
         local_names = {"local", "localhost", "me", "this", "local_desktop"}
@@ -1311,6 +1326,7 @@ class SnowMcpBridge:
                     destination_path=destination_path,
                     direction="to_device",
                     target_device=tgt_clean,
+                    approval_id=approval_id,
                 )
             elif not src_is_local and tgt_is_local:
                 return await self.transfer_file(
@@ -1318,6 +1334,7 @@ class SnowMcpBridge:
                     destination_path=destination_path,
                     direction="from_device",
                     target_device=src_clean,
+                    approval_id=approval_id,
                 )
             elif not src_is_local and not tgt_is_local:
                 src_id, s_err = await self.resolve_target(src_clean)
@@ -1335,7 +1352,10 @@ class SnowMcpBridge:
                         "error": f"Failed receiving file from source [{src_id}]: {recv_res.get('error')}",
                     }
                 downloaded_file = (recv_res.get("data") or {}).get("destination_path") or source_path
-                send_res = await self.android_file_send(file_path=downloaded_file, device_id=tgt_id)
+                send_kwargs: dict[str, Any] = {"file_path": downloaded_file, "device_id": tgt_id}
+                if approval_id and str(approval_id).strip():
+                    send_kwargs["approval_id"] = str(approval_id).strip()
+                send_res = await self.android_file_send(**send_kwargs)
                 return {
                     "success": send_res.get("success", False),
                     "status": send_res.get("status", "TRANSFER_FAILED"),
@@ -1369,7 +1389,10 @@ class SnowMcpBridge:
             }
 
         if clean_dir == "to_device":
-            return await self.android_file_send(file_path=source_path, device_id=target_id)
+            send_kwargs_2: dict[str, Any] = {"file_path": source_path, "device_id": target_id}
+            if approval_id and str(approval_id).strip():
+                send_kwargs_2["approval_id"] = str(approval_id).strip()
+            return await self.android_file_send(**send_kwargs_2)
         else:
             return await self.android_file_receive(file_name=source_path, device_id=target_id)
 
@@ -2059,6 +2082,7 @@ class SnowMcpBridge:
         message: str,
         user_confirmed: bool = False,
         target_device: str = "",
+        approval_id: str = "",
     ) -> dict[str, Any]:
         """Prepare an explicit-consent WhatsApp draft on a connected Android phone."""
         if not isinstance(recipient, str) or not recipient.strip():
@@ -2095,35 +2119,45 @@ class SnowMcpBridge:
         if target_device and str(target_device).strip():
             params["target"] = str(target_device).strip()
             params["device_id"] = str(target_device).strip()
+        if approval_id and str(approval_id).strip():
+            params["approval_id"] = str(approval_id).strip()
         return await self._execute_local_or_ipc("android_whatsapp_send", params)
 
     async def android_notification_reply(
         self,
-        notification_key: str,
-        reply_text: str,
+        notification_key: str = "",
+        reply_text: str = "",
         target_device: str = "",
+        approval_id: str = "",
+        *,
+        key: str = "",
+        text: str = "",
+        device_id: str = "",
     ) -> dict[str, Any]:
         """Reply directly to an active Android notification supporting RemoteInput."""
-        if not isinstance(notification_key, str) or not notification_key.strip():
+        raw_key = notification_key or key
+        raw_reply = reply_text or text
+        raw_target = target_device or device_id
+        if not isinstance(raw_key, str) or not raw_key.strip():
             return {
                 "success": False,
                 "status": "INVALID_ARGUMENT",
                 "error": "'notification_key' must be a non-empty notification key string.",
             }
-        clean_key = notification_key.strip()
+        clean_key = raw_key.strip()
         if len(clean_key) > 512 or any(ord(ch) < 32 for ch in clean_key):
             return {
                 "success": False,
                 "status": "INVALID_ARGUMENT",
                 "error": "'notification_key' contains illegal control characters or exceeds 512 characters.",
             }
-        if not isinstance(reply_text, str) or not reply_text.strip():
+        if not isinstance(raw_reply, str) or not raw_reply.strip():
             return {
                 "success": False,
                 "status": "INVALID_ARGUMENT",
                 "error": "'reply_text' must be a non-empty string.",
             }
-        clean_reply = reply_text.strip()
+        clean_reply = raw_reply.strip()
         if len(clean_reply) > 2000 or "\x00" in clean_reply:
             return {
                 "success": False,
@@ -2136,12 +2170,14 @@ class SnowMcpBridge:
             "text": clean_reply,
             "reply_text": clean_reply,
         }
-        if target_device and str(target_device).strip():
-            params["target"] = str(target_device).strip()
-            params["device_id"] = str(target_device).strip()
+        if raw_target and str(raw_target).strip():
+            params["target"] = str(raw_target).strip()
+            params["device_id"] = str(raw_target).strip()
+        if approval_id and str(approval_id).strip():
+            params["approval_id"] = str(approval_id).strip()
         return await self._execute_local_or_ipc("android_notification_reply", params)
 
-    async def windows_hotkey(self, shortcut: str) -> dict[str, Any]:
+    async def windows_hotkey(self, shortcut: str, approval_id: str = "") -> dict[str, Any]:
         """Trigger an allowlisted Windows keyboard shortcut safely via SendInput."""
         from snow.capabilities.windows.system import ALLOWED_HOTKEYS, normalize_hotkey_shortcut
 
@@ -2158,7 +2194,10 @@ class SnowMcpBridge:
                 "status": "INVALID_HOTKEY",
                 "error": f"Hotkey '{shortcut}' is not in the explicit allowlist: {', '.join(sorted(ALLOWED_HOTKEYS.keys()))}.",
             }
-        return await self._execute_local_or_ipc("windows_hotkey", {"shortcut": norm})
+        params: dict[str, Any] = {"shortcut": norm}
+        if approval_id and str(approval_id).strip():
+            params["approval_id"] = str(approval_id).strip()
+        return await self._execute_local_or_ipc("windows_hotkey", params)
 
     async def windows_brightness_set(self, level: int) -> dict[str, Any]:
         """Set Windows primary display brightness cleanly between 0 and 100."""
@@ -2191,6 +2230,7 @@ class SnowMcpBridge:
         capability: str,
         params: Optional[dict[str, Any]] = None,
         grant_token: str = "",
+        approval_id: str = "",
     ) -> dict[str, Any]:
         """Execute a permitted capability across a federated SNOW network boundary."""
         if not isinstance(target_network_id, str) or not target_network_id.strip():
@@ -2206,16 +2246,16 @@ class SnowMcpBridge:
         if params is not None and not isinstance(params, dict):
             return {"success": False, "status": "INVALID_ARGUMENT", "error": "'params' must be a JSON object if provided."}
 
-        return await self._execute_local_or_ipc(
-            "cross_network_execute",
-            {
-                "target_network_id": target_network_id.strip(),
-                "target_device_id": target_device_id.strip(),
-                "capability": capability.strip(),
-                "params": dict(params) if params else {},
-                "grant_token": str(grant_token or "").strip(),
-            },
-        )
+        exec_payload: dict[str, Any] = {
+            "target_network_id": target_network_id.strip(),
+            "target_device_id": target_device_id.strip(),
+            "capability": capability.strip(),
+            "params": dict(params) if params else {},
+            "grant_token": str(grant_token or "").strip(),
+        }
+        if approval_id and str(approval_id).strip():
+            exec_payload["approval_id"] = str(approval_id).strip()
+        return await self._execute_local_or_ipc("cross_network_execute", exec_payload)
 
     @staticmethod
     def _validate_android_saf_relative_path(raw_path: Any, *, allow_empty: bool = False) -> Optional[str]:
@@ -2347,9 +2387,12 @@ class SnowMcpBridge:
             params["device_id"] = str(device_id).strip()
         return await self._execute_local_or_ipc("device_storage_summary", params)
 
-    async def windows_network_info(self) -> dict[str, Any]:
+    async def windows_network_info(self, device_id: str = "") -> dict[str, Any]:
         """Read secret-redacted Windows LAN IPv4 addresses, link state, and Render Hub reachability."""
-        return await self._execute_local_or_ipc("windows_network_info", {})
+        params: dict[str, Any] = {}
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("windows_network_info", params)
 
     async def android_open_url(self, url: str, device_id: str = "") -> dict[str, Any]:
         """Validate HTTP/HTTPS URL and open directly on the connected Android phone."""
@@ -2381,6 +2424,7 @@ class SnowMcpBridge:
         action: str,
         delay_seconds: int = 5,
         approval_id: str = "",
+        device_id: str = "",
     ) -> dict[str, Any]:
         """Execute an owner-approved Windows power control action (sleep|hibernate|restart|shutdown)."""
         clean_act = str(action or "").strip().lower()
@@ -2407,6 +2451,8 @@ class SnowMcpBridge:
         params: dict[str, Any] = {"action": clean_act, "delay_seconds": bounded_delay}
         if approval_id and str(approval_id).strip():
             params["approval_id"] = str(approval_id).strip()
+        if device_id and str(device_id).strip():
+            params["device_id"] = str(device_id).strip()
         return await self._execute_local_or_ipc("windows_power_action", params)
 
     # =========================================================================
@@ -2515,6 +2561,7 @@ class SnowMcpBridge:
         is_pinned: bool = False,
         limit: int = 15,
         approval_id: str = "",
+        device_id: str = "",
     ) -> dict[str, Any]:
         """Search, pin/unpin, or owner-approved broadcast shared clipboard ring buffer items."""
         payload: dict[str, Any] = {
@@ -2533,4 +2580,86 @@ class SnowMcpBridge:
             payload["content_type"] = str(content_type).strip().lower()
         if approval_id and str(approval_id).strip():
             payload["approval_id"] = str(approval_id).strip()
+        if device_id and str(device_id).strip():
+            payload["device_id"] = str(device_id).strip()
         return await self._execute_local_or_ipc("clipboard_search", payload)
+
+    async def android_notify(
+        self,
+        title: str,
+        message: str,
+        url: str = "",
+        device_id: str = "",
+    ) -> dict[str, Any]:
+        """Post a clean notification banner on the target Android device."""
+        clean_title = str(title or "").strip() if isinstance(title, str) else ""
+        clean_msg = str(message or "").strip() if isinstance(message, str) else ""
+        if not clean_title or not clean_msg or "\x00" in clean_title or "\x00" in clean_msg:
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "Non-empty 'title' and 'message' without NUL bytes are required.",
+            }
+        params: dict[str, Any] = {"title": clean_title, "message": clean_msg}
+        clean_url = str(url or "").strip() if isinstance(url, str) else ""
+        if clean_url:
+            import urllib.parse as _urlparse
+            p = _urlparse.urlparse(clean_url)
+            if p.scheme.lower() not in ("http", "https") or not p.netloc or any(c in clean_url for c in ("\r", "\n", "\0")) or any(c.isspace() for c in clean_url):
+                return {
+                    "success": False,
+                    "status": "INVALID_URL_SCHEME",
+                    "error": "Only http:// and https:// URLs with a valid host are permitted.",
+                }
+            params["url"] = clean_url
+        if device_id and str(device_id).strip():
+            params["target"] = str(device_id).strip()
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("android_notify", params)
+
+    async def android_device_controls(
+        self,
+        action: str = "status",
+        stream: str = "media",
+        level: Optional[int] = None,
+        ringer_mode: str = "",
+        enabled: Optional[bool] = None,
+        duration_seconds: int = 5,
+        approval_id: str = "",
+        device_id: str = "",
+    ) -> dict[str, Any]:
+        """Inspect or control Android volume streams, ringer mode, DND, or wake alert."""
+        act = str(action or "status").strip().lower()
+        if act not in ("status", "set_volume", "set_ringer_mode", "set_dnd", "wake_alert"):
+            return {
+                "success": False,
+                "status": "INVALID_ARGUMENT",
+                "error": "action must be status, set_volume, set_ringer_mode, set_dnd, or wake_alert.",
+            }
+        params: dict[str, Any] = {"action": act}
+        if act == "set_volume":
+            if level is None or isinstance(level, bool) or not isinstance(level, int) or level < 0 or level > 100:
+                return {"success": False, "status": "INVALID_ARGUMENT", "error": "'level' must be integer 0..100."}
+            clean_stream = str(stream or "media").strip().lower()
+            if clean_stream not in ("media", "ring", "alarm"):
+                return {"success": False, "status": "INVALID_ARGUMENT", "error": "'stream' must be media, ring, or alarm."}
+            params["stream"] = clean_stream
+            params["level"] = int(level)
+        elif act == "set_ringer_mode":
+            clean_mode = str(ringer_mode or "").strip().lower()
+            if clean_mode not in ("normal", "vibrate", "silent"):
+                return {"success": False, "status": "INVALID_ARGUMENT", "error": "'ringer_mode' must be normal, vibrate, or silent."}
+            params["ringer_mode"] = clean_mode
+        elif act == "set_dnd":
+            if not isinstance(enabled, bool):
+                return {"success": False, "status": "INVALID_ARGUMENT", "error": "'enabled' must be a strict bool."}
+            params["enabled"] = enabled
+        elif act == "wake_alert":
+            dur = 5 if isinstance(duration_seconds, bool) else int(duration_seconds or 5)
+            params["duration_seconds"] = max(1, min(15, dur))
+        if approval_id and str(approval_id).strip():
+            params["approval_id"] = str(approval_id).strip()
+        if device_id and str(device_id).strip():
+            params["target"] = str(device_id).strip()
+            params["device_id"] = str(device_id).strip()
+        return await self._execute_local_or_ipc("android_device_controls", params)

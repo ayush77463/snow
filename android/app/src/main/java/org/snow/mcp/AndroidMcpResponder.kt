@@ -78,7 +78,8 @@ class AndroidMcpResponder(
     private val onToolApprovalNotification: ((PendingToolApprovalSnapshot) -> Unit)? = null,
     private val onToolApprovalCancelled: ((String) -> Unit)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val localClipboardBufferHandler: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
+    private val localClipboardBufferHandler: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null,
+    private val localFileTransferHandler: (suspend (params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
 ) {
     companion object {
         private const val TAG = "AndroidMcpResponder"
@@ -425,7 +426,7 @@ class AndroidMcpResponder(
             .put(
                 "capabilities",
                 JSONObject()
-                    .put("tools", JSONObject().put("listChanged", false))
+                    .put("tools", JSONObject().put("listChanged", true))
                     .put("resources", JSONObject().put("listChanged", false))
             )
             .put(
@@ -624,12 +625,108 @@ class AndroidMcpResponder(
                     return toolErrorResult(rpcId, "PERMISSION_DENIED", "OAuth scope 'snow:write' is required for clipboard_search '$act'.")
                 }
             }
+            "snow_android_notification_reply" -> {
+                val replyKey = (argsMap["key"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: (argsMap["notification_key"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: ""
+                val replyTxt = (argsMap["text"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: (argsMap["reply_text"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: ""
+                if (replyKey.isEmpty() || replyTxt.isEmpty()) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(rpcId, "INVALID_PAYLOAD", "Both notification 'key'/'notification_key' and 'text'/'reply_text' are required.")
+                }
+                argsMap["key"] = replyKey
+                argsMap["text"] = replyTxt
+            }
+            "snow_system_volume_set" -> {
+                val lvl = (argsMap["level"] as? Number)?.toInt()
+                if (lvl == null || lvl !in 0..100) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(rpcId, "INVALID_PAYLOAD", "Volume 'level' must be an integer between 0 and 100.")
+                }
+            }
+            "snow_android_notify" -> {
+                val title = (argsMap["title"] as? String)?.trim().orEmpty()
+                val msg = (argsMap["message"] as? String)?.trim().orEmpty()
+                if (title.isEmpty() || msg.isEmpty()) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(rpcId, "INVALID_PAYLOAD", "Both 'title' and 'message' are required for snow_android_notify.")
+                }
+                val rawUrl = (argsMap["url"] as? String)?.trim().orEmpty()
+                if (rawUrl.isNotEmpty()) {
+                    val validUrl = validateHttpOrHttpsUrl(rawUrl)
+                        ?: run {
+                            recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_URL")
+                            return toolErrorResult(rpcId, "INVALID_URL", "Optional 'url' must use http:// or https:// with a valid host.")
+                        }
+                    argsMap["url"] = validUrl
+                }
+            }
+            "snow_android_device_controls" -> {
+                val act = ((argsMap["action"] as? String) ?: "status").trim().lowercase(Locale.ROOT)
+                if (act !in setOf("status", "set_volume", "set_ringer_mode", "set_dnd", "wake_alert")) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(rpcId, "INVALID_PAYLOAD", "action must be status, set_volume, set_ringer_mode, set_dnd, or wake_alert.")
+                }
+                argsMap["action"] = act
+                if (act != "status" && "snow:write" !in authRes.scopes && "snow:execute" !in authRes.scopes) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INSUFFICIENT_SCOPE")
+                    return toolErrorResult(rpcId, "PERMISSION_DENIED", "OAuth scope 'snow:write' or 'snow:execute' is required for device control '$act'.")
+                }
+                if (act == "set_volume") {
+                    val lvl = (argsMap["level"] as? Number)?.toInt()
+                    val strm = ((argsMap["stream"] as? String) ?: "media").trim().lowercase(Locale.ROOT)
+                    if (lvl == null || lvl !in 0..100) {
+                        recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                        return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'level' must be integer 0..100.")
+                    }
+                    if (strm !in setOf("media", "music", "ring", "alarm", "notification")) {
+                        recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                        return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'stream' must be media, ring, alarm, or notification.")
+                    }
+                } else if (act == "set_ringer_mode") {
+                    val mode = ((argsMap["ringer_mode"] as? String) ?: (argsMap["mode"] as? String) ?: "")
+                        .trim().lowercase(Locale.ROOT)
+                    if (mode !in setOf("normal", "vibrate", "silent")) {
+                        recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                        return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'ringer_mode' must be normal, vibrate, or silent.")
+                    }
+                    argsMap["ringer_mode"] = mode
+                } else if (act == "set_dnd") {
+                    if (argsMap["enabled"] !is Boolean) {
+                        recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                        return toolErrorResult(rpcId, "INVALID_PAYLOAD", "Boolean 'enabled' is required for set_dnd.")
+                    }
+                }
+            }
+            "snow_workflow_run" -> {
+                if (argsMap["params"] == null && argsMap["arguments"] is Map<*, *>) {
+                    argsMap["params"] = argsMap["arguments"]
+                }
+                argsMap["action"] = "run"
+                val wfId = (argsMap["workflow_id"] as? String)?.trim().orEmpty()
+                val runId = (argsMap["run_id"] as? String)?.trim().orEmpty()
+                if (wfId.isEmpty() && runId.isEmpty()) {
+                    recordAudit(authRes.clientId!!, toolName, localDeviceIdProvider(), "INVALID_PAYLOAD")
+                    return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'workflow_id' or 'run_id' is required for snow_workflow_run.")
+                }
+            }
         }
 
         // Resolve target cleanly (never silently fall back to another device)
         val requestedTarget = (argsMap["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             ?: (argsMap["target_device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: (argsMap["target_device"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
+        if (toolName == "snow_list_devices") {
+            return executeListDevices(rpcId, authRes)
+        }
+        if (toolName == "snow_mesh_topology") {
+            val topo = buildRedactedTopologyJson()
+            recordAudit(authRes.clientId!!, "snow_mesh_topology", localDeviceIdProvider(), "SUCCESS")
+            return toolSuccessResult(rpcId, topo)
+        }
         if (toolName == "snow_device_storage_summary") {
             return executeDeviceStorageSummary(rpcId, spec, requestedTarget, argsMap, authRes)
         }
@@ -639,45 +736,44 @@ class AndroidMcpResponder(
         if (toolName == "snow_smart_files" && (argsMap["action"] as? String) == "search_all_devices") {
             return executeSmartFilesSearchAllDevices(rpcId, spec, requestedTarget, argsMap, authRes)
         }
-        if (toolName == "snow_workflow_manage") {
-            return executeWorkflowManage(rpcId, spec, requestedTarget, argsMap, authRes)
+        if (toolName == "snow_workflow_manage" || toolName == "snow_workflow_run") {
+            val routeTarget = (argsMap["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: (argsMap["target_device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            return executeWorkflowManage(rpcId, spec, routeTarget, argsMap, authRes)
+        }
+        if (toolName == "snow_transfer_file") {
+            return executeTransferFile(rpcId, spec, requestedTarget, argsMap, authRes)
+        }
+        if (toolName == "snow_sync_clipboard") {
+            return executeSyncClipboard(rpcId, spec, requestedTarget, argsMap, authRes)
         }
 
         val platformArg = (argsMap["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val localId = localDeviceIdProvider().trim()
         val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        fun isExplicitLocalTarget(candidate: String?): Boolean = candidate != null && (
+            candidate.equals(localId, ignoreCase = true) ||
+                candidate.equals(localSnow, ignoreCase = true)
+            )
         val isTargetingLocal = when {
             spec.targetKind == "windows" -> false
-            toolName in setOf("snow_media_control", "snow_web_open", "snow_youtube_play") -> {
+            toolName in setOf("snow_media_control", "snow_web_open", "snow_youtube_play", "snow_system_volume_set", "snow_share_link") -> {
                 when (platformArg) {
                     "windows", "desktop", "pc" -> false
-                    "android", "phone" -> requestedTarget == null ||
-                        requestedTarget.equals(localId, ignoreCase = true) ||
-                        requestedTarget.equals(localSnow, ignoreCase = true)
-                    else -> requestedTarget != null && (
-                        requestedTarget.equals(localId, ignoreCase = true) ||
-                            requestedTarget.equals(localSnow, ignoreCase = true)
-                        )
+                    "android", "phone" -> requestedTarget == null || isExplicitLocalTarget(requestedTarget)
+                    else -> requestedTarget == null || isExplicitLocalTarget(requestedTarget)
                 }
             }
             toolName.startsWith("snow_clipboard_buffer_") || toolName == "snow_clipboard_search" -> {
-                val explicitLocal = requestedTarget != null && (
-                    requestedTarget.equals(localId, ignoreCase = true) ||
-                        requestedTarget.equals(localSnow, ignoreCase = true)
-                    )
+                val explicitLocal = isExplicitLocalTarget(requestedTarget)
                 val hasWindowsPeer = peerDirectoryProvider().any { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
                 explicitLocal || (!hasWindowsPeer && requestedTarget == null)
             }
             toolName == "snow_smart_files" -> {
-                requestedTarget != null && (
-                    requestedTarget.equals(localId, ignoreCase = true) ||
-                        requestedTarget.equals(localSnow, ignoreCase = true)
-                    )
+                requestedTarget == null || isExplicitLocalTarget(requestedTarget)
             }
             else -> {
-                requestedTarget == null ||
-                    requestedTarget.equals(localId, ignoreCase = true) ||
-                    requestedTarget.equals(localSnow, ignoreCase = true)
+                requestedTarget == null || isExplicitLocalTarget(requestedTarget)
             }
         }
 
@@ -701,7 +797,8 @@ class AndroidMcpResponder(
             (spec.name == "snow_windows_hotkey" &&
                 (rawArgs["shortcut"] as? String)?.trim()?.lowercase(Locale.ROOT) == "alt+f4") ||
             (spec.name == "snow_smart_files" && subAction in setOf("organize_apply", "unzip")) ||
-            (spec.name == "snow_clipboard_search" && subAction == "broadcast")
+            (spec.name == "snow_clipboard_search" && subAction == "broadcast") ||
+            (spec.name == "snow_android_device_controls" && subAction in setOf("set_dnd", "set_ringer_mode"))
         if (!dynamicRequiresApproval) return null
 
         val sanitizedParams = LinkedHashMap<String, Any?>()
@@ -863,9 +960,25 @@ class AndroidMcpResponder(
                     (it.snowId.isNotBlank() && it.snowId.equals(requestedTarget, ignoreCase = true))
             }
         } else {
-            // Explicit Windows tool without device_id: resolve strictly if exactly one Windows PC peer exists in network
             val winPeers = peers.filter { it.deviceType.equals("windows", ignoreCase = true) }
-            if (winPeers.size == 1) winPeers.first() else null
+            val onlineWinPeers = winPeers.filter { it.isOnline }
+            if (onlineWinPeers.size >= 2) {
+                val candidates = onlineWinPeers.map { p ->
+                    mapOf(
+                        "device_id" to p.deviceId,
+                        "snow_id" to p.snowId,
+                        "device_name" to p.deviceName
+                    )
+                }
+                recordAudit(authRes.clientId!!, spec.name, "ambiguous", "AMBIGUOUS_TARGET")
+                return toolErrorResult(
+                    rpcId = rpcId,
+                    status = "AMBIGUOUS_TARGET",
+                    error = "Multiple online Windows PCs (${onlineWinPeers.size}) connected. Specify 'device_id' (or SNOW ID) to select a target.",
+                    extraData = mapOf("candidates" to candidates)
+                )
+            }
+            onlineWinPeers.singleOrNull() ?: winPeers.singleOrNull()
         }
 
         if (resolvedPeer == null) {
@@ -1133,10 +1246,11 @@ class AndroidMcpResponder(
 
         if (localCapabilityDispatcher.isActionAllowedByProfile("android_file_search")) {
             val localRes = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                val searchArgs = mapOf("query" to query, "limit" to limit, "max_results" to limit)
                 if (localActionExecutor != null) {
-                    localActionExecutor.invoke("android_file_search", mapOf("query" to query, "limit" to limit))
+                    localActionExecutor.invoke("android_file_search", searchArgs)
                 } else {
-                    localCapabilityDispatcher.dispatch("android_file_search", mapOf("query" to query, "limit" to limit))
+                    localCapabilityDispatcher.dispatch("android_file_search", searchArgs)
                 }
             }
             val matchesAny = localRes?.first?.get("matches") as? List<*> ?: localRes?.first?.get("files") as? List<*>
@@ -1160,7 +1274,7 @@ class AndroidMcpResponder(
                 searchedDevices.put(peer.deviceId)
                 val peerAction = if (peer.deviceType.equals("windows", ignoreCase = true)) "windows_file_search" else "android_file_search"
                 val (pResp, pErr) = withTimeoutOrNull(6_000L) {
-                    forwarder.invoke(peer.deviceId, peerAction, mapOf("query" to query, "limit" to limit), authRes.clientId!!)
+                    forwarder.invoke(peer.deviceId, peerAction, mapOf("query" to query, "limit" to limit, "max_results" to limit), authRes.clientId!!)
                 } ?: (null to "timeout")
                 val dataMap = (pResp?.get("data") as? Map<*, *>) ?: pResp
                 val found = (dataMap?.get("matches") as? List<*>) ?: (dataMap?.get("files") as? List<*>) ?: emptyList<Any?>()
@@ -1200,6 +1314,266 @@ class AndroidMcpResponder(
         )
     }
 
+    private fun executeListDevices(
+        rpcId: Any?,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val localId = localDeviceIdProvider().trim()
+        val arr = JSONArray().put(
+            JSONObject()
+                .put("device_id", localId)
+                .put("snow_id", localSnowIdProvider())
+                .put("device_name", localDeviceNameProvider())
+                .put("device_type", "android")
+                .put("network_id", localNetworkIdProvider() ?: JSONObject.NULL)
+                .put("is_online", true)
+                .put("transport", "local")
+                .put("is_self", true)
+        )
+        for (p in peerDirectoryProvider()) {
+            arr.put(
+                JSONObject()
+                    .put("device_id", p.deviceId)
+                    .put("snow_id", p.snowId)
+                    .put("device_name", p.deviceName)
+                    .put("device_type", p.deviceType)
+                    .put("network_id", p.networkId)
+                    .put("is_online", p.isOnline)
+                    .put("transport", p.transport)
+                    .put("is_federated", p.isFederated)
+                    .put("is_self", false)
+            )
+        }
+        recordAudit(authRes.clientId!!, "snow_list_devices", localId, "SUCCESS")
+        return toolSuccessResult(
+            rpcId,
+            JSONObject()
+                .put("status", "success")
+                .put("success", true)
+                .put("count", arr.length())
+                .put("devices", arr)
+        )
+    }
+
+    private suspend fun executeSyncClipboard(
+        rpcId: Any?,
+        spec: ToolSpec,
+        requestedTarget: String?,
+        argsMap: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val localId = localDeviceIdProvider().trim()
+        if (!localCapabilityDispatcher.isActionAllowedByProfile("sync_clipboard")) {
+            recordAudit(authRes.clientId!!, spec.name, localId, "PERMISSION_DENIED")
+            return toolErrorResult(
+                rpcId = rpcId,
+                status = "PERMISSION_DENIED",
+                error = "Clipboard sync is blocked by active Android permission profile '${localCapabilityDispatcher.activePermissionProfile}'."
+            )
+        }
+        val cbHandler = localClipboardBufferHandler
+        if (cbHandler != null) {
+            val (cbMap, cbErr) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                cbHandler.invoke("sync_clipboard", argsMap)
+            } ?: (null to "TIMEOUT: Clipboard sync timed out.")
+            if (cbErr != null || cbMap == null) {
+                val errStatus = cbErr?.substringBefore(':')?.trim()?.takeIf { it.matches(Regex("^[A-Z0-9_]{3,40}$")) } ?: "ERROR"
+                recordAudit(authRes.clientId!!, spec.name, localId, errStatus)
+                return toolErrorResult(rpcId, errStatus, cbErr ?: "Clipboard sync failed.")
+            }
+            recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
+            return toolSuccessResult(rpcId, mapToJsonObject(cbMap))
+        }
+
+        // Standalone fallback without repository ring buffer (used in isolated responder tests)
+        var text = (argsMap["text"] as? String)?.takeIf { it.isNotBlank() }
+        if (text == null && requestedTarget != null &&
+            !requestedTarget.equals(localId, ignoreCase = true) &&
+            !requestedTarget.equals(localSnowIdProvider(), ignoreCase = true)
+        ) {
+            val peer = peerDirectoryProvider().firstOrNull {
+                it.deviceId.equals(requestedTarget, ignoreCase = true) ||
+                    (it.snowId.isNotBlank() && it.snowId.equals(requestedTarget, ignoreCase = true))
+            } ?: return toolErrorResult(rpcId, "DEVICE_NOT_FOUND", "Target peer '$requestedTarget' not found.")
+            if (!peer.isOnline) return toolErrorResult(rpcId, "DEVICE_OFFLINE", "Target peer '${peer.deviceId}' is offline.")
+            val pullAction = if (peer.deviceType.equals("windows", true)) "windows_clipboard_get" else "clipboard_pull"
+            val forwarder = peerActionForwarder ?: return toolErrorResult(rpcId, "ROUTING_UNAVAILABLE", "Peer transport forwarder unavailable.")
+            val (pResp, pErr) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                forwarder.invoke(peer.deviceId, pullAction, emptyMap(), authRes.clientId!!)
+            } ?: (null to "timeout")
+            if (pErr != null || pResp == null) {
+                return toolErrorResult(rpcId, "PEER_EXECUTION_FAILED", pErr ?: "Failed pulling peer clipboard.")
+            }
+            text = (pResp["text"] as? String) ?: (pResp["clipboard_text"] as? String)
+        }
+        if (text == null) {
+            val pulled = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                if (localActionExecutor != null) {
+                    localActionExecutor.invoke("clipboard_pull", emptyMap())
+                } else {
+                    localCapabilityDispatcher.dispatch("clipboard_pull", emptyMap())
+                }
+            }
+            text = (pulled?.first?.get("text") as? String)?.takeIf { it.isNotBlank() }
+        }
+        if (text.isNullOrBlank()) {
+            recordAudit(authRes.clientId!!, spec.name, localId, "INVALID_PAYLOAD")
+            return toolErrorResult(rpcId, "INVALID_PAYLOAD", "Provide 'text' or ensure clipboard has text to synchronize.")
+        }
+
+        val pushRes = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+            val payload = mapOf("text" to text)
+            if (localActionExecutor != null) {
+                localActionExecutor.invoke("clipboard_push", payload)
+            } else {
+                localCapabilityDispatcher.dispatch("clipboard_push", payload)
+            }
+        }
+        if (pushRes?.second != null) {
+            val err = pushRes.second!!
+            recordAudit(authRes.clientId!!, spec.name, localId, err.code)
+            return toolErrorResult(rpcId, err.code, err.message)
+        }
+
+        var syncedPeers = 0
+        val forwarder = peerActionForwarder
+        if (forwarder != null) {
+            val peers = peerDirectoryProvider().filter { p ->
+                p.isOnline && !p.isFederated &&
+                    (requestedTarget == null ||
+                        requestedTarget.equals(localId, ignoreCase = true) ||
+                        p.deviceId.equals(requestedTarget, ignoreCase = true) ||
+                        (p.snowId.isNotBlank() && p.snowId.equals(requestedTarget, ignoreCase = true)))
+            }
+            for (peer in peers) {
+                val peerAction = if (peer.deviceType.equals("windows", ignoreCase = true)) "windows_clipboard_set" else "clipboard_push"
+                val (_, pErr) = withTimeoutOrNull(8_000L) {
+                    forwarder.invoke(peer.deviceId, peerAction, mapOf("text" to text), authRes.clientId!!)
+                } ?: (null to "timeout")
+                if (pErr == null) syncedPeers++
+            }
+        }
+        recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
+        return toolSuccessResult(
+            rpcId,
+            JSONObject()
+                .put("status", "success")
+                .put("success", true)
+                .put("action", "sync_clipboard")
+                .put("text_length", text.length)
+                .put("synced_peers", syncedPeers)
+                .put("storage_mode", if (syncedPeers > 0) "mesh_broadcast" else "standalone_local")
+        )
+    }
+
+    private suspend fun executeTransferFile(
+        rpcId: Any?,
+        spec: ToolSpec,
+        requestedTarget: String?,
+        argsMap: MutableMap<String, Any?>,
+        authRes: TokenValidationResult
+    ): McpHttpResponse {
+        val localId = localDeviceIdProvider().trim()
+        if (!localCapabilityDispatcher.isActionAllowedByProfile("transfer_file")) {
+            recordAudit(authRes.clientId!!, spec.name, localId, "PERMISSION_DENIED")
+            return toolErrorResult(
+                rpcId = rpcId,
+                status = "PERMISSION_DENIED",
+                error = "File transfer is blocked by active Android permission profile '${localCapabilityDispatcher.activePermissionProfile}'."
+            )
+        }
+        val rawPath = ((argsMap["source_path"] as? String)
+            ?: (argsMap["path"] as? String)
+            ?: (argsMap["file_path"] as? String))?.trim().orEmpty()
+        if (rawPath.isEmpty()) {
+            recordAudit(authRes.clientId!!, spec.name, localId, "INVALID_PAYLOAD")
+            return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'source_path' (or 'path') is required for snow_transfer_file.")
+        }
+
+        checkOwnerApprovalGate(
+            rpcId = rpcId,
+            spec = spec,
+            targetDeviceId = requestedTarget ?: localId,
+            targetDisplayId = requestedTarget ?: localSnowIdProvider(),
+            rawArgs = argsMap,
+            authRes = authRes
+        )?.let { return it }
+
+        val customTransfer = localFileTransferHandler
+        if (customTransfer != null) {
+            val (resMap, errStr) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                customTransfer.invoke(argsMap)
+            } ?: (null to "TIMEOUT: File transfer timed out.")
+            if (errStr != null || resMap == null) {
+                val errStatus = errStr?.substringBefore(':')?.trim()?.takeIf { it.matches(Regex("^[A-Z0-9_]{3,40}$")) } ?: "TRANSFER_FAILED"
+                recordAudit(authRes.clientId!!, spec.name, requestedTarget ?: localId, errStatus)
+                return toolErrorResult(rpcId, errStatus, errStr ?: "File transfer failed.")
+            }
+            recordAudit(authRes.clientId!!, spec.name, requestedTarget ?: localId, "SUCCESS")
+            return toolSuccessResult(rpcId, mapToJsonObject(resMap))
+        }
+
+        // Standalone fallback (SAF verification + peer forward)
+        val rawDir = ((argsMap["direction"] as? String) ?: "send").trim().lowercase(Locale.ROOT)
+        val isReceive = rawDir in setOf("receive", "from_device", "pull", "download")
+        val fh = localCapabilityDispatcher.fileHandler
+        val peers = peerDirectoryProvider()
+        val peer = if (requestedTarget != null) {
+            peers.firstOrNull {
+                it.deviceId.equals(requestedTarget, ignoreCase = true) ||
+                    (it.snowId.isNotBlank() && it.snowId.equals(requestedTarget, ignoreCase = true))
+            }
+        } else {
+            peers.firstOrNull { it.isOnline }
+        }
+        if (peer == null) {
+            recordAudit(authRes.clientId!!, spec.name, requestedTarget ?: localId, "DEVICE_NOT_FOUND")
+            return toolErrorResult(rpcId, "DEVICE_NOT_FOUND", "Target peer '${requestedTarget ?: "online_peer"}' not found.")
+        }
+        if (!peer.isOnline) {
+            recordAudit(authRes.clientId!!, spec.name, peer.deviceId, "DEVICE_OFFLINE")
+            return toolErrorResult(rpcId, "DEVICE_OFFLINE", "Target peer '${peer.deviceId}' is offline.")
+        }
+        if (!isReceive) {
+            val (segs, pathErr) = fh.validateRelativeSafSegments(rawPath, allowEmpty = false)
+            if (pathErr != null || segs == null || segs.isEmpty()) {
+                return toolErrorResult(rpcId, pathErr?.get("status")?.toString() ?: "INVALID_PATH", pathErr?.get("error")?.toString() ?: "Invalid relative SAF path.")
+            }
+            val (root, safErr) = fh.resolveSafRootForM44(requireWrite = false)
+            if (safErr != null || root == null) {
+                return toolErrorResult(rpcId, safErr?.get("status")?.toString() ?: "SAF_FOLDER_NOT_CONFIGURED", safErr?.get("error")?.toString() ?: "Transfer Folder not configured.")
+            }
+            var cur: org.snow.capabilities.AndroidFileHandler.SafNode = root
+            for (s in segs) {
+                val next = cur.findChild(s)
+                    ?: return toolErrorResult(rpcId, "FILE_NOT_FOUND", "File '$rawPath' not found in Android Transfer Folder.")
+                cur = next
+            }
+            if (!cur.isFile) {
+                return toolErrorResult(rpcId, "INVALID_PAYLOAD", "'$rawPath' is a directory, not a file.")
+            }
+        }
+        val forwarder = peerActionForwarder ?: return toolErrorResult(rpcId, "ROUTING_UNAVAILABLE", "Peer transport forwarder is unavailable.")
+        val peerAction = if (isReceive) {
+            if (peer.deviceType.equals("windows", true)) "android_file_send" else "file_receive_request"
+        } else {
+            "file_send_request"
+        }
+        val forwardPayload = LinkedHashMap<String, Any?>(argsMap).apply {
+            put("source_path", rawPath)
+            put("file_name", rawPath.substringAfterLast('/'))
+        }
+        val (pResp, pErr) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+            forwarder.invoke(peer.deviceId, peerAction, forwardPayload, authRes.clientId!!)
+        } ?: (null to "timeout")
+        if (pErr != null || pResp == null) {
+            recordAudit(authRes.clientId!!, spec.name, peer.deviceId, "TRANSFER_FAILED")
+            return toolErrorResult(rpcId, "TRANSFER_FAILED", pErr ?: "Peer transfer failed.")
+        }
+        recordAudit(authRes.clientId!!, spec.name, peer.deviceId, "SUCCESS")
+        return toolSuccessResult(rpcId, mapToJsonObject(pResp + mapOf("direction" to if (isReceive) "receive" else "send", "target_device_id" to peer.deviceId)))
+    }
+
     private suspend fun executeWorkflowManage(
         rpcId: Any?,
         spec: ToolSpec,
@@ -1207,36 +1581,162 @@ class AndroidMcpResponder(
         argsMap: MutableMap<String, Any?>,
         authRes: TokenValidationResult
     ): McpHttpResponse {
-        val onlineWin = peerDirectoryProvider().firstOrNull { it.isOnline && it.deviceType.equals("windows", ignoreCase = true) }
         val localId = localDeviceIdProvider().trim()
         val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
         val explicitRemote = requestedTarget != null &&
             !requestedTarget.equals(localId, ignoreCase = true) &&
             !requestedTarget.equals(localSnow, ignoreCase = true)
-        if (explicitRemote || (requestedTarget == null && onlineWin != null)) {
-            return executeRemotePeerTool(rpcId, spec, requestedTarget ?: onlineWin?.deviceId, argsMap, authRes)
+        if (explicitRemote) {
+            return executeRemotePeerTool(rpcId, spec, requestedTarget, argsMap, authRes)
         }
-        val act = (argsMap["action"] as? String) ?: "list"
-        if (act == "list") {
-            recordAudit(authRes.clientId!!, spec.name, localId, "SUCCESS")
-            return toolSuccessResult(
-                rpcId,
-                JSONObject()
-                    .put("status", "success")
-                    .put("success", true)
-                    .put("action", "list")
-                    .put("presets", JSONArray())
-                    .put("custom_workflows", JSONArray())
-                    .put("count", 0)
-                    .put("note", "Windows Core workflow engine is offline; connect a Windows PC peer to manage persistent workflows.")
+        if (!localCapabilityDispatcher.isActionAllowedByProfile("workflow_manage")) {
+            recordAudit(authRes.clientId!!, spec.name, localId, "PERMISSION_DENIED")
+            return toolErrorResult(
+                rpcId = rpcId,
+                status = "PERMISSION_DENIED",
+                error = "Workflow engine is blocked by active Android permission profile '${localCapabilityDispatcher.activePermissionProfile}'."
             )
         }
-        recordAudit(authRes.clientId!!, spec.name, localId, "DEVICE_OFFLINE")
-        return toolErrorResult(
-            rpcId = rpcId,
-            status = "DEVICE_OFFLINE",
-            error = "No online Windows PC peer is available to run persistent workflow_manage '$act'."
-        )
+
+        val engine = localCapabilityDispatcher.workflowEngine
+        val act = ((argsMap["action"] as? String) ?: "list").trim().lowercase(Locale.ROOT)
+        val resMap: Map<String, Any?> = when (act) {
+            "list" -> engine.listWorkflows()
+            "create" -> engine.createOrUpdateWorkflow(argsMap, isUpdate = false)
+            "update" -> engine.createOrUpdateWorkflow(argsMap, isUpdate = true)
+            "delete" -> engine.deleteWorkflow((argsMap["workflow_id"] as? String).orEmpty())
+            "status" -> engine.getStatus(
+                runId = argsMap["run_id"] as? String,
+                workflowId = argsMap["workflow_id"] as? String,
+                limit = (argsMap["limit"] as? Number)?.toInt() ?: 20
+            )
+            "cancel" -> engine.cancelRun((argsMap["run_id"] as? String).orEmpty())
+            "run" -> {
+                val suppliedApproval = (argsMap["approval_id"] as? String)?.trim().orEmpty()
+                var consumedApprovalForThisCall = false
+                engine.runWorkflow(
+                    params = argsMap,
+                    approvalGate = { _, stepAction, _, stepTarget ->
+                        val now = clockMs()
+                        val validSupplied = if (suppliedApproval.isNotEmpty() && !consumedApprovalForThisCall) {
+                            val rec = approvals[suppliedApproval]
+                            if (rec != null) {
+                                synchronized(rec) {
+                                    val ok = rec.approved && !rec.rejected && !rec.consumed &&
+                                        now <= rec.expiresAtMs &&
+                                        rec.clientId == authRes.clientId &&
+                                        rec.action == "workflow_step"
+                                    if (ok) {
+                                        rec.consumed = true
+                                        consumedApprovalForThisCall = true
+                                    }
+                                    ok
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        if (validSupplied) {
+                            null
+                        } else {
+                            val reqId = "mcp_appr_" + AndroidOAuthManager.randomToken(12)
+                            val rec = PendingApprovalRecord(
+                                requestId = reqId,
+                                clientId = authRes.clientId!!,
+                                clientName = authRes.clientName ?: "AI Client",
+                                toolName = spec.name,
+                                action = "workflow_step",
+                                targetDeviceId = stepTarget ?: localSnow,
+                                riskLevel = "HIGH",
+                                reason = "${authRes.clientName ?: "AI Client"} requested workflow step '$stepAction'.",
+                                paramsHash = "",
+                                sanitizedSummary = mapOf("step_action" to stepAction, "workflow_id" to (argsMap["workflow_id"] ?: "")),
+                                createdAtMs = now,
+                                expiresAtMs = now + APPROVAL_TTL_MS
+                            )
+                            approvals[reqId] = rec
+                            val snap = rec.toSnapshot()
+                            onPendingToolApprovalsChanged?.invoke(listPendingToolApprovals())
+                            onToolApprovalNotification?.invoke(snap)
+                            reqId
+                        }
+                    },
+                    stepExecutor = { stepAction, stepParams, stepTarget ->
+                        executeWorkflowStep(stepAction, stepParams, stepTarget, authRes)
+                    }
+                )
+            }
+            else -> mapOf("status" to "INVALID_PAYLOAD", "error" to "Unsupported workflow_manage action '$act'.")
+        }
+
+        val statusStr = (resMap["status"] as? String) ?: "ERROR"
+        val isSuccess = resMap["success"] == true || statusStr.equals("success", ignoreCase = true)
+        recordAudit(authRes.clientId!!, spec.name, localId, if (isSuccess) "SUCCESS" else statusStr)
+        return if (isSuccess) {
+            toolSuccessResult(rpcId, mapToJsonObject(resMap))
+        } else {
+            toolErrorResult(
+                rpcId = rpcId,
+                status = statusStr,
+                error = (resMap["error"] ?: "Workflow '$act' failed.").toString(),
+                extraData = resMap
+            )
+        }
+    }
+
+    private suspend fun executeWorkflowStep(
+        stepAction: String,
+        stepParams: Map<String, Any?>,
+        stepTarget: String?,
+        authRes: TokenValidationResult
+    ): Pair<Map<String, Any?>?, String?> {
+        val localId = localDeviceIdProvider().trim()
+        val localSnow = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        val normAction = stepAction.trim().lowercase(Locale.ROOT)
+        val isRemote = !stepTarget.isNullOrBlank() &&
+            !stepTarget.equals(localId, ignoreCase = true) &&
+            !stepTarget.equals(localSnow, ignoreCase = true) &&
+            !stepTarget.equals("local", ignoreCase = true)
+
+        if (isRemote) {
+            val peer = peerDirectoryProvider().firstOrNull {
+                it.deviceId.equals(stepTarget, ignoreCase = true) ||
+                    (it.snowId.isNotBlank() && it.snowId.equals(stepTarget, ignoreCase = true))
+            } ?: return null to "DEVICE_NOT_FOUND: Workflow step target '$stepTarget' is not paired."
+            if (!peer.isOnline) return null to "DEVICE_OFFLINE: Target '${peer.deviceId}' is offline."
+            val localNet = localNetworkIdProvider()?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            val peerNet = peer.networkId.trim().uppercase(Locale.ROOT)
+            if ((peer.isFederated || (localNet.isNotEmpty() && peerNet.isNotEmpty() && localNet != peerNet)) &&
+                "snow:mesh" !in authRes.scopes
+            ) {
+                return null to "PERMISSION_DENIED: Cross-network step requires 'snow:mesh' OAuth scope."
+            }
+            val forwarder = peerActionForwarder ?: return null to "ROUTING_UNAVAILABLE: Peer forwarder unavailable."
+            return withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+                forwarder.invoke(peer.deviceId, normAction, stepParams, authRes.clientId!!)
+            } ?: (null to "TIMEOUT: Remote workflow step '$normAction' timed out.")
+        }
+
+        if (normAction in setOf("mesh_health_summary", "snow_mesh_health_summary")) {
+            return jsonObjectToMap(buildRedactedMeshHealthJson()) + mapOf("success" to true) to null
+        }
+        val cbHandler = localClipboardBufferHandler
+        if (cbHandler != null && normAction in setOf("clipboard_buffer_list", "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "sync_clipboard", "snow_sync_clipboard")) {
+            return cbHandler.invoke(normAction, stepParams)
+        }
+        if (!localCapabilityDispatcher.isActionAllowedByProfile(normAction)) {
+            return null to "PERMISSION_DENIED: '$normAction' blocked by profile '${localCapabilityDispatcher.activePermissionProfile}'."
+        }
+        val (res, err) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+            if (localActionExecutor != null) {
+                localActionExecutor.invoke(normAction, stepParams)
+            } else {
+                localCapabilityDispatcher.dispatch(normAction, stepParams)
+            }
+        } ?: return null to "TIMEOUT: Step '$normAction' timed out."
+        return if (err != null) null to "${err.code}: ${err.message}" else (res to null)
     }
 
     private fun buildRedactedMeshHealthJson(): JSONObject {
@@ -1355,7 +1855,7 @@ class AndroidMcpResponder(
             ToolSpec("snow_android_notification_dismiss", "notification_dismiss", "Dismiss an Android notification (requires approval).", "snow:write", false, true, true, "MEDIUM", "android",
                 schema(JSONObject().put("key", strProp("Notification key")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("key"))),
             ToolSpec("snow_android_notification_reply", "notification_reply", "Reply to an Android notification (requires approval).", "snow:write", false, false, true, "HIGH", "android",
-                schema(JSONObject().put("key", strProp("Notification key")).put("text", strProp("Reply message")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("key", "text"))),
+                schema(JSONObject().put("key", strProp("Notification key")).put("notification_key", strProp("Alias for notification key")).put("text", strProp("Reply message")).put("reply_text", strProp("Alias for reply message")).put("approval_id", approvalProp).put("device_id", targetProp))),
             ToolSpec("snow_android_send_message", "send_message", "Compose/send a message on Android (requires approval).", "snow:write", false, false, true, "HIGH", "android",
                 schema(JSONObject().put("recipient", strProp("Phone or contact")).put("message", strProp("Message text")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("recipient", "message"))),
             ToolSpec("snow_android_whatsapp_send", "whatsapp_send", "Compose WhatsApp message on Android (requires approval).", "snow:write", false, false, true, "HIGH", "android",
@@ -1478,7 +1978,26 @@ class AndroidMcpResponder(
                         .put("approval_id", approvalProp)
                         .put("device_id", targetProp),
                     listOf("action")
-                ))
+                )),
+            // 9 Unified Parity + Standalone / Peer-to-Peer Android Tools
+            ToolSpec("snow_list_devices", "list_devices", "List paired SNOW devices, SNOW IDs, active transports, and online status.", "snow:read", true, false, false, "LOW", "mesh",
+                schema(JSONObject())),
+            ToolSpec("snow_mesh_topology", "mesh_topology", "Inspect reachable SNOW network topology, transports, and principal-scoped capabilities.", "snow:read", true, false, false, "LOW", "mesh",
+                schema(JSONObject())),
+            ToolSpec("snow_share_link", "share_link", "Safely share or open an HTTP/HTTPS URL or text note on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("url", strProp("HTTP/HTTPS URL")).put("text", strProp("Text note")).put("target", strProp("windows|android (default local)")).put("device_id", targetProp))),
+            ToolSpec("snow_system_volume_set", "system_volume_set", "Set master media/system volume level (0..100) on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("level", intProp("Volume level 0..100")).put("target", strProp("windows|android (default local)")).put("device_id", targetProp), listOf("level"))),
+            ToolSpec("snow_sync_clipboard", "sync_clipboard", "Synchronize UTF-8 clipboard text across local buffer and connected mesh peers with deduplication.", "snow:write", false, false, false, "LOW", "cross_platform",
+                schema(JSONObject().put("text", strProp("Optional UTF-8 clipboard text")).put("direction", strProp("laptop_to_phone|phone_to_laptop|broadcast|auto")).put("device_id", targetProp).put("source_device", strProp("Optional source device_id")).put("target_device", strProp("Optional target device_id")).put("is_pinned", boolProp("Pin item in clipboard buffer")))),
+            ToolSpec("snow_transfer_file", "transfer_file", "Transfer a file between local Android Transfer Folder (SAF) and a paired peer device (requires owner approval).", "snow:write", false, false, true, "HIGH", "cross_platform",
+                schema(JSONObject().put("source_path", strProp("Relative file path")).put("path", strProp("Alias for source_path")).put("destination_path", strProp("Optional destination path")).put("direction", strProp("send|receive|to_device|from_device")).put("target_device", strProp("Target device_id or SNW-XXXX-XXXX")).put("source_device", strProp("Source device_id or SNW-XXXX-XXXX")).put("device_id", targetProp).put("approval_id", approvalProp))),
+            ToolSpec("snow_workflow_run", "workflow_run", "Execute or dry-run an authorized declarative multi-step workflow.", "snow:execute", false, false, false, "MEDIUM", "cross_platform",
+                schema(JSONObject().put("workflow_id", strProp("Preset or custom workflow_id")).put("arguments", objProp("Parameter overrides")).put("params", objProp("Parameter overrides")).put("dry_run", boolProp("Validate plan without executing steps")).put("run_id", strProp("Paused run_id to resume")).put("approval_id", approvalProp).put("target_device", strProp("Optional default step target device_id")).put("device_id", targetProp))),
+            ToolSpec("snow_android_notify", "android_notify", "Display a local notification banner on the Android device (with optional validated https/http tap URL).", "snow:write", false, false, false, "LOW", "android",
+                schema(JSONObject().put("title", strProp("Notification title")).put("message", strProp("Notification message body")).put("url", strProp("Optional http:// or https:// URL")).put("silent", boolProp("Post silently without sound")).put("device_id", targetProp), listOf("title", "message"))),
+            ToolSpec("snow_android_device_controls", "android_device_controls", "Inspect or control Android volume streams, ringer mode, Do Not Disturb, or wake alert.", "snow:read", false, false, false, "MEDIUM", "android",
+                schema(JSONObject().put("action", strProp("status|set_volume|set_ringer_mode|set_dnd|wake_alert")).put("stream", strProp("media|music|ring|alarm|notification")).put("level", intProp("Volume level 0..100 for set_volume")).put("ringer_mode", strProp("normal|vibrate|silent for set_ringer_mode")).put("mode", strProp("Alias for ringer_mode")).put("enabled", boolProp("Enable or disable DND for set_dnd")).put("duration_seconds", intProp("Wake alert duration 1..15s")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("action")))
         )
     }
 

@@ -899,11 +899,12 @@ class SnowForegroundService : Service() {
         capabilityDispatcher.activePermissionProfile = savedProfile
         org.snow.ui.SnowUiRepository.getInstance(applicationContext).bindService(this)
         client.requestDispatcher = { action, data ->
+            val targetId = client.activeTargetDeviceId()
             capabilityDispatcher.dispatch(
                 action = action,
                 data = data,
                 serverHost = client.currentTargetHost,
-                defaultTransferPort = 8766
+                defaultTransferPort = org.snow.ui.SnowUiRepository.getInstance(applicationContext).resolveActiveTransferPort(targetId)
             )
         }
         androidRemoteMcpController.startIfEnabled()
@@ -961,6 +962,9 @@ class SnowForegroundService : Service() {
             },
             localClipboardBufferHandler = { action, params ->
                 repo.executeLocalClipboardBufferAction(action, params)
+            },
+            localFileTransferHandler = { params ->
+                repo.executeLocalTransferFile(params)
             }
         )
     }
@@ -974,7 +978,8 @@ class SnowForegroundService : Service() {
         } else {
             null
         }
-        val activeRelay = relayClient?.takeIf { it.isSessionAndTunnelVerified() }
+        val relayOnline = relayClient?.reachabilityState?.value == org.snow.network.ReachabilityState.ONLINE_RELAYED
+        val activeRelay = relayClient?.takeIf { relayOnline || it.isSessionAndTunnelVerified() }
         val descriptors = linkedMapOf<String, org.snow.mcp.McpPeerDescriptor>()
 
         for (dev in saved) {
@@ -983,10 +988,11 @@ class SnowForegroundService : Service() {
                     dev.host.equals(client.currentTargetHost, ignoreCase = true)
                 )
             val matchedHostPeer = authHostPeers.any { it.equals(dev.deviceId, ignoreCase = true) }
+            val hasPinnedPeerTrust = !dev.certFingerprint.isNullOrBlank() ||
+                (activeRelay != null && !activeRelay.resolveExpectedPeerFingerprint(dev.deviceId).isNullOrBlank())
             val matchedRelay = activeRelay != null && (
                 activeRelay.isPeerTunnelEstablished(dev.deviceId) ||
-                    (activeRelay.reachabilityState.value == org.snow.network.ReachabilityState.ONLINE_RELAYED &&
-                        !activeRelay.resolveExpectedPeerFingerprint(dev.deviceId).isNullOrBlank())
+                    (relayOnline && (hasPinnedPeerTrust || activeRelay.targetPeerId.equals(dev.deviceId, ignoreCase = true)))
                 )
             val isOnline = matchedClient || matchedHostPeer || matchedRelay
             val transport = when {
@@ -1325,7 +1331,9 @@ class SnowForegroundService : Service() {
             }
             ACTION_STOP_SCREEN_SHARE -> {
                 val host = client.currentTargetHost.takeIf { it.isNotBlank() }
-                liveScreenHandler.stopStreaming(host, 8766)
+                val port = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                    .resolveActiveTransferPort(client.activeTargetDeviceId())
+                liveScreenHandler.stopStreaming(host, port)
                 demoteScreenShareNotification()
             }
             ACTION_ONE_TIME_SCREEN_CAPTURE -> {
@@ -1366,9 +1374,11 @@ class SnowForegroundService : Service() {
                     val useRelay = DiscoveryManager.isRelayEndpoint(host) ||
                         (client.connectionState.value != ConnectionState.CONNECTED && relayClient?.isSessionAndTunnelVerified() == true)
                     val relayPeer = org.snow.ui.SnowUiRepository.getInstance(applicationContext).resolveTargetPeerContext()?.deviceId ?: ""
+                    val activePort = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                        .resolveActiveTransferPort(relayPeer.takeIf { it.isNotBlank() } ?: client.activeTargetDeviceId())
                     serviceScope.launch {
                         try {
-                            handler.captureScreen(host, 8766, relayMode = useRelay, targetPeerId = relayPeer)
+                            handler.captureScreen(host, activePort, relayMode = useRelay, targetPeerId = relayPeer)
                         } finally {
                             org.snow.capabilities.ScreenCaptureHandler.resetConsent()
                             demoteScreenShareNotification()
@@ -1801,7 +1811,13 @@ class SnowForegroundService : Service() {
         usbFallbackJob = null
 
         // 0. Stop live screen sharing & discovery beacon if active
-        liveScreenHandler.stopStreaming(client.currentTargetHost, 8766)
+        val activePort = try {
+            org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                .resolveActiveTransferPort(client.activeTargetDeviceId())
+        } catch (_: Exception) {
+            8766
+        }
+        liveScreenHandler.stopStreaming(client.currentTargetHost, activePort)
         discoveryManager.stopPeerHostBeacon()
 
         // 1. Cancel observers first so that DISCONNECTED state does NOT trigger updateNotification()

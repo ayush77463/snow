@@ -1,9 +1,13 @@
 package org.snow.capabilities
 
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -32,6 +36,13 @@ class AndroidCapabilityDispatcher(
             cameraCaptureHandler.relayClientProvider = value
         }
     var transferStatusReporter: ((Map<String, Any?>) -> Unit)? = null
+    val smartFilesHandler by lazy { AndroidSmartFilesHandler(context, fileHandler) }
+    val workflowEngine by lazy { AndroidWorkflowEngine(context) }
+    var notificationCanPostProvider: (() -> Boolean)? = null
+    var notificationPosterOverride: ((title: String, message: String, intent: Intent, isSilent: Boolean) -> Boolean)? = null
+    var audioVolumeSetterOverride: ((streamName: String, levelPercent: Int) -> Map<String, Any?>)? = null
+    var ringerModeSetterOverride: ((modeName: String) -> Map<String, Any?>)? = null
+    var dndHandlerFactory: (() -> DndHandler)? = null
     private val stagedClipboardRelayFiles = ConcurrentHashMap<String, Pair<File, String>>()
 
     fun registerStagedClipboardFile(transferId: String, file: File, sha256: String) {
@@ -72,13 +83,19 @@ class AndroidCapabilityDispatcher(
         val telemetry = setOf(
             "battery_status", "android_battery", "android_battery_status", "snow_android_battery",
             "android_device_info", "snow_android_device_info",
-            "android_audio_status", "snow_android_audio_status"
+            "android_audio_status", "snow_android_audio_status",
+            "list_devices", "snow_list_devices",
+            "mesh_topology", "snow_mesh_topology",
+            "connection_diagnostics", "snow_connection_diagnostics",
+            "device_storage_summary", "snow_device_storage_summary"
         )
         val clipboard = setOf(
             "clipboard_pull", "clipboard_push", "android_clipboard_pull",
             "android_clipboard_push", "android_clipboard_get", "snow_android_clipboard_get",
-            "android_clipboard_set", "clipboard_buffer_updated", "clipboard_buffer_list",
-            "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "clipboard_ack"
+            "android_clipboard_set", "snow_android_clipboard_set",
+            "clipboard_buffer_updated", "clipboard_buffer_list",
+            "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "clipboard_ack",
+            "sync_clipboard", "snow_sync_clipboard"
         )
         val files = setOf(
             "file_list", "android_file_list", "file_send_request",
@@ -87,7 +104,9 @@ class AndroidCapabilityDispatcher(
             "transfer_cancel", "file_transfer_cancel",
             "android_file_read", "snow_android_file_read",
             "android_file_write", "snow_android_file_write",
-            "android_file_search", "snow_android_file_search"
+            "android_file_search", "snow_android_file_search",
+            "smart_files", "snow_smart_files",
+            "transfer_file", "snow_transfer_file"
         )
         return when (norm) {
             "not_allowed" -> false
@@ -516,8 +535,16 @@ class AndroidCapabilityDispatcher(
                 if (enabled == null) {
                     Pair(mapOf("status" to "error", "error" to "INVALID_ARGUMENT", "message" to "Boolean 'enabled' is required."), null)
                 } else {
-                    val res = DndHandler(context).toggleDnd(enabled)
+                    val res = (dndHandlerFactory?.invoke() ?: DndHandler(context)).toggleDnd(enabled)
                     Pair(res, null)
+                }
+            }
+            "android_clipboard_set", "snow_android_clipboard_set" -> {
+                val res = clipboardHandler.pushClipboard(data?.get("text") as? String)
+                if (res["status"] == "success" || res["success"] == true) {
+                    Pair(res, null)
+                } else {
+                    Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = res["error"] as? String ?: "Clipboard push failed"))
                 }
             }
             "media_control" -> {
@@ -526,11 +553,46 @@ class AndroidCapabilityDispatcher(
                 val res = mediaControlHandler.handleMediaControl(act, volValue)
                 Pair(res, null)
             }
-            "share_link" -> {
+            "system_volume_set", "snow_system_volume_set" -> {
+                val lvl = (data?.get("level") as? Number)?.toInt()
+                if (lvl == null || lvl !in 0..100) {
+                    Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_VOLUME_LEVEL: Volume 'level' must be integer 0..100."))
+                } else {
+                    val res = executeVolumeSet("media", lvl)
+                    if (res["status"] == "success" || res["success"] == true) {
+                        Pair(res, null)
+                    } else {
+                        Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = (res["error"] ?: "Volume update failed").toString()))
+                    }
+                }
+            }
+            "share_link", "android_open_url", "snow_android_open_url", "web_open", "snow_web_open", "youtube_play", "snow_youtube_play" -> {
                 val url = data?.get("url") as? String
                 val text = data?.get("text") as? String
                 val res = linkShareHandler.handleShareLink(url, text)
                 Pair(res, null)
+            }
+            "android_notify", "snow_android_notify" -> {
+                executeAndroidNotify(data)
+            }
+            "android_device_controls", "snow_android_device_controls" -> {
+                executeAndroidDeviceControls(data)
+            }
+            "smart_files", "snow_smart_files" -> {
+                val sub = (data?.get("action") as? String)?.trim().orEmpty()
+                val res = smartFilesHandler.handleSmartFiles(sub, data)
+                if (res["status"] == "success" || res["success"] == true) {
+                    Pair(res, null)
+                } else {
+                    val errStatus = (res["status"] as? String ?: "ERROR")
+                    val errMsg = (res["error"] ?: res["message"] ?: errStatus).toString()
+                    val code = when (errStatus) {
+                        "ZIP_SLIP_DETECTED", "SYMLINK_FORBIDDEN", "PATH_TRAVERSAL_DETECTED", "SAF_PERMISSION_REVOKED" -> ErrorCode.UNAUTHORIZED
+                        "FILE_NOT_FOUND", "NOT_FOUND" -> ErrorCode.FILE_NOT_FOUND
+                        else -> ErrorCode.INVALID_PAYLOAD
+                    }
+                    Pair(null, SnowError(code = code, message = "$errStatus: $errMsg"))
+                }
             }
             "android_screenshot", "screen_capture" -> {
                 val rc = relayClientProvider()
@@ -834,6 +896,224 @@ class AndroidCapabilityDispatcher(
             Pair(res, null)
         } else {
             Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = res["error"] as? String ?: "Clipboard push failed"))
+        }
+    }
+
+    private fun executeAndroidNotify(data: Map<String, Any?>?): Pair<Map<String, Any?>?, SnowError?> {
+        val title = (data?.get("title") as? String)?.trim().orEmpty()
+        val message = (data?.get("message") as? String)?.trim().orEmpty()
+        if (title.isEmpty() || message.isEmpty()) {
+            return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_ARGUMENT: Both 'title' and 'message' are required."))
+        }
+        val cleanTitle = title.take(120)
+        val cleanMsg = message.take(1000)
+        val rawUrl = (data?.get("url") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanUrl = if (rawUrl != null) {
+            if (rawUrl.contains("\n") || rawUrl.contains("\r") || rawUrl.contains("\u0000")) {
+                return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "MALFORMED_URL: URL contains control characters."))
+            }
+            val parsed = try {
+                java.net.URI(rawUrl)
+            } catch (_: Exception) {
+                return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "MALFORMED_URL: Invalid URL syntax."))
+            }
+            val scheme = parsed.scheme?.lowercase().orEmpty()
+            if (scheme !in setOf("http", "https") || parsed.host.isNullOrBlank()) {
+                return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_URL_SCHEME: Only http:// and https:// URLs with a valid host are allowed."))
+            }
+            rawUrl
+        } else {
+            null
+        }
+
+        val canPost = notificationCanPostProvider?.invoke()
+            ?: ActionNotificationHelper.canPostNotifications(context)
+        if (!canPost) {
+            return Pair(
+                null,
+                SnowError(
+                    code = ErrorCode.UNAUTHORIZED,
+                    message = "RUNTIME_PERMISSION_REQUIRED: Android POST_NOTIFICATIONS permission or app notifications toggle is disabled."
+                )
+            )
+        }
+
+        val silent = (data?.get("silent") as? Boolean) == true
+        val tapIntent = if (cleanUrl != null) {
+            Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            try {
+                context.packageManager?.getLaunchIntentForPackage(context.packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                } ?: Intent()
+            } catch (_: Throwable) {
+                Intent()
+            }
+        }
+
+        val posted = notificationPosterOverride?.invoke(cleanTitle, cleanMsg, tapIntent, silent)
+            ?: ActionNotificationHelper.postActionNotification(
+                context = context,
+                title = cleanTitle,
+                content = cleanMsg,
+                intent = tapIntent,
+                isSilent = silent
+            )
+        return if (posted) {
+            Pair(
+                linkedMapOf<String, Any?>(
+                    "status" to "success",
+                    "success" to true,
+                    "title" to cleanTitle,
+                    "message" to cleanMsg,
+                    "url" to cleanUrl,
+                    "silent" to silent
+                ),
+                null
+            )
+        } else {
+            Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "NOTIFICATION_POST_FAILED: Failed posting Android notification."))
+        }
+    }
+
+    private fun executeVolumeSet(streamName: String, levelPercent: Int): Map<String, Any?> {
+        val normStream = when (streamName.trim().lowercase()) {
+            "music", "media", "" -> "media"
+            "ring", "alarm", "notification" -> streamName.trim().lowercase()
+            else -> return mapOf(
+                "status" to "error",
+                "error" to "INVALID_ARGUMENT",
+                "message" to "Unsupported audio stream '$streamName'. Allowed: media, ring, alarm, notification."
+            )
+        }
+        audioVolumeSetterOverride?.let { override ->
+            return override.invoke(normStream, levelPercent.coerceIn(0, 100))
+        }
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return mapOf("status" to "error", "error" to "AUDIO_UNAVAILABLE", "message" to "AudioManager is unavailable.")
+        val streamType = when (normStream) {
+            "ring" -> AudioManager.STREAM_RING
+            "alarm" -> AudioManager.STREAM_ALARM
+            "notification" -> AudioManager.STREAM_NOTIFICATION
+            else -> AudioManager.STREAM_MUSIC
+        }
+        return try {
+            val bounded = levelPercent.coerceIn(0, 100)
+            val maxVol = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
+            val targetIdx = kotlin.math.round((bounded * maxVol) / 100.0).toInt().coerceIn(0, maxVol)
+            am.setStreamVolume(streamType, targetIdx, AudioManager.FLAG_SHOW_UI)
+            mapOf(
+                "status" to "success",
+                "success" to true,
+                "action" to "set_volume",
+                "stream" to normStream,
+                "level" to bounded,
+                "volume_index" to targetIdx,
+                "max_index" to maxVol
+            )
+        } catch (e: SecurityException) {
+            mapOf("status" to "error", "error" to "RUNTIME_PERMISSION_REQUIRED", "message" to (e.message ?: "Do Not Disturb access required to adjust ringer volume."))
+        } catch (e: Exception) {
+            mapOf("status" to "error", "error" to "AUDIO_ERROR", "message" to (e.message ?: "Failed setting stream volume."))
+        }
+    }
+
+    private suspend fun executeAndroidDeviceControls(data: Map<String, Any?>?): Pair<Map<String, Any?>?, SnowError?> {
+        val sub = ((data?.get("action") as? String) ?: "status").trim().lowercase()
+        return when (sub) {
+            "status" -> Pair(systemStatusHandler.getAudioStatus() + mapOf("success" to true, "action" to "status"), null)
+            "set_volume" -> {
+                val lvl = (data?.get("level") as? Number)?.toInt()
+                if (lvl == null || lvl !in 0..100) {
+                    return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_ARGUMENT: 'level' must be integer 0..100."))
+                }
+                val stream = ((data["stream"] as? String) ?: "media").trim().lowercase()
+                val res = executeVolumeSet(stream, lvl)
+                if (res["status"] == "success" || res["success"] == true) {
+                    Pair(res, null)
+                } else {
+                    val errCode = if (res["error"] == "RUNTIME_PERMISSION_REQUIRED") ErrorCode.UNAUTHORIZED else ErrorCode.INVALID_PAYLOAD
+                    Pair(null, SnowError(code = errCode, message = "${res["error"]}: ${res["message"] ?: "Volume update failed"}"))
+                }
+            }
+            "set_ringer_mode" -> {
+                val modeRaw = ((data?.get("ringer_mode") as? String) ?: (data?.get("mode") as? String) ?: "")
+                    .trim().lowercase()
+                if (modeRaw !in setOf("normal", "vibrate", "silent")) {
+                    return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_ARGUMENT: 'ringer_mode' must be normal, vibrate, or silent."))
+                }
+                ringerModeSetterOverride?.let { override ->
+                    val ov = override.invoke(modeRaw)
+                    return if (ov["status"] == "success" || ov["success"] == true) {
+                        Pair(ov, null)
+                    } else {
+                        val c = if (ov["error"] == "RUNTIME_PERMISSION_REQUIRED") ErrorCode.UNAUTHORIZED else ErrorCode.INTERNAL_ERROR
+                        Pair(null, SnowError(code = c, message = "${ov["error"]}: ${ov["message"] ?: "Ringer update failed"}"))
+                    }
+                }
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (modeRaw == "silent" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm?.isNotificationPolicyAccessGranted != true) {
+                    return Pair(
+                        null,
+                        SnowError(
+                            code = ErrorCode.UNAUTHORIZED,
+                            message = "RUNTIME_PERMISSION_REQUIRED: Notification Policy Access (DND) is required before switching Android ringer to silent."
+                        )
+                    )
+                }
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    ?: return Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "AudioManager unavailable."))
+                val targetConst = when (modeRaw) {
+                    "normal" -> AudioManager.RINGER_MODE_NORMAL
+                    "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
+                    else -> AudioManager.RINGER_MODE_SILENT
+                }
+                try {
+                    am.ringerMode = targetConst
+                    val readBack = when (am.ringerMode) {
+                        AudioManager.RINGER_MODE_NORMAL -> "normal"
+                        AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+                        AudioManager.RINGER_MODE_SILENT -> "silent"
+                        else -> modeRaw
+                    }
+                    Pair(
+                        mapOf(
+                            "status" to "success",
+                            "success" to true,
+                            "action" to "set_ringer_mode",
+                            "requested_mode" to modeRaw,
+                            "ringer_mode" to readBack
+                        ),
+                        null
+                    )
+                } catch (e: SecurityException) {
+                    Pair(null, SnowError(code = ErrorCode.UNAUTHORIZED, message = "RUNTIME_PERMISSION_REQUIRED: ${e.message ?: "Ringer mode update denied."}"))
+                }
+            }
+            "set_dnd" -> {
+                val enabled = data?.get("enabled") as? Boolean
+                    ?: return Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_ARGUMENT: Boolean 'enabled' is required for set_dnd."))
+                val res = (dndHandlerFactory?.invoke() ?: DndHandler(context)).toggleDnd(enabled)
+                if (res["status"] == "success") {
+                    Pair(res + mapOf("success" to true, "action" to "set_dnd"), null)
+                } else {
+                    val code = if (res["error"] == "RUNTIME_PERMISSION_REQUIRED") ErrorCode.UNAUTHORIZED else ErrorCode.INTERNAL_ERROR
+                    Pair(null, SnowError(code = code, message = "${res["error"]}: ${res["message"] ?: "DND toggle failed."}"))
+                }
+            }
+            "wake_alert" -> {
+                val dur = ((data?.get("duration_seconds") as? Number)?.toInt() ?: RingerHandler.DEFAULT_DURATION_SECONDS)
+                    .coerceIn(RingerHandler.MIN_DURATION_SECONDS, RingerHandler.MAX_DURATION_SECONDS)
+                val res = ringerHandler.ringPhone(dur)
+                if (res["status"] == "success") {
+                    Pair(res + mapOf("success" to true, "action" to "wake_alert"), null)
+                } else {
+                    Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = (res["error"] ?: "Wake alert failed").toString()))
+                }
+            }
+            else -> Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_ARGUMENT: action must be status, set_volume, set_ringer_mode, set_dnd, or wake_alert."))
         }
     }
 }

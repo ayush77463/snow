@@ -156,6 +156,22 @@ ENGINE_ACTION_MAP: dict[str, str] = {
     "snow_smart_files": CAPABILITY_DESKTOP_FILES_LIST,
     "clipboard_search": CAPABILITY_DESKTOP_CLIPBOARD_READ,
     "snow_clipboard_search": CAPABILITY_DESKTOP_CLIPBOARD_READ,
+    "android_notify": "android.notification.post",
+    "snow_android_notify": "android.notification.post",
+    "android_device_controls": "android.system.dnd",
+    "snow_android_device_controls": "android.system.dnd",
+    "system_volume_set": "media_control",
+    "snow_system_volume_set": "media_control",
+    "snow_windows_battery": CAPABILITY_DESKTOP_STATUS,
+    "snow_windows_system_info": CAPABILITY_DESKTOP_STATUS,
+    "snow_windows_processes": CAPABILITY_DESKTOP_STATUS,
+    "snow_windows_launch_app": CAPABILITY_DESKTOP_APP_LAUNCH,
+    "snow_windows_file_read": CAPABILITY_DESKTOP_FILES_LIST,
+    "snow_windows_file_write": CAPABILITY_DESKTOP_FILES_LIST,
+    "snow_windows_file_list": CAPABILITY_DESKTOP_FILES_LIST,
+    "snow_windows_file_search": CAPABILITY_DESKTOP_FILES_LIST,
+    "snow_windows_clipboard_get": CAPABILITY_DESKTOP_CLIPBOARD_READ,
+    "snow_windows_clipboard_set": CAPABILITY_DESKTOP_CLIPBOARD_WRITE,
 }
 
 
@@ -440,6 +456,13 @@ class CapabilityEngine:
         approval_consumed: bool = False,
     ) -> CapabilityResponse:
         """Internal dispatch router executing Windows capabilities."""
+        routed_pc = await self._maybe_route_remote_windows_action(action, params, ctx)
+        if routed_pc is not None:
+            return routed_pc
+
+        # Normalize snow_windows_* prefix uniformly to canonical windows_* actions
+        if action.startswith("snow_windows_"):
+            action = action[5:]
 
         # --- Telemetry ---
         if action in ("windows_system_info", "desktop_status", "system_info"):
@@ -789,7 +812,7 @@ class CapabilityEngine:
 
         # --- Files ---
         if action in ("windows_file_read", "desktop_file_read"):
-            file_path = params.get("file_path", "")
+            file_path = params.get("file_path") or params.get("path") or ""
             max_bytes = int(params.get("max_bytes", 256 * 1024))
             res = await self.files.read_file(file_path=file_path, max_bytes=max_bytes, ctx=ctx)
             is_ok = res.get("success", False)
@@ -801,7 +824,7 @@ class CapabilityEngine:
             )
 
         if action in ("windows_file_write", "desktop_file_write"):
-            file_path = params.get("file_path", "")
+            file_path = params.get("file_path") or params.get("path") or ""
             content = params.get("content", "")
             overwrite = bool(params.get("overwrite", False))
             max_bytes = int(params.get("max_bytes", 256 * 1024))
@@ -821,7 +844,7 @@ class CapabilityEngine:
             )
 
         if action in ("windows_file_list", "desktop_file_list"):
-            directory_path = params.get("directory_path", "")
+            directory_path = params.get("directory_path") or params.get("path") or ""
             limit = int(params.get("limit", 50))
             hide_hidden = bool(params.get("hide_hidden", True))
             res = await self.files.list_files(directory_path=directory_path, limit=limit, ctx=ctx, hide_hidden=hide_hidden)
@@ -1830,7 +1853,128 @@ class CapabilityEngine:
             "android_device_info", "snow_android_device_info",
             "android_audio_status", "snow_android_audio_status",
             "android_clipboard_get", "snow_android_clipboard_get", "clipboard_pull",
+            "android_notify", "snow_android_notify",
+            "android_device_controls", "snow_android_device_controls",
         }
+        if action in ("system_volume_set", "snow_system_volume_set"):
+            raw_level = params.get("level")
+            if isinstance(raw_level, bool) or not isinstance(raw_level, (int, float)):
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_VOLUME_LEVEL",
+                    error="Volume 'level' must be an integer between 0 and 100.",
+                )
+            numeric = float(raw_level)
+            if numeric != numeric or numeric < 0.0 or numeric > 100.0 or numeric in (float("inf"), float("-inf")):
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_VOLUME_LEVEL",
+                    error="Volume 'level' must be between 0 and 100.",
+                )
+            bounded_level = int(round(numeric))
+            target_plat = str(params.get("target") or "windows").strip().lower()
+            target_dev = str(params.get("device_id") or params.get("target_device") or "").strip()
+            if target_plat in ("android", "phone", "mobile") or (
+                target_dev and target_dev.lower() not in ("local", "windows", "desktop", "pc", "desktop_windows")
+            ):
+                router = getattr(self, "session_router", None)
+                if not router or not hasattr(router, "route_request"):
+                    return CapabilityResponse(
+                        success=False,
+                        status="DEVICE_OFFLINE",
+                        error="No SessionRouter available to adjust volume on peer device.",
+                    )
+                route_res = await router.route_request(
+                    action="media_control",
+                    target=target_dev or "android",
+                    data={"action": "volume_set", "value": bounded_level},
+                    ctx=ctx,
+                )
+                is_ok = bool(route_res.get("success", False))
+                return CapabilityResponse(
+                    success=is_ok,
+                    status=route_res.get("status", "SUCCESS" if is_ok else "ERROR"),
+                    data=route_res.get("data") if "data" in route_res else route_res,
+                    error=route_res.get("error"),
+                )
+            res = self.media_controller.handle_action("volume_set", value=bounded_level)
+            is_ok = bool(res.get("success", False))
+            return CapabilityResponse(
+                success=is_ok,
+                status=res.get("status", "SUCCESS" if is_ok else "ERROR"),
+                data=res,
+                error=res.get("error"),
+            )
+
+        if action in ("android_notify", "snow_android_notify"):
+            title = str(params.get("title") or "").strip()
+            message = str(params.get("message") or "").strip()
+            if not title or not message:
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_ARGUMENT",
+                    error="Both 'title' and 'message' are required for android_notify.",
+                )
+            if "\x00" in title or "\x00" in message:
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_ARGUMENT",
+                    error="Notification fields cannot contain NUL bytes.",
+                )
+            raw_url = str(params.get("url") or "").strip()
+            if raw_url:
+                parsed_u = urllib.parse.urlparse(raw_url)
+                if (
+                    parsed_u.scheme.lower() not in ("http", "https")
+                    or not parsed_u.netloc
+                    or any(c in raw_url for c in ("\r", "\n", "\0"))
+                    or any(c.isspace() for c in raw_url)
+                ):
+                    return CapabilityResponse(
+                        success=False,
+                        status="INVALID_URL_SCHEME",
+                        error="Only http:// and https:// URLs with a valid host are permitted.",
+                    )
+
+        if action in ("android_device_controls", "snow_android_device_controls"):
+            sub_act = str(params.get("action") or "status").strip().lower()
+            if sub_act not in ("status", "set_volume", "set_ringer_mode", "set_dnd", "wake_alert"):
+                return CapabilityResponse(
+                    success=False,
+                    status="INVALID_ARGUMENT",
+                    error=f"Unsupported android_device_controls action '{sub_act}'.",
+                )
+            if sub_act == "set_volume":
+                lvl = params.get("level")
+                if isinstance(lvl, bool) or not isinstance(lvl, int) or lvl < 0 or lvl > 100:
+                    return CapabilityResponse(
+                        success=False,
+                        status="INVALID_ARGUMENT",
+                        error="'level' must be an integer between 0 and 100.",
+                    )
+                stream = str(params.get("stream") or "media").strip().lower()
+                if stream not in ("media", "ring", "alarm"):
+                    return CapabilityResponse(
+                        success=False,
+                        status="INVALID_ARGUMENT",
+                        error="'stream' must be media, ring, or alarm.",
+                    )
+            elif sub_act == "set_ringer_mode":
+                mode = str(params.get("ringer_mode") or "").strip().lower()
+                if mode not in ("normal", "vibrate", "silent"):
+                    return CapabilityResponse(
+                        success=False,
+                        status="INVALID_ARGUMENT",
+                        error="'ringer_mode' must be normal, vibrate, or silent.",
+                    )
+            elif sub_act == "set_dnd":
+                if not isinstance(params.get("enabled"), bool):
+                    return CapabilityResponse(
+                        success=False,
+                        status="INVALID_ARGUMENT",
+                        error="'enabled' must be a strict boolean for set_dnd.",
+                    )
+
         if action in CROSS_DEVICE_ACTIONS:
             router = getattr(self, "session_router", None)
             target = params.get("target") or params.get("device_id") or "android"
@@ -2033,6 +2177,118 @@ class CapabilityEngine:
             li = self.node_registry.local_identity
             return str(getattr(li, "device_id", "desktop_windows")), str(getattr(li, "device_name", "Windows PC"))
         return "desktop_windows", "Windows PC"
+
+    async def _maybe_route_remote_windows_action(
+        self,
+        action: str,
+        params: dict[str, Any],
+        ctx: ExecutionContext,
+    ) -> Optional[CapabilityResponse]:
+        """Forward LOCAL_WINDOWS actions when target references a different paired Windows PC."""
+        norm_act = action[5:] if action.startswith("snow_") else action
+        local_win_actions = {
+            "windows_battery", "desktop_battery", "battery",
+            "windows_system_info", "desktop_status", "system_info",
+            "windows_processes", "desktop_processes", "processes",
+            "windows_launch_app", "desktop_app_launch",
+            "windows_file_read", "desktop_file_read",
+            "windows_file_write", "desktop_file_write",
+            "windows_file_list", "desktop_file_list",
+            "windows_file_search", "desktop_file_search",
+            "windows_terminal_exec", "desktop_exec",
+            "windows_clipboard_get", "desktop_clipboard_get",
+            "windows_clipboard_set", "desktop_clipboard_set",
+            "windows_active_window", "windows_list_windows", "windows_focus_window",
+            "windows_notify", "windows_lock_screen", "windows_power_action",
+            "windows_hotkey", "windows_brightness_set", "windows_screenshot",
+            "windows_network_info",
+        }
+        if norm_act not in local_win_actions:
+            return None
+
+        req_target = str(params.get("device_id") or params.get("target_device") or params.get("target") or "").strip()
+        if not req_target:
+            return None
+
+        local_id, local_name = self._local_identity_pair()
+        local_snow_id = ""
+        if self.db_manager and hasattr(self.db_manager, "get_setting"):
+            try:
+                local_snow_id = str(self.db_manager.get_setting("local_snow_id") or "").strip()
+            except Exception:
+                local_snow_id = ""
+
+        low = req_target.lower()
+        local_aliases = {
+            local_id.lower(),
+            local_name.lower(),
+            "local",
+            "localhost",
+            "windows",
+            "desktop",
+            "pc",
+            "desktop_windows",
+            "local_desktop",
+        }
+        if local_snow_id:
+            local_aliases.add(local_snow_id.lower())
+        if low in local_aliases:
+            return None
+
+        reg = self.node_registry or (getattr(self.session_router, "node_registry", None) if self.session_router else None)
+        if not reg or not hasattr(reg, "list_nodes"):
+            return None
+
+        matched_node: Any = None
+        for node in reg.list_nodes():
+            n_id = str(getattr(node, "device_id", "") or "")
+            n_name = str(getattr(node, "device_name", "") or "")
+            n_snow = str(getattr(node, "snow_id", "") or "")
+            if low in (n_id.lower(), n_name.lower(), n_snow.lower()):
+                matched_node = node
+                break
+
+        if matched_node is None or matched_node.device_id == local_id:
+            return None
+        if str(getattr(matched_node, "platform", "") or "").lower() != "windows":
+            return None
+
+        visited = [str(v) for v in (params.get("visited_peers") or [])]
+        if local_id in visited:
+            return CapabilityResponse(
+                success=False,
+                status="ROUTING_LOOP_DETECTED",
+                error=f"Refusing cyclic remote Windows routing back through '{local_id}'.",
+            )
+
+        router = getattr(self, "session_router", None)
+        if not router or not hasattr(router, "route_request"):
+            return CapabilityResponse(
+                success=False,
+                status="DEVICE_OFFLINE",
+                error=f"No SessionRouter available to route '{action}' to Windows peer '{matched_node.device_id}'.",
+            )
+
+        forward_params = dict(params)
+        forward_params.pop("device_id", None)
+        forward_params.pop("target_device", None)
+        forward_params.pop("target_device_id", None)
+        forward_params.pop("target", None)
+        forward_params["visited_peers"] = visited + [local_id]
+
+        route_res = await router.route_request(
+            action=action,
+            target=matched_node.device_id,
+            data=forward_params,
+            ctx=ctx,
+        )
+        is_ok = bool(route_res.get("success", False))
+        return CapabilityResponse(
+            success=is_ok,
+            status=route_res.get("status", "SUCCESS" if is_ok else "ERROR"),
+            data=route_res.get("data") if "data" in route_res else route_res,
+            error=route_res.get("error"),
+        )
 
     async def _handle_connection_diagnostics(self, params: dict[str, Any]) -> CapabilityResponse:
         """Collect secret-redacted local, USB ADB, LAN, Relay, and peer diagnostics."""
@@ -2447,6 +2703,32 @@ class CapabilityEngine:
         """Search, pin/unpin, or owner-approved broadcast entries in the shared clipboard buffer."""
         sub = str(params.get("action") or "search").strip().lower()
         local_id, local_name = self._local_identity_pair()
+
+        req_dev = str(params.get("device_id") or "").strip()
+        if req_dev and req_dev.lower() not in (local_id.lower(), local_name.lower(), "local", "pc", "windows", "desktop", "desktop_windows"):
+            router = getattr(self, "session_router", None)
+            if not router or not hasattr(router, "route_request"):
+                return CapabilityResponse(
+                    success=False,
+                    status="DEVICE_OFFLINE",
+                    error=f"No SessionRouter available to run clipboard_search on peer '{req_dev}'.",
+                )
+            fwd = dict(params)
+            fwd.pop("device_id", None)
+            fwd.pop("approval_id", None)
+            route_res = await router.route_request(
+                action="clipboard_search",
+                target=req_dev,
+                data=fwd,
+                ctx=ctx,
+            )
+            is_ok = bool(route_res.get("success", False))
+            return CapabilityResponse(
+                success=is_ok,
+                status=route_res.get("status", "SUCCESS" if is_ok else "ERROR"),
+                data=route_res.get("data") if "data" in route_res else route_res,
+                error=route_res.get("error"),
+            )
 
         if sub == "search":
             query = str(params.get("query") or "").strip().lower()

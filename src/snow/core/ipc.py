@@ -1354,6 +1354,12 @@ class SnowIpcServer:
             "snow_device_storage_summary",
             "android_open_url",
             "snow_android_open_url",
+            "android_notify",
+            "snow_android_notify",
+            "android_device_controls",
+            "snow_android_device_controls",
+            "system_volume_set",
+            "snow_system_volume_set",
             "smart_files",
             "snow_smart_files",
             "clipboard_search",
@@ -1968,6 +1974,27 @@ class SnowIpcServer:
             }, now_authed
 
         if op == "android_file_send":
+            # Consume approval_id if caller supplied one via AI_MCP / approval-gated flow
+            if payload.get("approval_id"):
+                app_engine = getattr(self.capability_engine, "approval_engine", None)
+                if app_engine is not None:
+                    eff_ctx = ctx or ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="ipc")
+                    target_dev = str(payload.get("device_id") or "")
+                    ok_a, msg_a = app_engine.consume_approval(
+                        request_id=str(payload["approval_id"]),
+                        principal=eff_ctx.principal,
+                        action="android_file_send",
+                        target_device=target_dev,
+                        params=payload,
+                    )
+                    if not ok_a:
+                        return {
+                            "version": IPC_PROTOCOL_VERSION,
+                            "request_id": request_id,
+                            "success": False,
+                            "status": "UNAUTHORIZED",
+                            "error": f"Approval validation failed: {msg_a}",
+                        }, now_authed
             res = await self._handle_android_file_send(payload)
             res_data = res.get("data")
             if res_data is None and (res.get("transfer_id") or res.get("status") == "ACCEPTED"):

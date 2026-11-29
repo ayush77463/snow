@@ -55,7 +55,7 @@ class TestDynamicCatalogAndSecurityIntegrity(unittest.TestCase):
     def test_dynamic_catalog_exact_count_and_uniqueness(self) -> None:
         """Verify dynamic registry contains exactly 48 tools with unique names."""
         caps = list_capabilities()
-        self.assertEqual(len(caps), 68, f"Expected exactly 68 registered capabilities, got {len(caps)}")
+        self.assertEqual(len(caps), 70, f"Expected exactly 70 registered capabilities, got {len(caps)}")
         names = [c.name for c in caps]
         self.assertEqual(len(names), len(set(names)), "Tool names must be globally unique across all categories.")
 

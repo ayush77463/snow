@@ -164,8 +164,8 @@ def validate_registry() -> tuple[bool, list[str]]:
         if not isinstance(meta.tier, str) or not meta.tier.strip():
             errors.append(f"Capability '{name}': tier must be non-empty string.")
 
-    if len(_CAPABILITY_REGISTRY) != 68:
-        errors.append(f"Expected exactly 68 registered capabilities (60 V7.0.0 baseline + 8 V7.1.0 additions), found {len(_CAPABILITY_REGISTRY)}.")
+    if len(_CAPABILITY_REGISTRY) != 70:
+        errors.append(f"Expected exactly 70 registered capabilities (68 previous + 2 Android standalone parity tools), found {len(_CAPABILITY_REGISTRY)}.")
 
     return (len(errors) == 0, errors)
 
@@ -880,6 +880,29 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         requires_approval=False,
         os_classification="cross_platform",
         description="Search the shared clipboard ring buffer, pin/unpin entries, or perform an owner-approved echo-suppressed mesh clipboard broadcast.",
+    ),
+    # -------------------------------------------------------------------------
+    # V7.1.0 Standalone Android Notification & Device Controls Parity (69..70)
+    # -------------------------------------------------------------------------
+    CapabilityMetadata(
+        name="snow_android_notify",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=False,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="android",
+        description="Post a clean notification banner on the Android device with optional validated http/https URL action.",
+    ),
+    CapabilityMetadata(
+        name="snow_android_device_controls",
+        category=ToolCategory.CROSS_DEVICE,
+        tier=ToolCategory.CROSS_DEVICE.value,
+        read_only_hint=False,
+        destructive_hint=False,
+        requires_approval=False,
+        os_classification="android",
+        description="Inspect or control Android device volume streams, ringer mode, Do Not Disturb, or wake alert (set_dnd and set_ringer_mode require owner approval).",
     ),
 ]
 

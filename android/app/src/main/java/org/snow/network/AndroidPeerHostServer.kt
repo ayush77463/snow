@@ -1101,13 +1101,17 @@ class AndroidPeerHostServer(
                         message = error.message,
                         correlationId = message.id
                     )
-                    conn.send(JsonSerialization.toJson(err))
+                    try {
+                        if (conn.isOpen) conn.send(JsonSerialization.toJson(err))
+                    } catch (_: Throwable) {}
                 } else {
                     val resp = SnowMessage.createResponse(
                         correlationId = message.id,
                         payload = resultPayload ?: mapOf("status" to "success")
                     )
-                    conn.send(JsonSerialization.toJson(resp))
+                    try {
+                        if (conn.isOpen) conn.send(JsonSerialization.toJson(resp))
+                    } catch (_: Throwable) {}
                 }
             }
         }

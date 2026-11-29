@@ -18,6 +18,7 @@ import logging
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
 from snow.capabilities.engine import CapabilityEngine, ExecutionContext, ExecutionPrincipal
 from snow.network.discovery import SnowDiscoveryService
@@ -164,6 +165,10 @@ ROUTER_ACTION_TO_CAPABILITY: dict[str, str] = {
     "snow_windows_brightness_set": "desktop.display.brightness",
     "cross_network_execute": "network.federation.execute",
     "snow_cross_network_execute": "network.federation.execute",
+    "android_notify": "android.notification.post",
+    "snow_android_notify": "android.notification.post",
+    "android_device_controls": "android.system.dnd",
+    "snow_android_device_controls": "android.system.dnd",
 }
 
 # Mapping from high-level unified actions to physical peer wire actions
@@ -191,6 +196,10 @@ ACTION_TO_WIRE_ACTION: dict[str, str] = {
     "android_dnd_toggle": "android_dnd_toggle",
     "snow_android_dnd_toggle": "android_dnd_toggle",
     "dnd_toggle": "android_dnd_toggle",
+    "android_notify": "android_notify",
+    "snow_android_notify": "android_notify",
+    "android_device_controls": "android_device_controls",
+    "snow_android_device_controls": "android_device_controls",
     "android_clipboard_push": "clipboard_push",
     "snow_android_clipboard_push": "clipboard_push",
     "android_clipboard_pull": "clipboard_pull",
@@ -272,9 +281,11 @@ CAPABILITY_CATEGORY_MAP: dict[str, str] = {
     "desktop.status": "telemetry",
     "desktop.system.info": "telemetry",
     "windows_system_info": "telemetry",
+    "snow_windows_system_info": "telemetry",
     "desktop_battery": "telemetry",
     "desktop.battery": "telemetry",
     "windows_battery": "telemetry",
+    "snow_windows_battery": "telemetry",
     "android_battery": "telemetry",
     "snow_android_battery": "telemetry",
     "android_battery_status": "telemetry",
@@ -461,6 +472,21 @@ CAPABILITY_CATEGORY_MAP: dict[str, str] = {
     "cross_network_execute": "cross_network",
     "snow_cross_network_execute": "cross_network",
     "network.federation.execute": "cross_network",
+    "snow_windows_clipboard_get": "clipboard",
+    "snow_windows_clipboard_set": "clipboard",
+    "snow_windows_file_list": "files",
+    "windows_file_read": "files",
+    "snow_windows_file_read": "files",
+    "windows_file_write": "files",
+    "snow_windows_file_write": "files",
+    "windows_file_search": "files",
+    "snow_windows_file_search": "files",
+    "workflow_run": "system",
+    "snow_workflow_run": "system",
+    "android_notify": "system",
+    "snow_android_notify": "system",
+    "android_device_controls": "system",
+    "snow_android_device_controls": "system",
 }
 
 
@@ -512,6 +538,42 @@ def is_action_allowed_by_tier_intersection(
         return False
     cat = CAPABILITY_CATEGORY_MAP.get(action, "system")
     return cat in allowed_cats
+
+
+CONTROL_PLANE_EXEMPT_EXACT: frozenset[str] = frozenset({
+    "ping",
+    "manifest_update",
+    "mesh_list_peers",
+    "file_list_transfers",
+    "file_transfer_status",
+    "file_transfer_update",
+    "file_transfer_cancel",
+    "clipboard_ack",
+    "pair_request",
+    "pair_verify",
+})
+CONTROL_PLANE_EXEMPT_PREFIXES: tuple[str, ...] = (
+    "approval_",
+    "federation_",
+    "network_",
+)
+
+
+def is_inbound_capability_allowed_by_profile(
+    db_manager: Any, device_id: str, action: Optional[str]
+) -> tuple[bool, str]:
+    """Enforce per-device 5-tier profile (`device_profile:<id>`) for inbound requests."""
+    act = str(action or "").strip()
+    if act in CONTROL_PLANE_EXEMPT_EXACT or any(act.startswith(p) for p in CONTROL_PLANE_EXEMPT_PREFIXES):
+        return True, "control_plane"
+    raw_profile: Optional[str] = None
+    if db_manager is not None and hasattr(db_manager, "get_setting"):
+        try:
+            raw_profile = db_manager.get_setting(f"device_profile:{device_id}")
+        except Exception:
+            raw_profile = None
+    eff_profile = raw_profile if (isinstance(raw_profile, str) and raw_profile.strip()) else "full_control"
+    return is_action_allowed_by_profile(eff_profile, act), eff_profile
 
 
 def classify_transport_badge(
@@ -2630,7 +2692,8 @@ class SessionRouter:
             send_data["route_badge"] = "Remote • Uses Data"
             effective_timeout = max(effective_timeout, 45.0)
 
-        msg = SnowMessage.create_request(action=action, data=send_data)
+        wire_action = ACTION_TO_WIRE_ACTION.get(action, action)
+        msg = SnowMessage.create_request(action=wire_action, data=send_data)
 
         try:
             sent = await self.relay_client.send_message(device_id, msg)

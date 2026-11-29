@@ -2666,6 +2666,24 @@ class SnowCoreServer:
                 correlation_id=req.id,
             )
 
+        # Enforce 5-tier device_profile:<device_id> on all inbound relay capability calls (control plane exempt)
+        from snow.network.router import is_inbound_capability_allowed_by_profile
+        allowed_by_profile, eff_prof = is_inbound_capability_allowed_by_profile(
+            self.db_manager, source_id, action
+        )
+        if not allowed_by_profile:
+            logger.warning(
+                "5-tier profile denied inbound relay action '%s' from [%s] (profile='%s').",
+                action,
+                source_id,
+                eff_prof,
+            )
+            return SnowMessage.create_error(
+                code="PERMISSION_DENIED",
+                message=f"Action '{action}' is blocked by active permission profile '{eff_prof}'.",
+                correlation_id=req.id,
+            )
+
         # Derive execution principal strictly from authenticated paired-device trust
         from snow.security.context import ExecutionContext, ExecutionPrincipal
         from snow.capabilities.engine import CapabilityRequest, CapabilityResponse
@@ -3106,13 +3124,17 @@ class SnowCoreServer:
                     pass
             self.peer_clients.clear()
 
-        # 4. Disconnect relay client
-        if getattr(self, "relay_client", None):
-            try:
-                await self.relay_client.disconnect()
-            except Exception:
-                pass
-            self.relay_client = None
+        # 4. Cancel relay supervisor before disconnecting relay client
+        had_relay_task = bool(getattr(self, "_relay_autostart_task", None) and not self._relay_autostart_task.done())
+        if hasattr(self, "_cancel_relay_supervisor_task"):
+            await self._cancel_relay_supervisor_task()
+        if getattr(self, "relay_client", None) or had_relay_task or getattr(self, "relay_enabled", False):
+            if getattr(self, "relay_client", None):
+                try:
+                    await self.relay_client.disconnect()
+                except Exception:
+                    pass
+                self.relay_client = None
             self._paused_state["relay"] = True
 
         # 5. Audit log
@@ -3153,7 +3175,15 @@ class SnowCoreServer:
             if hasattr(self, "capability_engine") and hasattr(self.capability_engine, "clipboard"):
                 self.capability_engine.clipboard.set_sync_enabled(True)
 
+        was_relay_paused = bool(self._paused_state.get("relay"))
         self._paused_state.clear()
+
+        # 2b. Restore relay connection if relay was active prior to pause
+        if was_relay_paused and getattr(self, "relay_enabled", False) and hasattr(self, "configure_relay"):
+            try:
+                await self.configure_relay(enabled=True)
+            except Exception as exc:
+                logger.warning("Failed restoring relay on resume_system: %s", exc)
 
         # 3. Audit log
         try:

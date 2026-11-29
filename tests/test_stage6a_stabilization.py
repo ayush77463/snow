@@ -644,13 +644,13 @@ class TestStage6AExpandedMcpTools(unittest.TestCase):
     def test_48_tool_exact_parity_across_registry_all_tools_and_server(self) -> None:
         ok, errs = validate_registry()
         self.assertTrue(ok, f"validate_registry failed: {errs}")
-        self.assertEqual(len(CAPABILITY_REGISTRY), 68)
-        self.assertEqual(len(ALL_TOOL_NAMES), 68)
-        self.assertEqual(len(list_capabilities()), 68)
+        self.assertEqual(len(CAPABILITY_REGISTRY), 70)
+        self.assertEqual(len(ALL_TOOL_NAMES), 70)
+        self.assertEqual(len(list_capabilities()), 70)
 
         srv = create_snow_mcp_server()
         srv_tools = asyncio.run(srv.list_tools())
-        self.assertEqual(len(srv_tools), 68)
+        self.assertEqual(len(srv_tools), 70)
         srv_names = {t.name for t in srv_tools}
         self.assertEqual(srv_names, set(CAPABILITY_REGISTRY.keys()))
 

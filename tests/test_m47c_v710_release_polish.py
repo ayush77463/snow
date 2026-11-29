@@ -419,7 +419,7 @@ class TestM47CScreenTransferAndClipboard(unittest.TestCase):
 
 
 class TestM47CMcp68ToolsMutexAndVersion(unittest.TestCase):
-    """Verify 68 MCP tools, power approval gate, URL guard, tray mutex, and v7.1.0 parity."""
+    """Verify 70 MCP tools, power approval gate, URL guard, tray mutex, and v7.1.0 parity."""
 
     def test_all_68_mcp_tools_registered_and_validated(self) -> None:
         from snow.mcp.registry import CAPABILITY_REGISTRY, validate_registry
@@ -430,11 +430,11 @@ class TestM47CMcp68ToolsMutexAndVersion(unittest.TestCase):
 
         ok, errs = validate_registry()
         self.assertTrue(ok, errs)
-        self.assertEqual(len(CAPABILITY_REGISTRY), 68)
-        self.assertEqual(len(ALL_TOOL_NAMES), 68)
+        self.assertEqual(len(CAPABILITY_REGISTRY), 70)
+        self.assertEqual(len(ALL_TOOL_NAMES), 70)
         srv = create_snow_mcp_server()
         srv_tools = asyncio.run(srv.list_tools())
-        self.assertEqual(len(srv_tools), 68)
+        self.assertEqual(len(srv_tools), 70)
         for tool_name in (
             "snow_device_storage_summary",
             "snow_windows_network_info",
@@ -576,7 +576,7 @@ class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):
             raw_json = json.dumps(res.data)
             self.assertNotIn("raw-secret-should-redact", raw_json)
             self.assertNotIn("should_strip", raw_json)
-            self.assertEqual(res.data["mcp"]["tool_count"], 68)
+            self.assertEqual(res.data["mcp"]["tool_count"], 70)
             self.assertTrue(res.data["usb_adb"]["usb_ready"])
             self.assertEqual(res.data["peers"][0]["recommended_route"], "usb_adb")
             self.assertGreaterEqual(len(res.data["recommendations"]), 1)
@@ -934,6 +934,382 @@ class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):
                 fake_router.route_request.assert_awaited_once()
 
             asyncio.run(_exercise())
+
+
+class TestV710WholeCodebaseAndUnifiedParityPass(unittest.TestCase):
+    """Verify final Track 1 bugfixes, 70 MCP tools, multi-PC routing, and 5-tier WSS/Relay gates."""
+
+    def test_router_uuid_import_and_wire_action_translation_over_relay(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        import snow.network.router as router_mod
+        from snow.network.router import SessionRouter
+        from snow.protocol.models import SnowMessage
+
+        self.assertTrue(hasattr(router_mod, "uuid"))
+
+        sent_msgs: list[SnowMessage] = []
+
+        async def _send_message(dev_id: str, msg: SnowMessage) -> bool:
+            sent_msgs.append(msg)
+            return True
+
+        async def _recv_message(dev_id: str, timeout: float = 10.0) -> SnowMessage:
+            last = sent_msgs[-1]
+            return SnowMessage.create_response(
+                correlation_id=last.id,
+                payload={"status": "success", "action": last.action},
+            )
+
+        relay_client = MagicMock()
+        relay_client._is_connected = True
+        relay_client.send_file_via_relay = AsyncMock()
+        relay_client.send_message = AsyncMock(side_effect=_send_message)
+        relay_client.receive_message = AsyncMock(side_effect=_recv_message)
+
+        router = SessionRouter(
+            node_registry=MagicMock(),
+            ws_server=None,
+            relay_client=relay_client,
+            relay_enabled=True,
+        )
+
+        node = SimpleNamespace(
+            device_id="phone-relay-1",
+            platform="android",
+            relationship="member",
+        )
+
+        async def _run() -> None:
+            res_ring = await router._attempt_remote_relay_tunnel(
+                node=node,
+                action="android_ring",
+                clean_data={"duration_seconds": 3},
+                timeout=5.0,
+                attempted_transports=[],
+            )
+            self.assertTrue(res_ring and res_ring["success"])
+            self.assertEqual(sent_msgs[-1].action, "ring_phone")
+
+            res_shot = await router._attempt_remote_relay_tunnel(
+                node=node,
+                action="android_screenshot",
+                clean_data={},
+                timeout=5.0,
+                attempted_transports=[],
+            )
+            self.assertTrue(res_shot and res_shot["success"])
+            self.assertEqual(sent_msgs[-1].action, "android_screenshot")
+            self.assertTrue(str(sent_msgs[-1].payload.get("data", {}).get("transfer_id", "")).strip())
+
+        asyncio.run(_run())
+
+    def test_ws_server_five_tier_profile_new_actions_and_clipboard_buffer_add(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        from snow.capabilities.engine import CapabilityEngine, CapabilityResponse
+        from snow.core.config import CoreConfig
+        from snow.network.ws_server import SessionRecord, SnowWebSocketServer
+        from snow.protocol.models import SnowMessage
+        from snow.security.db import DatabaseManager
+        from snow.security.policy import PeerCapabilityPolicy
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(Path(tmpdir) / "ws_parity.db")
+            db.init_schema()
+            db.insert_paired_device(
+                device_id="peer-phone-1",
+                device_name="Pixel Peer",
+                auth_token_hash="hash-1",
+                platform="android",
+            )
+            engine = MagicMock(spec=CapabilityEngine)
+            engine.execute = AsyncMock(return_value=CapabilityResponse(success=True, status="SUCCESS", data={"ok": True}))
+            buf = MagicMock()
+            buf.add_text = MagicMock(return_value={"success": True, "item_id": "cb_123", "preview": "hello mesh"})
+            engine.clipboard_buffer = buf
+            server = SnowWebSocketServer(
+                config=CoreConfig(),
+                db_manager=db,
+            )
+            server.capability_engine = engine
+            server.capability_policy = PeerCapabilityPolicy()
+
+            sent_jsons: list[dict] = []
+
+            class _FakeWs:
+                async def send(self, raw: str) -> None:
+                    sent_jsons.append(json.loads(raw))
+
+            sess = SessionRecord(
+                session_id="s1",
+                device_id="peer-phone-1",
+                connection_id="conn-1",
+                created_at="2026-11-29T00:00:00Z",
+                last_seen="2026-11-29T00:00:00Z",
+                trust_tier="peer",
+            )
+            client = SimpleNamespace(
+                websocket=_FakeWs(),
+                device_id="peer-phone-1",
+                connection_id="conn-1",
+                remote_address=("192.168.1.50", 50000),
+                session=sess,
+            )
+
+            async def _run() -> None:
+                # 1. clipboard_buffer_add resolves source_device_id + source_device_name cleanly
+                msg_cb = SnowMessage.create_request(
+                    action="clipboard_buffer_add",
+                    data={"text": "hello mesh", "is_pinned": True},
+                )
+                await server._handle_clipboard_buffer_add(client, msg_cb, msg_cb.payload.get("data", {}), sess)
+                buf.add_text.assert_called_once_with(
+                    text="hello mesh",
+                    source_device_id="peer-phone-1",
+                    source_device_name="Pixel Peer",
+                    pin=True,
+                )
+                self.assertEqual(sent_jsons[-1]["payload"]["status"], "success")
+
+                # 2. Default unset profile allows full_control & newly wired WSS desktop actions
+                msg_sys = SnowMessage.create_request(action="windows_system_info", data={})
+                await server._dispatch_authenticated_request(client, msg_sys, "windows_system_info", msg_sys.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["payload"]["status"], "success")
+
+                # 3. clipboard_only rejects windows_file_list yet allows windows_clipboard_get
+                db.set_setting("device_profile:peer-phone-1", "clipboard_only")
+                msg_file = SnowMessage.create_request(action="windows_file_list", data={})
+                await server._dispatch_authenticated_request(client, msg_file, "windows_file_list", msg_file.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["error"]["code"], "UNAUTHORIZED")
+
+                msg_clip = SnowMessage.create_request(action="windows_clipboard_get", data={})
+                await server._dispatch_authenticated_request(client, msg_clip, "windows_clipboard_get", msg_clip.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["payload"]["status"], "success")
+
+                # 4. files_only allows windows_file_list yet rejects windows_clipboard_get
+                db.set_setting("device_profile:peer-phone-1", "files_only")
+                await server._dispatch_authenticated_request(client, msg_file, "windows_file_list", msg_file.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["payload"]["status"], "success")
+                await server._dispatch_authenticated_request(client, msg_clip, "windows_clipboard_get", msg_clip.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["error"]["code"], "UNAUTHORIZED")
+
+                # 5. not_allowed blocks windows_system_info yet keeps control-plane device_info exempt
+                db.set_setting("device_profile:peer-phone-1", "not_allowed")
+                await server._dispatch_authenticated_request(client, msg_sys, "windows_system_info", msg_sys.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["error"]["code"], "UNAUTHORIZED")
+
+                msg_dev = SnowMessage.create_request(action="ping", data={})
+                await server._dispatch_authenticated_request(client, msg_dev, "ping", msg_dev.payload.get("data", {}), sess)
+                self.assertEqual(sent_jsons[-1]["payload"]["status"], "success")
+
+            asyncio.run(_run())
+
+    def test_engine_path_alias_multi_pc_routing_and_server_pause_resume_relay(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest
+        from snow.core.server import SnowCoreServer
+        from snow.security.approval import ApprovalPolicyEngine
+        from snow.security.context import ExecutionContext, ExecutionPrincipal
+        from snow.security.db import DatabaseManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            sample = root / "notes.txt"
+            sample.write_text("hello path alias", encoding="utf-8")
+
+            db = DatabaseManager(root / "eng.db")
+            db.init_schema()
+            approval = ApprovalPolicyEngine(db_manager=db)
+            fake_router = MagicMock()
+            fake_router.route_request = AsyncMock(
+                return_value={"success": True, "status": "SUCCESS", "data": {"host": "WIN-PC-2"}}
+            )
+            fake_reg = MagicMock()
+            win2_node = MagicMock(device_id="win-pc-2", device_name="Studio", snow_id="SNW-WIN2-0002", platform="windows")
+            fake_reg.list_nodes = MagicMock(return_value=[win2_node])
+            fake_reg.resolve_device = MagicMock(return_value=win2_node)
+            fake_router.node_registry = fake_reg
+
+            engine = CapabilityEngine(
+                approval_engine=approval,
+                allowed_roots=[str(root)],
+                session_router=fake_router,
+                node_registry=fake_reg,
+            )
+
+            async def _run() -> None:
+                # 1. path alias in windows_file_read
+                r_read = await engine.execute(
+                    CapabilityRequest("windows_file_read", {"path": str(sample)}),
+                    ctx=ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="test"),
+                )
+                self.assertTrue(r_read.success, r_read.error)
+                self.assertIn("hello path alias", str(r_read.data))
+
+                # 2. LOCAL_WINDOWS forwards cleanly to another paired Windows PC stripping target fields
+                with patch.object(engine, "_local_identity_pair", return_value=("win-pc-1", "Laptop-1")):
+                    r_fwd = await engine.execute(
+                        CapabilityRequest("windows_system_info", {"device_id": "win-pc-2"}),
+                        ctx=ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="test"),
+                    )
+                self.assertTrue(r_fwd.success, r_fwd.error)
+                self.assertEqual(r_fwd.data["host"], "WIN-PC-2")
+                fwd_call = fake_router.route_request.await_args
+                self.assertEqual(fwd_call.kwargs["target"], "win-pc-2")
+                self.assertNotIn("device_id", fwd_call.kwargs["data"])
+
+            asyncio.run(_run())
+
+        # 3. pause_system cancels relay supervisor task & resume_system re-enables relay
+        srv = SnowCoreServer.__new__(SnowCoreServer)
+        srv._is_paused = False
+        srv._paused_state = {}
+        srv.relay_enabled = True
+        srv.usb_watcher = None
+        srv.clipboard_sync = None
+        srv.ws_server = None
+        srv.relay_client = MagicMock()
+        srv.relay_client._is_connected = True
+        srv.relay_client.disconnect = AsyncMock()
+        srv._cancel_relay_supervisor_task = AsyncMock()
+        srv.configure_relay = AsyncMock(return_value={"success": True})
+
+        async def _pause_resume() -> None:
+            p = await srv.pause_system("test pause")
+            self.assertEqual(p["status"], "PAUSED")
+            srv._cancel_relay_supervisor_task.assert_called_once()
+            self.assertTrue(srv._paused_state.get("relay"))
+            r = await srv.resume_system()
+            self.assertEqual(r["status"], "RESUMED")
+            srv.configure_relay.assert_awaited_once_with(enabled=True)
+
+        asyncio.run(_pause_resume())
+
+    def test_70_mcp_tools_approval_device_id_parity_and_new_android_tools(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest
+        from snow.mcp.bridge import SnowMcpBridge
+        from snow.mcp.registry import CAPABILITY_REGISTRY, validate_registry
+        from snow.mcp.tools import ALL_TOOL_NAMES, register_all_tools
+        from snow.security.approval import ApprovalPolicyEngine
+        from snow.security.context import ExecutionContext, ExecutionPrincipal
+        from snow.security.db import DatabaseManager
+
+        self.assertEqual(validate_registry(), (True, []))
+        self.assertEqual(len(CAPABILITY_REGISTRY), 70)
+        self.assertEqual(len(ALL_TOOL_NAMES), 70)
+        self.assertIn("snow_android_notify", ALL_TOOL_NAMES)
+        self.assertIn("snow_android_device_controls", ALL_TOOL_NAMES)
+
+        class _CaptureServer:
+            def __init__(self) -> None:
+                self.tools: dict[str, Any] = {}
+
+            def tool(self, name: str, description: str = "", **kwargs):
+                def _dec(fn):
+                    self.tools[name] = fn
+                    return fn
+                return _dec
+
+            def resource(self, uri: str, description: str = ""):
+                return lambda fn: fn
+
+        cap = _CaptureServer()
+        register_all_tools(cap, MagicMock())
+        self.assertEqual(len(cap.tools), 70)
+
+        for tname in (
+            "snow_android_file_send",
+            "snow_transfer_file",
+            "snow_android_send_message",
+            "snow_android_whatsapp_send",
+            "snow_android_notification_reply",
+            "snow_windows_hotkey",
+            "snow_cross_network_execute",
+        ):
+            self.assertIn("approval_id", inspect.signature(cap.tools[tname]).parameters, f"Missing approval_id on {tname}")
+
+        for tname in (
+            "snow_clipboard_search",
+            "snow_windows_battery",
+            "snow_windows_notify",
+            "snow_windows_lock_screen",
+            "snow_windows_system_info",
+            "snow_windows_processes",
+            "snow_windows_file_read",
+            "snow_windows_file_write",
+            "snow_windows_file_list",
+            "snow_windows_file_search",
+            "snow_windows_clipboard_get",
+            "snow_windows_clipboard_set",
+            "snow_windows_network_info",
+            "snow_windows_power_action",
+        ):
+            self.assertIn("device_id", inspect.signature(cap.tools[tname]).parameters, f"Missing device_id on {tname}")
+
+        # Engine gates android_device_controls(set_dnd/set_ringer_mode), auto-allows notify/status
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(Path(tmpdir) / "ctl.db")
+            db.init_schema()
+            approval = ApprovalPolicyEngine(db_manager=db)
+            fake_router = MagicMock()
+            fake_router.route_request = AsyncMock(
+                return_value={"success": True, "status": "SUCCESS", "data": {"status": "success"}}
+            )
+            fake_reg = MagicMock()
+            fake_node = MagicMock(device_id="phone-1", platform="android", is_connected=True, relationship="member")
+            fake_reg.list_nodes = MagicMock(return_value=[fake_node])
+            fake_reg.resolve_device = MagicMock(return_value=fake_node)
+            engine = CapabilityEngine(
+                approval_engine=approval,
+                session_router=fake_router,
+                node_registry=fake_reg,
+            )
+            ai_ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="test")
+
+            async def _run() -> None:
+                bad_url = await engine.execute(
+                    CapabilityRequest("android_notify", {"title": "Hi", "message": "Body", "url": "javascript:alert(1)"}),
+                    ctx=ai_ctx,
+                )
+                self.assertFalse(bad_url.success)
+
+                ok_notify = await engine.execute(
+                    CapabilityRequest("android_notify", {"title": "SNOW", "message": "Sync ready", "url": "https://snow.local/status"}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(ok_notify.success, ok_notify.error)
+
+                gated = await engine.execute(
+                    CapabilityRequest("android_device_controls", {"action": "set_dnd", "enabled": True}),
+                    ctx=ai_ctx,
+                )
+                self.assertEqual(gated.status, "APPROVAL_REQUIRED")
+                req_id = gated.data["request_id"]
+                self.assertTrue(approval.approve_request(req_id)[0])
+
+                approved = await engine.execute(
+                    CapabilityRequest("android_device_controls", {"action": "set_dnd", "enabled": True, "approval_id": req_id}),
+                    ctx=ai_ctx,
+                )
+                self.assertTrue(approved.success, approved.error)
+
+                # notification_reply supports both key/notification_key & text/reply_text in bridge
+                bridge = SnowMcpBridge.__new__(SnowMcpBridge)
+                bridge._execute_local_or_ipc = AsyncMock(return_value={"success": True, "status": "SUCCESS"})
+                await bridge.android_notification_reply(
+                    notification_key="nk_1",
+                    reply_text="On my way",
+                    approval_id="appr_xyz",
+                )
+                sent_call = bridge._execute_local_or_ipc.await_args
+                self.assertEqual(sent_call.args[0], "android_notification_reply")
+                self.assertEqual(sent_call.args[1]["key"], "nk_1")
+                self.assertEqual(sent_call.args[1]["text"], "On my way")
+                self.assertEqual(sent_call.args[1]["approval_id"], "appr_xyz")
+
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":

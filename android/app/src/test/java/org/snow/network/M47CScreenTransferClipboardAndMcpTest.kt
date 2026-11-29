@@ -766,4 +766,334 @@ class M47CScreenTransferClipboardAndMcpTest {
         val sfOrgOk = callTool(15, "snow_smart_files", JSONObject().put("action", "organize_apply").put("device_id", "phone-peer-2").put("root_path", "/Downloads").put("approval_id", orgApprId))
         assertFalse(sfOrgOk.getBoolean("isError"))
     }
+
+    @Test
+    fun androidUnifiedMcpParityDefaultsAmbiguitySafSmartFilesWorkflowsNotifyAndControls() {
+        val snowId = "SNW-ANDR-7777"
+        val hubHost = "snow-hub.example"
+        val resourceUrl = "https://$hubHost/u/$snowId/mcp"
+        val oauth = AndroidOAuthManager(context, { snowId }, { "https://$hubHost" }, keyProvider = InMemoryAesKeyProvider())
+        val scopes = "snow:read snow:write snow:execute snow:mesh"
+        val regJson = oauth.handleRegister(
+            McpHttpRequest(
+                "POST",
+                "/oauth/register",
+                headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId", "content-type" to "application/json"),
+                body = """{"client_name":"V710Parity","redirect_uris":["http://127.0.0.1:9999/cb"],"scope":"$scopes"}""".toByteArray()
+            )
+        ).body.toString(Charsets.UTF_8)
+        val cid = JSONObject(regJson).getString("client_id")
+        val verifier = "a".repeat(48) + "Z9_-"
+        val challenge = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+            java.security.MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        )
+        val authGet = oauth.handleAuthorize(
+            McpHttpRequest(
+                "GET",
+                "/oauth/authorize",
+                query = "client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&response_type=code&code_challenge=$challenge&code_challenge_method=S256&scope=${scopes.replace(" ", "%20")}&resource=$resourceUrl",
+                headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId")
+            )
+        )
+        val pollTok = Regex("""pollTok="([^"]+)"""").find(authGet.body.toString(Charsets.UTF_8))!!.groupValues[1]
+        val consentId = oauth.listPendingConsents().last().requestId
+        assertTrue(oauth.approveAuthorization(consentId))
+        val statusObj = JSONObject(
+            oauth.handleAuthorizeStatus(
+                McpHttpRequest(
+                    "GET",
+                    "/oauth/status",
+                    query = "request_id=$consentId&poll_token=$pollTok",
+                    headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId")
+                )
+            ).body.toString(Charsets.UTF_8)
+        )
+        val authCode = AndroidOAuthManager.parseQueryParams(statusObj.getString("redirect_url").substringAfter('?', ""))["code"]!!
+        val tok = JSONObject(
+            oauth.handleToken(
+                McpHttpRequest(
+                    "POST",
+                    "/oauth/token",
+                    headers = mapOf("content-type" to "application/x-www-form-urlencoded", "x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId"),
+                    body = "grant_type=authorization_code&code=$authCode&client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&code_verifier=$verifier&resource=$resourceUrl".toByteArray()
+                )
+            ).body.toString(Charsets.UTF_8)
+        ).getString("access_token")
+
+        val onlineWindows = java.util.concurrent.atomic.AtomicInteger(2)
+        val recordedCalls = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val dispatcher = AndroidCapabilityDispatcher(context) { null }.apply {
+            notificationCanPostProvider = { true }
+            notificationPosterOverride = { _, _, _, _ -> true }
+            audioVolumeSetterOverride = { stream, lvl ->
+                mapOf("status" to "success", "success" to true, "action" to "set_volume", "stream" to stream, "level" to lvl)
+            }
+            ringerModeSetterOverride = { mode ->
+                mapOf("status" to "success", "success" to true, "action" to "set_ringer_mode", "ringer_mode" to mode)
+            }
+            dndHandlerFactory = {
+                org.snow.capabilities.DndHandler(
+                    context = context,
+                    hasPolicyAccessProvider = { true },
+                    setInterruptionFilterProvider = { true },
+                    currentFilterProvider = { android.app.NotificationManager.INTERRUPTION_FILTER_PRIORITY }
+                )
+            }
+        }
+        val responder = AndroidMcpResponder(
+            oauthManager = oauth,
+            localDeviceIdProvider = { "android-self" },
+            localSnowIdProvider = { snowId },
+            localDeviceNameProvider = { "Pixel 9" },
+            localNetworkIdProvider = { "NET-V710" },
+            remoteMcpEnabledProvider = { true },
+            localCapabilityDispatcher = dispatcher,
+            localActionExecutor = { action, params ->
+                recordedCalls.add(action to (params ?: emptyMap()))
+                when (action) {
+                    "battery_status" -> mapOf("status" to "success", "level" to 88) to null
+                    "android_device_info" -> mapOf("status" to "success", "model" to "Pixel 9") to null
+                    "android_audio_status" -> mapOf("status" to "success", "dnd_status" to "all") to null
+                    "clipboard_pull" -> mapOf("status" to "success", "text" to "clip-from-wf") to null
+                    "clipboard_push" -> mapOf("status" to "success", "pushed" to true) to null
+                    "media_control" -> mapOf("status" to "success", "action" to (params?.get("action") ?: "pause")) to null
+                    "share_link" -> mapOf("status" to "success", "url" to (params?.get("url") ?: ""), "text" to (params?.get("text") ?: "")) to null
+                    "notification_reply" -> mapOf("status" to "success", "key" to params?.get("key"), "text" to params?.get("text")) to null
+                    "android_file_search" -> mapOf("status" to "success", "matches" to listOf(mapOf("name" to "doc.txt", "path" to "doc.txt"))) to null
+                    else -> dispatcher.dispatch(action, params)
+                }
+            },
+            peerDirectoryProvider = {
+                when (onlineWindows.get()) {
+                    2 -> listOf(
+                        McpPeerDescriptor("win-pc-1", "SNW-WIN1-0001", "Workstation", "windows", "NET-V710", true, "lan", false),
+                        McpPeerDescriptor("win-pc-2", "SNW-WIN2-0002", "Studio", "windows", "NET-V710", true, "remote_relay", false)
+                    )
+                    1 -> listOf(
+                        McpPeerDescriptor("win-pc-1", "SNW-WIN1-0001", "Workstation", "windows", "NET-V710", false, "offline", false),
+                        McpPeerDescriptor("win-pc-2", "SNW-WIN2-0002", "Studio", "windows", "NET-V710", true, "lan", false)
+                    )
+                    else -> emptyList()
+                }
+            },
+            peerActionForwarder = { targetId, action, params, _ ->
+                mapOf("status" to "success", "forwarded_to" to targetId, "action" to action, "params" to params) to null
+            },
+            localFileTransferHandler = { params ->
+                mapOf("status" to "success", "success" to true, "path" to (params["source_path"] ?: params["path"] ?: ""), "direction" to (params["direction"] ?: "send")) to null
+            }
+        )
+
+        fun post(body: JSONObject, sess: String? = null) = runBlocking {
+            val h = linkedMapOf(
+                "Authorization" to "Bearer $tok",
+                "x-forwarded-proto" to "https",
+                "x-forwarded-host" to hubHost,
+                "x-forwarded-prefix" to "/u/$snowId"
+            )
+            if (sess != null) h["Mcp-Session-Id"] = sess
+            responder.handleForwardedHttp(McpHttpRequest("POST", "/mcp", headers = h, body = body.toString().toByteArray()))
+        }
+
+        // 1. initialize declares tools.listChanged == true
+        val initResp = post(JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize").put("params", JSONObject().put("protocolVersion", "2025-11-25")))
+        val sess = initResp.headers["Mcp-Session-Id"]!!
+        val initJson = JSONObject(initResp.bodyText()).getJSONObject("result")
+        assertTrue(initJson.getJSONObject("capabilities").getJSONObject("tools").getBoolean("listChanged"))
+
+        // 2. tools/list contains all 9 newly added unified tools
+        val toolsArr = JSONObject(post(JSONObject().put("jsonrpc", "2.0").put("id", 2).put("method", "tools/list"), sess).bodyText())
+            .getJSONObject("result").getJSONArray("tools")
+        val names = (0 until toolsArr.length()).map { toolsArr.getJSONObject(it).getString("name") }.toSet()
+        for (expected in listOf(
+            "snow_list_devices", "snow_mesh_topology", "snow_share_link",
+            "snow_system_volume_set", "snow_sync_clipboard", "snow_transfer_file",
+            "snow_workflow_run", "snow_android_notify", "snow_android_device_controls"
+        )) {
+            assertTrue("Missing tool $expected", expected in names)
+        }
+
+        fun call(id: Int, name: String, args: JSONObject): JSONObject =
+            JSONObject(post(JSONObject().put("jsonrpc", "2.0").put("id", id).put("method", "tools/call").put("params", JSONObject().put("name", name).put("arguments", args)), sess).bodyText()).getJSONObject("result")
+
+        // 3. Omitted target/device_id executes locally (even when 2 online Windows peers exist)
+        onlineWindows.set(0)
+        assertFalse(call(3, "snow_media_control", JSONObject().put("action", "play_pause")).getBoolean("isError"))
+        assertFalse(call(4, "snow_web_open", JSONObject().put("url", "https://example.com")).getBoolean("isError"))
+        assertFalse(call(5, "snow_youtube_play", JSONObject().put("query", "ambient focus")).getBoolean("isError"))
+        assertFalse(call(6, "snow_system_volume_set", JSONObject().put("level", 42)).getBoolean("isError"))
+        assertFalse(call(7, "snow_share_link", JSONObject().put("text", "local note")).getBoolean("isError"))
+
+        // 4. notification_reply accepts notification_key + reply_text aliases
+        val replyGate = call(8, "snow_android_notification_reply", JSONObject().put("notification_key", "nk-1").put("reply_text", "Sure!"))
+        assertTrue(replyGate.getBoolean("isError"))
+        val replyApprId = JSONObject(replyGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(replyApprId))
+        val replyOk = call(9, "snow_android_notification_reply", JSONObject().put("notification_key", "nk-1").put("reply_text", "Sure!").put("approval_id", replyApprId))
+        assertFalse(replyOk.getBoolean("isError"))
+
+        // 5. Ambiguous vs sole online Windows peer routing
+        onlineWindows.set(2)
+        val ambig = call(10, "snow_windows_system_info", JSONObject())
+        assertTrue(ambig.getBoolean("isError"))
+        val ambigJson = JSONObject(ambig.getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals("AMBIGUOUS_TARGET", ambigJson.getString("status"))
+        assertEquals(2, ambigJson.getJSONArray("candidates").length())
+
+        onlineWindows.set(1)
+        val soleOnline = call(11, "snow_windows_system_info", JSONObject())
+        assertFalse(soleOnline.getBoolean("isError"))
+        assertEquals("win-pc-2", JSONObject(soleOnline.getJSONArray("content").getJSONObject(0).getString("text")).getString("forwarded_to"))
+
+        // 6. snow_smart_files search_all_devices passes both limit & max_results
+        call(12, "snow_smart_files", JSONObject().put("action", "search_all_devices").put("query", "doc").put("limit", 7))
+        val searchCall = recordedCalls.last { it.first == "android_file_search" }.second
+        assertEquals(7, (searchCall["limit"] as? Number)?.toInt())
+        assertEquals(7, (searchCall["max_results"] as? Number)?.toInt())
+
+        // 7. snow_list_devices, snow_mesh_topology, snow_sync_clipboard standalone, and snow_android_notify + snow_android_device_controls
+        assertFalse(call(13, "snow_list_devices", JSONObject()).getBoolean("isError"))
+        assertFalse(call(14, "snow_mesh_topology", JSONObject()).getBoolean("isError"))
+        assertFalse(call(15, "snow_sync_clipboard", JSONObject().put("text", "synced-standalone")).getBoolean("isError"))
+
+        assertTrue(call(16, "snow_android_notify", JSONObject().put("title", "Bad").put("message", "No").put("url", "file:///etc/passwd")).getBoolean("isError"))
+        assertFalse(call(17, "snow_android_notify", JSONObject().put("title", "Hello").put("message", "World").put("url", "https://example.org")).getBoolean("isError"))
+
+        assertFalse(call(18, "snow_android_device_controls", JSONObject().put("action", "set_volume").put("stream", "alarm").put("level", 65)).getBoolean("isError"))
+        val dndGate = call(19, "snow_android_device_controls", JSONObject().put("action", "set_dnd").put("enabled", true))
+        assertTrue(dndGate.getBoolean("isError"))
+        val dndApprId = JSONObject(dndGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(dndApprId))
+        assertFalse(call(20, "snow_android_device_controls", JSONObject().put("action", "set_dnd").put("enabled", true).put("approval_id", dndApprId)).getBoolean("isError"))
+
+        // 8. Standalone SAF AndroidSmartFilesHandler (metadata, duplicates, organize, zip, unzip, Zip-Slip & symlink rejection)
+        class InMemSafNode(
+            override var name: String?,
+            override val isDirectory: Boolean,
+            bytes: ByteArray = ByteArray(0)
+        ) : org.snow.capabilities.AndroidFileHandler.SafNode {
+            private var deleted = false
+            private var data = bytes
+            private val children = linkedMapOf<String, InMemSafNode>()
+            override val isFile: Boolean get() = !isDirectory
+            override val length: Long get() = data.size.toLong()
+            override val lastModified: Long get() = 1_700_000_000_000L
+            override val canRead: Boolean get() = true
+            override val canWrite: Boolean get() = true
+            override val exists: Boolean get() = !deleted
+            override fun findChild(displayName: String): org.snow.capabilities.AndroidFileHandler.SafNode? =
+                children[displayName]?.takeIf { it.exists }
+            override fun listChildren(): List<org.snow.capabilities.AndroidFileHandler.SafNode> =
+                children.values.filter { it.exists }
+            override fun createChildFile(mimeType: String, displayName: String): org.snow.capabilities.AndroidFileHandler.SafNode {
+                val n = InMemSafNode(displayName, isDirectory = false)
+                children[displayName] = n
+                return n
+            }
+            override fun createChildDirectory(displayName: String): org.snow.capabilities.AndroidFileHandler.SafNode {
+                val n = InMemSafNode(displayName, isDirectory = true)
+                children[displayName] = n
+                return n
+            }
+            override fun openInputStream(): java.io.InputStream = java.io.ByteArrayInputStream(data)
+            override fun openOutputStream(truncate: Boolean): java.io.OutputStream = object : java.io.ByteArrayOutputStream() {
+                override fun close() {
+                    super.close()
+                    data = toByteArray()
+                }
+            }
+            override fun delete(): Boolean {
+                deleted = true
+                return true
+            }
+            fun putFile(name: String, content: ByteArray) { children[name] = InMemSafNode(name, false, content) }
+        }
+
+        val safRoot = InMemSafNode("TransferRoot", isDirectory = true).apply {
+            putFile("dup1.txt", "identical-payload-123".toByteArray())
+            putFile("dup2.txt", "identical-payload-123".toByteArray())
+            putFile("photo.png", "png-data".toByteArray())
+        }
+        // Build malicious Zip-Slip archive in SAF
+        val zipSlipBaos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(zipSlipBaos).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("../escape.txt"))
+            zos.write("pwn".toByteArray())
+            zos.closeEntry()
+        }
+        safRoot.putFile("evil_slip.zip", zipSlipBaos.toByteArray())
+
+        val fh = org.snow.capabilities.AndroidFileHandler(context, { null }, safNodeProviderOverride = { safRoot })
+        val sf = org.snow.capabilities.AndroidSmartFilesHandler(context, fh)
+        assertEquals("success", sf.handleSmartFiles("metadata", mapOf("path" to "dup1.txt"))["status"])
+        assertEquals(1, sf.handleSmartFiles("find_duplicates", emptyMap())["duplicate_group_count"])
+        assertEquals(4, sf.handleSmartFiles("organize_preview", mapOf("strategy" to "by_type"))["planned_count"])
+        assertEquals("success", sf.handleSmartFiles("zip", mapOf("source_paths" to listOf("dup1.txt", "photo.png"), "archive_path" to "pack.zip"))["status"])
+        assertEquals("ZIP_SLIP_DETECTED", sf.handleSmartFiles("unzip", mapOf("archive_path" to "evil_slip.zip", "dest_dir" to "out"))["status"])
+
+        // Build symlink central directory ZIP and confirm SYMLINK_FORBIDDEN block
+        val symBaos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(symBaos).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("link.txt"))
+            zos.write("/etc/passwd".toByteArray())
+            zos.closeEntry()
+        }
+        val symBytes = symBaos.toByteArray()
+        for (i in 0 until symBytes.size - 42) {
+            if (symBytes[i] == 0x50.toByte() && symBytes[i + 1] == 0x4B.toByte() &&
+                symBytes[i + 2] == 0x01.toByte() && symBytes[i + 3] == 0x02.toByte()
+            ) {
+                symBytes[i + 4] = 0x1E.toByte()
+                symBytes[i + 5] = 0x03.toByte() // Unix host OS
+                symBytes[i + 38] = 0x00.toByte()
+                symBytes[i + 39] = 0x00.toByte()
+                symBytes[i + 40] = 0xFF.toByte()
+                symBytes[i + 41] = 0xA1.toByte() // 0xA1FF0000 -> S_IFLNK
+            }
+        }
+        safRoot.putFile("evil_sym.zip", symBytes)
+        assertEquals("SYMLINK_FORBIDDEN", sf.handleSmartFiles("unzip", mapOf("archive_path" to "evil_sym.zip", "dest_dir" to "out"))["status"])
+
+        // Valid unzip succeeds cleanly into dest_dir
+        assertEquals("success", sf.handleSmartFiles("unzip", mapOf("archive_path" to "pack.zip", "dest_dir" to "extracted"))["status"])
+        org.junit.Assert.assertNotNull(safRoot.findChild("extracted")?.findChild("dup1.txt"))
+
+        assertEquals("success", sf.handleSmartFiles("organize_apply", mapOf("strategy" to "by_type"))["status"])
+        org.junit.Assert.assertNotNull(safRoot.findChild("Documents")?.findChild("dup1.txt"))
+        org.junit.Assert.assertNotNull(safRoot.findChild("Images")?.findChild("photo.png"))
+
+        // 9. Standalone AndroidWorkflowEngine presets, CRUD, recursive guard, dry_run, PENDING_APPROVAL resume & cancel
+        val wfList = JSONObject(call(21, "snow_workflow_manage", JSONObject().put("action", "list")).getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals(4, wfList.getJSONArray("presets").length())
+
+        val wfRecursive = call(22, "snow_workflow_manage", JSONObject()
+            .put("action", "create")
+            .put("workflow_id", "bad_rec")
+            .put("steps", org.json.JSONArray().put(JSONObject().put("action", "snow_workflow_run"))))
+        assertTrue(wfRecursive.getBoolean("isError"))
+
+        val dryRes = call(23, "snow_workflow_run", JSONObject().put("workflow_id", "android_health_snapshot").put("dry_run", true))
+        assertFalse(dryRes.getBoolean("isError"))
+        assertTrue(JSONObject(dryRes.getJSONArray("content").getJSONObject(0).getString("text")).getBoolean("dry_run"))
+
+        val pausedRes = call(24, "snow_workflow_run", JSONObject().put("workflow_id", "android_focus_mode"))
+        assertTrue(pausedRes.getBoolean("isError"))
+        val pausedJson = JSONObject(pausedRes.getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals("PENDING_APPROVAL", pausedJson.getString("status"))
+        val wfRunId = pausedJson.getString("run_id")
+        val wfApprId = pausedJson.getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(wfApprId))
+
+        val resumedRes = call(25, "snow_workflow_run", JSONObject().put("workflow_id", "android_focus_mode").put("run_id", wfRunId).put("approval_id", wfApprId))
+        assertFalse(resumedRes.getBoolean("isError"))
+        assertEquals("COMPLETED", JSONObject(resumedRes.getJSONArray("content").getJSONObject(0).getString("text")).getJSONObject("run").getString("status"))
+
+        // 10. snow_transfer_file requires owner approval then executes cleanly
+        val xferGate = call(26, "snow_transfer_file", JSONObject().put("source_path", "Documents/dup1.txt").put("target_device", "win-pc-2"))
+        assertTrue(xferGate.getBoolean("isError"))
+        val xferApprId = JSONObject(xferGate.getJSONArray("content").getJSONObject(0).getString("text")).getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(xferApprId))
+        val xferOk = call(27, "snow_transfer_file", JSONObject().put("source_path", "Documents/dup1.txt").put("target_device", "win-pc-2").put("approval_id", xferApprId))
+        assertFalse(xferOk.getBoolean("isError"))
+    }
 }

@@ -6865,7 +6865,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     "search", "" -> {
                         val query = (params["query"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
                         val pinnedOnly = params["pinned_only"] as? Boolean ?: false
-                        val typeFilter = (params["type"] as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                        val typeFilter = ((params["content_type"] as? String) ?: (params["type"] as? String))
+                    ?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
                         val limit = ((params["limit"] as? Number)?.toInt() ?: 15).coerceIn(1, 30)
                         val matched = _clipboardBufferItems.value.filter { dto ->
                             val hay = (localClipboardFullTextById[dto.itemId] ?: dto.previewText).lowercase(Locale.ROOT)
@@ -6968,7 +6969,240 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     else -> null to "INVALID_PAYLOAD: Unsupported clipboard_search action '$subAction'."
                 }
             }
+            "sync_clipboard", "snow_sync_clipboard" -> {
+                val suppliedText = (params["text"] as? String)
+                val isPinned = (params["is_pinned"] as? Boolean) ?: (params["pin"] as? Boolean) ?: false
+                val targetDev = (params["target_device"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: (params["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val effectiveText = if (!suppliedText.isNullOrBlank()) {
+                    suppliedText
+                } else {
+                    val top = _clipboardBufferItems.value.firstOrNull()
+                    if (top != null) {
+                        localClipboardFullTextById[top.itemId] ?: top.previewText
+                    } else {
+                        ""
+                    }
+                }
+                if (effectiveText.isBlank()) {
+                    return null to "INVALID_PAYLOAD: Provide non-empty 'text' or have an existing item in clipboard buffer to sync."
+                }
+                val bytes = effectiveText.toByteArray(Charsets.UTF_8)
+                if (bytes.size > MAX_CLIPBOARD_TEXT_BYTES) {
+                    return null to "INVALID_PAYLOAD: Clipboard text (${bytes.size} bytes) exceeds 64 KiB limit."
+                }
+                if (!suppliedText.isNullOrBlank()) {
+                    try {
+                        serviceRef?.capabilityDispatcher?.clipboardHandler?.pushClipboard(effectiveText)
+                    } catch (_: Exception) {}
+                    recordIncomingClipboardText(effectiveText)
+                }
+                val eventId = "cb_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                val dto = ClipboardItemDto(
+                    itemId = eventId,
+                    type = "text",
+                    sourceDevice = identity.deviceName,
+                    previewText = effectiveText.take(160),
+                    sizeBytes = bytes.size.toLong(),
+                    timestamp = System.currentTimeMillis() / 1000.0,
+                    isPinned = isPinned,
+                    eventId = eventId,
+                    originDeviceId = identity.deviceId
+                )
+                storeLocalClipboardDto(dto, effectiveText)
+                val targetFilter = if (targetDev != null &&
+                    !targetDev.equals(identity.deviceId, ignoreCase = true) &&
+                    !targetDev.equals(getPermanentDeviceKeyIdentity().snowId, ignoreCase = true)
+                ) {
+                    val peers = collectAllBroadcastClipboardTargets()
+                    val matched = peers.firstOrNull { it.deviceId.equals(targetDev, ignoreCase = true) }
+                    if (matched == null) {
+                        return null to "DEVICE_OFFLINE: Target device '$targetDev' is not currently connected for clipboard sync."
+                    }
+                    val excludeOthers = peers.filterNot { it.deviceId == matched.deviceId }.map { it.deviceId }.toSet()
+                    excludeOthers
+                } else {
+                    emptySet()
+                }
+                val sent = broadcastClipboardToAllPeers(
+                    textPayload = mapOf(
+                        "type" to "text",
+                        "text" to effectiveText,
+                        "content" to effectiveText,
+                        "origin_device_id" to identity.deviceId,
+                        "event_id" to eventId
+                    ),
+                    excludeDeviceIds = targetFilter
+                )
+                mapOf(
+                    "status" to "success",
+                    "success" to true,
+                    "action" to "sync_clipboard",
+                    "item_id" to eventId,
+                    "is_pinned" to isPinned,
+                    "synced_peers" to sent.first,
+                    "storage_mode" to if (sent.first > 0) "mesh_broadcast" else "standalone_local",
+                    "note" to (if (sent.first == 0) (sent.second ?: "Saved locally to clipboard buffer (no peers online)") else "Synced to ${sent.first} peer(s)")
+                ) to null
+            }
             else -> null to "UNSUPPORTED_ACTION: '$action' is not handled by local clipboard buffer."
+        }
+    }
+
+    internal suspend fun executeLocalTransferFile(params: Map<String, Any?>): Pair<Map<String, Any?>?, String?> {
+        val rawPath = ((params["source_path"] as? String)
+            ?: (params["path"] as? String)
+            ?: (params["file_path"] as? String))?.trim().orEmpty()
+        if (rawPath.isEmpty()) {
+            return null to "INVALID_PAYLOAD: 'source_path' (or 'path') is required for snow_transfer_file."
+        }
+        val rawDir = ((params["direction"] as? String) ?: "send").trim().lowercase(Locale.ROOT)
+        val isReceive = rawDir in setOf("receive", "from_device", "pull", "download")
+        val targetId = ((params["target_device"] as? String)
+            ?: (params["device_id"] as? String))?.trim()?.takeIf { it.isNotEmpty() }
+        val sourceId = (params["source_device"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val effectivePeerHint = if (isReceive) (sourceId ?: targetId) else (targetId ?: sourceId)
+
+        val svc = serviceRef ?: return null to "DEVICE_OFFLINE: Background transport service is not active."
+        val fh = svc.capabilityDispatcher.fileHandler
+        val peerCtx = resolveTargetPeerContext(effectivePeerHint)
+        val savedPeer = effectivePeerHint?.let { hint ->
+            _savedDevices.value.firstOrNull {
+                it.deviceId.equals(hint, ignoreCase = true) ||
+                    (!it.snowId.isNullOrBlank() && it.snowId.equals(hint, ignoreCase = true))
+            }
+        }
+        val rc = svc.relayClient
+        val relayReady = rc?.reachabilityState?.value == org.snow.network.ReachabilityState.ONLINE_RELAYED
+        val resolvedPeerId = peerCtx?.deviceId ?: savedPeer?.deviceId
+            ?: (if (relayReady) rc?.targetPeerId?.takeIf { it.isNotBlank() } else null)
+        if (resolvedPeerId.isNullOrBlank()) {
+            return null to "DEVICE_OFFLINE: No target peer is connected for file transfer."
+        }
+
+        val isRelayMode = peerCtx == null ||
+            peerCtx.transportKind == "relay" ||
+            DiscoveryManager.isRelayEndpoint(peerCtx.host) ||
+            (svc.client.connectionState.value != ConnectionState.CONNECTED && relayReady)
+
+        if (isReceive) {
+            val isPeerWindows = (peerCtx?.deviceType ?: savedPeer?.deviceType).equals("windows", ignoreCase = true) ||
+                (peerCtx?.deviceType ?: savedPeer?.deviceType).equals("pc", ignoreCase = true)
+            val actionName = if (isPeerWindows) "android_file_send" else "file_receive_request"
+            val parts = rawPath.replace('\\', '/').trim('/').split('/').filter { it.isNotEmpty() }
+            val reqData: Map<String, Any?> = if (isPeerWindows) {
+                mapOf("device_id" to identity.deviceId, "file_path" to rawPath)
+            } else {
+                mapOf(
+                    "file_name" to (parts.lastOrNull() ?: rawPath),
+                    "subpath" to parts.dropLast(1).joinToString("/"),
+                    "scope" to "transfers",
+                    "transfer_port" to resolveActiveTransferPort(identity.deviceId),
+                    "relay_mode" to isRelayMode,
+                    "relay_source_id" to identity.deviceId
+                )
+            }
+            val (peerResp, peerErr) = dispatchBidirectionalPeerAction(resolvedPeerId, actionName, reqData, 30_000L)
+            if (peerErr != null || peerResp == null) {
+                return null to "PEER_EXECUTION_FAILED: ${peerErr ?: "Peer rejected file receive request."}"
+            }
+            return mapOf(
+                "status" to "success",
+                "success" to true,
+                "direction" to "receive",
+                "source_peer_id" to resolvedPeerId,
+                "source_path" to rawPath,
+                "peer_response" to peerResp
+            ) to null
+        }
+
+        // Direction: send from local Android SAF Transfer Folder -> peer
+        val (segments, pathErr) = fh.validateRelativeSafSegments(rawPath, allowEmpty = false)
+        if (pathErr != null || segments == null || segments.isEmpty()) {
+            val eStatus = pathErr?.get("status")?.toString() ?: "INVALID_PATH"
+            val eMsg = pathErr?.get("error")?.toString() ?: "Invalid relative SAF path."
+            return null to "$eStatus: $eMsg"
+        }
+        val (safRoot, safErr) = fh.resolveSafRootForM44(requireWrite = false)
+        if (safErr != null || safRoot == null) {
+            val eStatus = safErr?.get("status")?.toString() ?: "SAF_FOLDER_NOT_CONFIGURED"
+            val eMsg = safErr?.get("error")?.toString() ?: "Transfer Folder not configured."
+            return null to "$eStatus: $eMsg"
+        }
+        var node: org.snow.capabilities.AndroidFileHandler.SafNode = safRoot
+        for (seg in segments) {
+            val next = node.findChild(seg)
+            if (next == null || !next.exists) {
+                return null to "FILE_NOT_FOUND: '$rawPath' was not found in Android Transfer Folder."
+            }
+            node = next
+        }
+        if (!node.isFile) {
+            return null to "INVALID_PAYLOAD: '$rawPath' is a directory, not a file."
+        }
+        val fileName = node.name ?: segments.last()
+        val stagingFile = File(org.snow.ui.files.SafFolderManager(appContext).getStagingDir(), "mcp_send_${UUID.randomUUID().toString().replace("-", "").take(10)}_$fileName")
+        val transferId = "mcpxfer_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        try {
+            val ins = node.openInputStream()
+                ?: return null to "READ_FAILED: Cannot open '$rawPath' input stream."
+            ins.use { input ->
+                stagingFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            val sizeBytes = stagingFile.length()
+            val sha256 = FileTransferClient.computeSha256(stagingFile)
+            val transferClient = resolveOrCreateTransferClient(requireConnectedAuth = false)
+            if (!isRelayMode && transferClient != null && peerCtx != null && peerCtx.host.isNotBlank()) {
+                val port = peerCtx.transferPort.takeIf { it in 1..65535 } ?: resolveActiveTransferPort(resolvedPeerId)
+                val upRes = transferClient.uploadFile(peerCtx.host, port, stagingFile)
+                if (upRes is FileTransferClient.TransferResult.Success || upRes is FileTransferClient.TransferResult.Duplicate) {
+                    return mapOf(
+                        "status" to "success",
+                        "success" to true,
+                        "direction" to "send",
+                        "transfer_id" to transferId,
+                        "target_device_id" to resolvedPeerId,
+                        "file_name" to fileName,
+                        "bytes_transferred" to sizeBytes,
+                        "sha256" to sha256,
+                        "transport" to "direct_https"
+                    ) to null
+                }
+            }
+            if (rc != null && relayReady) {
+                if (sizeBytes > org.snow.network.RelayClient.MAX_RELAY_TRANSFER_BYTES) {
+                    return null to "PAYLOAD_TOO_LARGE: File exceeds 100 MiB relay transfer limit."
+                }
+                val rRes = rc.sendStreamViaRelay(
+                    targetPeerId = resolvedPeerId,
+                    streamOpener = { stagingFile.inputStream() },
+                    totalSize = sizeBytes,
+                    transferId = transferId,
+                    kind = "file",
+                    fileName = fileName,
+                    sha256 = sha256
+                )
+                val rSt = (rRes["status"] as? String)?.lowercase(Locale.ROOT).orEmpty()
+                if (rSt in setOf("ok", "accepted", "success")) {
+                    return mapOf(
+                        "status" to "success",
+                        "success" to true,
+                        "direction" to "send",
+                        "transfer_id" to transferId,
+                        "target_device_id" to resolvedPeerId,
+                        "file_name" to fileName,
+                        "bytes_transferred" to sizeBytes,
+                        "sha256" to sha256,
+                        "transport" to "remote_relay"
+                    ) to null
+                }
+                return null to "TRANSFER_FAILED: ${(rRes["error"] ?: "Relay file upload failed")}"
+            }
+            return null to "DEVICE_OFFLINE: No reachable direct or relay transport for '$resolvedPeerId'."
+        } finally {
+            try { stagingFile.delete() } catch (_: Exception) {}
         }
     }
 

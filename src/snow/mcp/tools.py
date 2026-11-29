@@ -1,7 +1,7 @@
 """Unified static MCP tool registry for SNOW.
 
 Exposes standardized MCP tools for both Windows and Android capabilities to AI assistants.
-All 68 tools are statically discoverable via list_tools, even when the Core or Android
+All 70 tools are statically discoverable via list_tools, even when the Core or Android
 device is currently offline.
 
 In Phase 8:
@@ -25,7 +25,7 @@ ALL_TOOL_NAMES: List[str] = [meta.name for meta in list_capabilities()]
 
 
 def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
-    """Register all 68 static MCP tools onto the provided FastMCP server instance."""
+    """Register all 70 static MCP tools onto the provided FastMCP server instance."""
     # Wrap server.tool to automatically populate MCP ToolAnnotations (readOnlyHint, destructiveHint)
     _orig_tool = server.tool
 
@@ -114,9 +114,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_battery",
         description="Retrieve battery percentage, power line status, and battery health of the Windows laptop.",
     )
-    async def snow_windows_battery() -> str:
+    async def snow_windows_battery(device_id: str = "") -> str:
         """Query Windows laptop battery telemetry."""
-        result = await bridge.windows_battery()
+        result = await bridge.windows_battery(device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -129,9 +129,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_system_info",
         description="Retrieve Windows system hardware specifications, OS build, and CPU/RAM utilization.",
     )
-    async def snow_windows_system_info() -> str:
+    async def snow_windows_system_info(device_id: str = "") -> str:
         """Query Windows system and hardware telemetry."""
-        result = await bridge.windows_system_info()
+        result = await bridge.windows_system_info(device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -144,9 +144,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_processes",
         description="List running Windows processes with PID, name, and resource usage.",
     )
-    async def snow_windows_processes(limit: int = 25, sort_by: str = "memory") -> str:
+    async def snow_windows_processes(limit: int = 25, sort_by: str = "memory", device_id: str = "") -> str:
         """Query running Windows processes."""
-        result = await bridge.windows_processes(limit=limit, sort_by=sort_by)
+        result = await bridge.windows_processes(limit=limit, sort_by=sort_by, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -177,9 +177,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_file_read",
         description="Read UTF-8 text file contents from authorized directories on the Windows laptop (up to 256 KiB).",
     )
-    async def snow_windows_file_read(file_path: str, max_bytes: int = 262144) -> str:
+    async def snow_windows_file_read(file_path: str, max_bytes: int = 262144, device_id: str = "") -> str:
         """Read a file in approved Windows directories."""
-        result = await bridge.windows_file_read(file_path=file_path, max_bytes=max_bytes)
+        result = await bridge.windows_file_read(file_path=file_path, max_bytes=max_bytes, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -193,11 +193,11 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         description="Write UTF-8 text content atomically to a file in authorized directories on the Windows laptop (up to 256 KiB).",
     )
     async def snow_windows_file_write(
-        file_path: str, content: str, overwrite: bool = False, max_bytes: int = 262144
+        file_path: str, content: str, overwrite: bool = False, max_bytes: int = 262144, device_id: str = ""
     ) -> str:
         """Write content to an approved Windows file path."""
         result = await bridge.windows_file_write(
-            file_path=file_path, content=content, overwrite=overwrite, max_bytes=max_bytes
+            file_path=file_path, content=content, overwrite=overwrite, max_bytes=max_bytes, device_id=device_id
         )
         if not result.get("success", False):
             return json.dumps({
@@ -211,9 +211,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_file_list",
         description="List files within authorized directories on the Windows laptop.",
     )
-    async def snow_windows_file_list(directory_path: str = "", limit: int = 50) -> str:
+    async def snow_windows_file_list(directory_path: str = "", limit: int = 50, device_id: str = "") -> str:
         """List files in approved Windows directories."""
-        result = await bridge.windows_file_list(directory_path=directory_path, limit=limit)
+        result = await bridge.windows_file_list(directory_path=directory_path, limit=limit, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -227,10 +227,10 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         description="Search files recursively matching a query string within authorized directories on the Windows laptop.",
     )
     async def snow_windows_file_search(
-        query: str, root_path: str = "", limit: int = 50
+        query: str, root_path: str = "", limit: int = 50, device_id: str = ""
     ) -> str:
         """Search files recursively within authorized Windows directories."""
-        result = await bridge.windows_file_search(query=query, root_path=root_path, limit=limit)
+        result = await bridge.windows_file_search(query=query, root_path=root_path, limit=limit, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -269,9 +269,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             "3 latest shared clipboard buffer entries when text is empty."
         ),
     )
-    async def snow_windows_clipboard_get() -> str:
+    async def snow_windows_clipboard_get(device_id: str = "") -> str:
         """Read text, image metadata, and recent buffer items from Windows clipboard."""
-        result = await bridge.windows_clipboard_get()
+        result = await bridge.windows_clipboard_get(device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -284,9 +284,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_clipboard_set",
         description="Write text to the Windows laptop clipboard.",
     )
-    async def snow_windows_clipboard_set(text: str) -> str:
+    async def snow_windows_clipboard_set(text: str, device_id: str = "") -> str:
         """Write text to Windows clipboard."""
-        result = await bridge.windows_clipboard_set(text=text)
+        result = await bridge.windows_clipboard_set(text=text, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -406,9 +406,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_android_file_send",
         description="Send a file from Windows to the paired Android phone's Downloads/SNOW directory.",
     )
-    async def snow_android_file_send(source_path: str, device_id: str = "") -> str:
+    async def snow_android_file_send(source_path: str, device_id: str = "", approval_id: str = "") -> str:
         """Send a file to the paired Android device via Core."""
-        result = await bridge.android_file_send(file_path=source_path, device_id=device_id)
+        result = await bridge.android_file_send(file_path=source_path, device_id=device_id, approval_id=approval_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -446,6 +446,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         direction: str = "to_device",
         target_device: str = "",
         source_device: str = "",
+        approval_id: str = "",
     ) -> str:
         """Transfer file between devices."""
         result = await bridge.transfer_file(
@@ -454,6 +455,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             direction=direction,
             target_device=target_device,
             source_device=source_device,
+            approval_id=approval_id,
         )
         if not result.get("success", False):
             return json.dumps({
@@ -503,6 +505,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         message: str,
         mode: str = "intent",
         device_id: str = "",
+        approval_id: str = "",
     ) -> str:
         """Compose SMS on paired Android phone via system intent."""
         result = await bridge.android_send_message(
@@ -510,6 +513,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             message=message,
             mode=mode,
             device_id=device_id,
+            approval_id=approval_id,
         )
         if not result.get("success", False):
             return json.dumps({
@@ -811,9 +815,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_notify",
         description="Display a bounded Windows desktop toast notification with title and message.",
     )
-    async def snow_windows_notify(title: str, message: str) -> str:
+    async def snow_windows_notify(title: str, message: str, device_id: str = "") -> str:
         """Show a native Windows desktop notification."""
-        result = await bridge.windows_notify(title=title, message=message)
+        result = await bridge.windows_notify(title=title, message=message, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -826,9 +830,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         name="snow_windows_lock_screen",
         description="Lock the Windows workstation session cleanly (requires explicit owner approval for AI calls).",
     )
-    async def snow_windows_lock_screen(approval_id: str = "") -> str:
+    async def snow_windows_lock_screen(approval_id: str = "", device_id: str = "") -> str:
         """Lock the Windows host screen via LockWorkStation (approval-gated for AI)."""
-        result = await bridge.windows_lock_screen(approval_id=approval_id)
+        result = await bridge.windows_lock_screen(approval_id=approval_id, device_id=device_id)
         if not result.get("success", False):
             return json.dumps({
                 "success": False,
@@ -987,6 +991,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         message: str,
         user_confirmed: bool = False,
         target_device: str = "",
+        approval_id: str = "",
     ) -> str:
         """Prepare an explicit-consent WhatsApp draft on the target Android phone."""
         result = await bridge.android_whatsapp_send(
@@ -994,6 +999,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             message=message,
             user_confirmed=user_confirmed,
             target_device=target_device,
+            approval_id=approval_id,
         )
         return json.dumps(result, indent=2)
 
@@ -1005,12 +1011,14 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         notification_key: str,
         reply_text: str,
         target_device: str = "",
+        approval_id: str = "",
     ) -> str:
         """Send a direct reply to an active Android notification key."""
         result = await bridge.android_notification_reply(
             notification_key=notification_key,
             reply_text=reply_text,
             target_device=target_device,
+            approval_id=approval_id,
         )
         return json.dumps(result, indent=2)
 
@@ -1021,9 +1029,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             "ctrl+c, ctrl+v, win+e, or approval-gated alt+f4)."
         ),
     )
-    async def snow_windows_hotkey(shortcut: str) -> str:
+    async def snow_windows_hotkey(shortcut: str, approval_id: str = "") -> str:
         """Trigger an allowlisted Windows shortcut chord."""
-        result = await bridge.windows_hotkey(shortcut=shortcut)
+        result = await bridge.windows_hotkey(shortcut=shortcut, approval_id=approval_id)
         return json.dumps(result, indent=2)
 
     @server.tool(
@@ -1059,6 +1067,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         capability: str,
         params: Optional[dict[str, Any]] = None,
         grant_token: str = "",
+        approval_id: str = "",
     ) -> str:
         """Execute a capability across a federated SNOW network boundary."""
         result = await bridge.cross_network_execute(
@@ -1067,6 +1076,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             capability=capability,
             params=params,
             grant_token=grant_token,
+            approval_id=approval_id,
         )
         return json.dumps(result, indent=2)
 
@@ -1178,9 +1188,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             "and Render Hub reachability (strictly secret-redacted)."
         ),
     )
-    async def snow_windows_network_info() -> str:
+    async def snow_windows_network_info(device_id: str = "") -> str:
         """Read secret-redacted Windows network diagnostics."""
-        result = await bridge.windows_network_info()
+        result = await bridge.windows_network_info(device_id=device_id)
         return json.dumps(result, indent=2)
 
     @server.tool(
@@ -1206,12 +1216,14 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         action: str,
         delay_seconds: int = 5,
         approval_id: str = "",
+        device_id: str = "",
     ) -> str:
         """Execute an owner-approved Windows power control action."""
         result = await bridge.windows_power_action(
             action=action,
             delay_seconds=delay_seconds,
             approval_id=approval_id,
+            device_id=device_id,
         )
         return json.dumps(result, indent=2)
 
@@ -1328,6 +1340,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         is_pinned: bool = False,
         limit: int = 15,
         approval_id: str = "",
+        device_id: str = "",
     ) -> str:
         """Search, pin/unpin, or mesh-broadcast shared clipboard items."""
         result = await bridge.clipboard_search(
@@ -1340,6 +1353,62 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             is_pinned=is_pinned,
             limit=limit,
             approval_id=approval_id,
+            device_id=device_id,
+        )
+        return json.dumps(result, indent=2)
+
+    # =========================================================================
+    # V7.1.0 Standalone Android Notification & Device Controls Parity (69..70)
+    # =========================================================================
+
+    @server.tool(
+        name="snow_android_notify",
+        description=(
+            "Post a notification banner on the target Android phone with title, message, and optional validated http/https URL."
+        ),
+    )
+    async def snow_android_notify(
+        title: str,
+        message: str,
+        url: str = "",
+        device_id: str = "",
+    ) -> str:
+        """Display a local notification banner on the Android device."""
+        result = await bridge.android_notify(
+            title=title,
+            message=message,
+            url=url,
+            device_id=device_id,
+        )
+        return json.dumps(result, indent=2)
+
+    @server.tool(
+        name="snow_android_device_controls",
+        description=(
+            "Inspect or control Android volume streams, ringer mode, Do Not Disturb, or wake alert: "
+            "action='status|set_volume|set_ringer_mode|set_dnd|wake_alert' (set_dnd and set_ringer_mode require owner approval)."
+        ),
+    )
+    async def snow_android_device_controls(
+        action: str = "status",
+        stream: str = "media",
+        level: Optional[int] = None,
+        ringer_mode: str = "",
+        enabled: Optional[bool] = None,
+        duration_seconds: int = 5,
+        approval_id: str = "",
+        device_id: str = "",
+    ) -> str:
+        """Inspect or control Android volume streams, ringer mode, DND, or wake alert."""
+        result = await bridge.android_device_controls(
+            action=action,
+            stream=stream,
+            level=level,
+            ringer_mode=ringer_mode,
+            enabled=enabled,
+            duration_seconds=duration_seconds,
+            approval_id=approval_id,
+            device_id=device_id,
         )
         return json.dumps(result, indent=2)
 

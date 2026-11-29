@@ -4378,7 +4378,7 @@
             await withButtonLoading(e.currentTarget, "Testing...", async () => {
                 const res = await apiRequest("/api/mcp/test-local", "POST", {});
                 if (res && res.success) {
-                    showNotificationToast(`All ${res.tools_count || 68} FastMCP tools verified! (${res.latency_ms?.toFixed(1) || "OK"} ms)`, "success");
+                    showNotificationToast(`All ${res.tools_count || 70} FastMCP tools verified! (${res.latency_ms?.toFixed(1) || "OK"} ms)`, "success");
                 } else {
                     showNotificationToast(res?.error || "MCP self-test failed", "error");
                 }
@@ -4796,7 +4796,7 @@
 
         if (isActive) {
             if (statusBadge) {
-                statusBadge.textContent = "Active • 68 Tools Ready";
+                statusBadge.textContent = "Active • 70 Tools Ready";
                 statusBadge.className = "chip chip-emerald";
             }
             if (detailEl) {
