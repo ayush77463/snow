@@ -120,6 +120,9 @@ fun DevicesScreen(
     onResolveNetworkDecision: (merge: Boolean) -> Unit = {},
     transportSnapshots: Map<String, org.snow.network.DeviceTransportSnapshot> = emptyMap(),
     onSwitchDeviceTransport: (deviceId: String, mode: String) -> Unit = { _, _ -> },
+    networks: List<org.snow.ui.SnowNetworkSummary> = emptyList(),
+    onUpdateNetworkPolicy: (networkId: String, policy: String) -> Unit = { _, _ -> },
+    onProposeNetworkMember: (networkId: String, deviceId: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSnowColors.current
@@ -152,19 +155,78 @@ fun DevicesScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Network Identity & Pending Merge Conflict Banner
+        // Multi-Network Membership & Pending Merge Conflict Banner
         item {
+            val displayNetworks = networks.ifEmpty {
+                myNetworkId?.takeIf { it.isNotBlank() }?.let { listOf(org.snow.ui.SnowNetworkSummary(it)) } ?: emptyList()
+            }
             SnowCard(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 16.dp
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = myNetworkId?.takeIf { it.isNotBlank() }?.let { "Shared Network: $it" }
-                            ?: "Standalone (not in a shared network yet)",
-                        style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (!myNetworkId.isNullOrBlank()) colors.accentCyan else colors.textSecondary
-                    )
+                    if (displayNetworks.isEmpty()) {
+                        Text(
+                            text = "Standalone (pair-only / not in a shared network yet)",
+                            style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textSecondary
+                        )
+                    } else {
+                        Text(
+                            text = "Active Networks (${displayNetworks.size})",
+                            style = SnowTypography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = colors.textMuted
+                        )
+                        displayNetworks.forEach { net ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = net.networkId,
+                                        style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.accentCyan
+                                    )
+                                    Text(
+                                        text = "${net.memberDeviceIds.size} peer(s) • Policy: ${if (net.approvalPolicy == "owner_only") "Owner Only" else "All Members Vote"}",
+                                        style = SnowTypography.bodySmall,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TrustTierPill(
+                                        label = "All Vote",
+                                        selected = net.approvalPolicy != "owner_only",
+                                        onClick = { onUpdateNetworkPolicy(net.networkId, "all_members") }
+                                    )
+                                    TrustTierPill(
+                                        label = "Owner",
+                                        selected = net.approvalPolicy == "owner_only",
+                                        onClick = { onUpdateNetworkPolicy(net.networkId, "owner_only") }
+                                    )
+                                }
+                            }
+                            val inviteCandidates = savedDevices.filter { dev ->
+                                dev.deviceId !in net.memberDeviceIds
+                            }
+                            if (inviteCandidates.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    inviteCandidates.take(3).forEach { cand ->
+                                        TrustTierPill(
+                                            label = "+ Invite ${cand.deviceName.take(12)}",
+                                            selected = false,
+                                            onClick = { onProposeNetworkMember(net.networkId, cand.deviceId) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (pendingNetworkDecision != null) {
                         Text(
                             text = "Network conflict with ${pendingNetworkDecision.peerDeviceName}: ${pendingNetworkDecision.localNetworkId} vs ${pendingNetworkDecision.remoteNetworkId}",
@@ -251,7 +313,9 @@ fun DevicesScreen(
             }
         } else {
             items(filteredDevices, key = { it.deviceId.ifBlank { it.snowId ?: it.host } }) { dev ->
+                val snap = transportSnapshots[dev.deviceId]
                 val isActive = isConnected && (
+                    (snap?.activeRoute != null) ||
                     (!activeHost.isNullOrBlank() && dev.host == activeHost) ||
                     (activeHost == "127.0.0.1" && dev.host == "127.0.0.1")
                 )
@@ -259,7 +323,7 @@ fun DevicesScreen(
                     device = dev,
                     isActive = isActive,
                     isBusy = isConnectionBusy,
-                    transportSnapshot = transportSnapshots[dev.deviceId],
+                    transportSnapshot = snap,
                     onConnect = { onConnectDevice(dev) },
                     onDisconnect = onDisconnectDevice,
                     onUnpair = { onUnpairDevice(dev) },
@@ -371,7 +435,11 @@ private fun DeviceListItem(
                             overflow = TextOverflow.Ellipsis
                         )
                         val trustLabel = if (SnowUiRepository.normalizeTrustTier(device.trustTier) == "owner") "Owner" else "Peer"
-                        val relTag = if (device.relationship.equals("external_network", ignoreCase = true)) " • External" else ""
+                        val relTag = when {
+                            device.relationship.equals("direct_peer", ignoreCase = true) -> " • Direct Peer"
+                            device.relationship.equals("external_network", ignoreCase = true) -> " • External"
+                            else -> ""
+                        }
                         Text(
                             text = "${if (isPhone) "Phone" else "PC"} • $transportLabel • $trustLabel$relTag",
                             style = SnowTypography.bodySmall,

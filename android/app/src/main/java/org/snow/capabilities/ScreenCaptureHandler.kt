@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.media.projection.MediaProjection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.snow.network.RelayClient
 import org.snow.security.SafeLog
 import org.snow.transfer.FileTransferClient
 import java.io.File
@@ -19,13 +20,14 @@ import java.util.UUID
  * Consent-gated Android screen capture capability using MediaProjection.
  *
  * Enforces explicit OS-mediated user consent (MediaProjectionManager.createScreenCaptureIntent),
- * bounded image size, and HTTPS streaming upload via port 8766. Never transmits raw
- * image bytes or Base64 over the 64 KiB WSS control plane.
+ * bounded image size, and HTTPS streaming upload via port 8766 (or E2E chunked relay
+ * when on remote relay). Never transmits raw image bytes or Base64 over the 64 KiB control plane.
  */
 class ScreenCaptureHandler(
     private val context: Context,
     private val transferClientProvider: () -> FileTransferClient?
 ) {
+    var relayClientProvider: () -> RelayClient? = { null }
     companion object {
         private const val TAG = "ScreenCaptureHandler"
         const val MAX_IMAGE_WIDTH = 1920
@@ -65,11 +67,15 @@ class ScreenCaptureHandler(
     }
 
     /**
-     * Execute screen capture and upload resulting PNG via authenticated HTTPS port 8766.
+     * Execute screen capture and upload resulting PNG via authenticated HTTPS port 8766
+     * (or E2E chunked relay data plane when remote).
      */
+    @JvmOverloads
     suspend fun captureScreen(
         serverHost: String,
-        transferPort: Int = 8766
+        transferPort: Int = 8766,
+        relayMode: Boolean = false,
+        targetPeerId: String = ""
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
         if (!hasConsent()) {
             SafeLog.w(TAG, "Screen capture rejected: OS-mediated MediaProjection consent required.")
@@ -82,7 +88,9 @@ class ScreenCaptureHandler(
         }
 
         val transferClient = transferClientProvider()
-        if (transferClient == null) {
+        val relayClient = relayClientProvider()
+        val relayAvailable = relayClient != null && relayClient.isSessionAndTunnelVerified()
+        if (transferClient == null && !relayAvailable) {
             SafeLog.e(TAG, "Transfer client unavailable for screenshot upload.")
             return@withContext mapOf(
                 "success" to false,
@@ -134,33 +142,79 @@ class ScreenCaptureHandler(
             // 3. Compute SHA-256
             val sha256 = FileTransferClient.computeSha256(tempFile)
 
-            // 4. Upload via authenticated HTTPS
-            val uploadRes = transferClient.uploadFile(
-                serverHost = serverHost,
-                transferPort = transferPort,
-                file = tempFile
-            )
-
-            if (uploadRes !is FileTransferClient.TransferResult.Success) {
-                val errMsg = if (uploadRes is FileTransferClient.TransferResult.Error) uploadRes.message else "Upload failed"
-                SafeLog.e(TAG, "Failed uploading screen capture: $errMsg")
-                return@withContext mapOf(
-                    "success" to false,
-                    "status" to "UPLOAD_FAILED",
-                    "error" to "HTTPS transfer failed: $errMsg"
+            // 4. Upload via authenticated HTTPS or E2E chunked relay
+            val isExplicitRelay = relayMode ||
+                serverHost.equals("relay", ignoreCase = true) ||
+                serverHost.equals("render-hub", ignoreCase = true)
+            var uploadRes: FileTransferClient.TransferResult? = null
+            if (!isExplicitRelay && transferClient != null && serverHost.isNotBlank()) {
+                uploadRes = transferClient.uploadFile(
+                    serverHost = serverHost,
+                    transferPort = transferPort,
+                    file = tempFile
                 )
             }
 
-            val transferId = uploadRes.transferId
+            if (uploadRes is FileTransferClient.TransferResult.Success) {
+                val transferId = uploadRes.transferId
+                SafeLog.i(TAG, "Android screen captured and uploaded successfully (file=$fileName, size=$sizeBytes).")
+                return@withContext mapOf(
+                    "success" to true,
+                    "status" to "SUCCESS",
+                    "file_name" to fileName,
+                    "size_bytes" to sizeBytes,
+                    "sha256" to sha256,
+                    "transfer_id" to transferId
+                )
+            }
 
-            SafeLog.i(TAG, "Android screen captured and uploaded successfully (file=$fileName, size=$sizeBytes).")
+            // Fallback to E2E Relay chunked transfer when remote or LAN HTTP is unreachable
+            val effRelayPeer = targetPeerId.trim().takeIf { it.isNotBlank() }
+                ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+                ?: runCatching {
+                    org.snow.ui.SnowUiRepository.getInstance(context).resolveTargetPeerContext()?.deviceId
+                }.getOrNull()
+                ?: ""
+            if (relayClient != null && relayClient.isSessionAndTunnelVerified() && effRelayPeer.isNotBlank()) {
+                val txId = "scr_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                val relayRes = relayClient.sendFileViaRelay(
+                    targetPeerId = effRelayPeer,
+                    sourceFile = tempFile,
+                    transferId = txId,
+                    kind = "screenshot",
+                    fileName = fileName,
+                    mimeType = "image/png",
+                    sha256 = sha256
+                )
+                val rStatus = (relayRes["status"] as? String)?.lowercase().orEmpty()
+                if (rStatus == "ok" || rStatus == "accepted" || rStatus == "success") {
+                    SafeLog.i(TAG, "Android screen captured and uploaded over E2E relay (file=$fileName, size=$sizeBytes).")
+                    return@withContext mapOf(
+                        "success" to true,
+                        "status" to "SUCCESS",
+                        "file_name" to fileName,
+                        "size_bytes" to sizeBytes,
+                        "sha256" to sha256,
+                        "transfer_id" to txId,
+                        "transport" to "remote_relay",
+                        "route_badge" to "Remote • Uses Data",
+                        "relay_staged" to true
+                    )
+                }
+                val rErr = (relayRes["error"] as? String) ?: "Relay upload failed"
+                return@withContext mapOf(
+                    "success" to false,
+                    "status" to "UPLOAD_FAILED",
+                    "error" to "Relay transfer failed: $rErr"
+                )
+            }
+
+            val errMsg = if (uploadRes is FileTransferClient.TransferResult.Error) uploadRes.message else "Upload failed"
+            SafeLog.e(TAG, "Failed uploading screen capture: $errMsg")
             return@withContext mapOf(
-                "success" to true,
-                "status" to "SUCCESS",
-                "file_name" to fileName,
-                "size_bytes" to sizeBytes,
-                "sha256" to sha256,
-                "transfer_id" to transferId
+                "success" to false,
+                "status" to "UPLOAD_FAILED",
+                "error" to "HTTPS transfer failed: $errMsg"
             )
 
         } catch (e: Exception) {

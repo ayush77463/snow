@@ -113,10 +113,12 @@ class PairingFlow(
      *
      * @return true if the verification request was successfully dispatched.
      */
+    @JvmOverloads
     fun submitPin(
         pin: String,
         client: SnowWebSocketClient,
         targetDeviceId: String? = null,
+        pairingMode: String = "join_network",
         onStateChanged: ((PairingState) -> Unit)? = null
     ): Boolean {
         // Enforce 6-digit format validation
@@ -170,6 +172,9 @@ class PairingFlow(
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
             "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
         )
+        if (pairingMode != "join_network") {
+            requestData["pairing_mode"] = pairingMode
+        }
         appendLocalPeerMetadata(requestData)
 
         client.sendRequest(
@@ -188,11 +193,13 @@ class PairingFlow(
     /**
      * Submit a single-use QR handshake token directly to the host (zero 6-digit PIN entry).
      */
+    @JvmOverloads
     fun submitHandshakeToken(
         handshakeToken: String,
         networkId: String? = null,
         client: SnowWebSocketClient,
         targetDeviceId: String? = null,
+        pairingMode: String = "join_network",
         onStateChanged: ((PairingState) -> Unit)? = null
     ): Boolean {
         val cleanToken = handshakeToken.trim()
@@ -229,8 +236,11 @@ class PairingFlow(
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
             "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
         )
-        if (!networkId.isNullOrBlank()) {
+        if (!networkId.isNullOrBlank() && pairingMode != "pair_only") {
             requestData["network_id"] = networkId.trim().uppercase()
+        }
+        if (pairingMode != "join_network") {
+            requestData["pairing_mode"] = pairingMode
         }
         appendLocalPeerMetadata(requestData)
 

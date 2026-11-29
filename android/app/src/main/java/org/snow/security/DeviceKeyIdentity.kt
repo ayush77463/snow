@@ -64,7 +64,9 @@ class DeviceKeyIdentity private constructor(
         expiresAt: Long,
         deviceId: String,
         networkId: String = "",
-        audience: String = "render-hub-tunnel"
+        audience: String = "render-hub-tunnel",
+        networkIds: List<String>? = null,
+        peerSnowIds: List<String>? = null
     ): String {
         val canonicalMsg = canonicalDeviceHubChallengeMessage(
             challengeId = challengeId,
@@ -74,7 +76,9 @@ class DeviceKeyIdentity private constructor(
             publicKeyB64 = publicKeyB64,
             deviceId = deviceId,
             networkId = networkId,
-            audience = audience
+            audience = audience,
+            networkIds = networkIds,
+            peerSnowIds = peerSnowIds
         )
         return signMessage(canonicalMsg)
     }
@@ -109,7 +113,29 @@ class DeviceKeyIdentity private constructor(
         const val SEED_BYTES = 32
         const val PUBKEY_BYTES = 32
         val SNOW_ID_REGEX = Regex("^SNW-[A-Z0-9]{4}-[A-Z0-9]{4}$")
+        val NETWORK_ID_REGEX = Regex("^SNW-NET-[A-F0-9]{8}$")
         private val secureRandom = SecureRandom()
+
+        fun normalizeNetworkIds(networkIds: List<String>? = null, primaryNetworkId: String = ""): List<String> {
+            val out = sortedSetOf<String>()
+            val cleanPrim = primaryNetworkId.trim().uppercase(Locale.ROOT)
+            if (NETWORK_ID_REGEX.matches(cleanPrim)) out.add(cleanPrim)
+            networkIds?.forEach { raw ->
+                val cand = raw.trim().uppercase(Locale.ROOT)
+                if (NETWORK_ID_REGEX.matches(cand)) out.add(cand)
+            }
+            return out.toList()
+        }
+
+        fun normalizePeerSnowIds(peerSnowIds: List<String>? = null, selfSnowId: String = ""): List<String> {
+            val cleanSelf = selfSnowId.trim().uppercase(Locale.ROOT)
+            val out = sortedSetOf<String>()
+            peerSnowIds?.forEach { raw ->
+                val cand = raw.trim().uppercase(Locale.ROOT)
+                if (cand.isNotEmpty() && cand != cleanSelf && SNOW_ID_REGEX.matches(cand)) out.add(cand)
+            }
+            return out.toList()
+        }
 
         fun generate(createdAt: String = org.snow.protocol.SnowMessage.currentIsoTimestamp()): DeviceKeyIdentity {
             val seed = ByteArray(SEED_BYTES)
@@ -175,20 +201,34 @@ class DeviceKeyIdentity private constructor(
             publicKeyB64: String,
             deviceId: String,
             networkId: String = "",
-            audience: String = "render-hub-tunnel"
+            audience: String = "render-hub-tunnel",
+            networkIds: List<String>? = null,
+            peerSnowIds: List<String>? = null
         ): ByteArray {
             val canonicalPub = encodeEd25519Pubkey(decodeEd25519Pubkey(publicKeyB64))
-            val fields = listOf(
+            val cleanSnow = snowId.trim().uppercase(Locale.ROOT)
+            val cleanNet = networkId.trim().uppercase(Locale.ROOT)
+            val normalizedNets = normalizeNetworkIds(networkIds, primaryNetworkId = cleanNet)
+            val normalizedPeers = normalizePeerSnowIds(peerSnowIds, selfSnowId = cleanSnow)
+            val fields = mutableListOf(
                 "snow-device-hub-v1",
                 challengeId.trim(),
                 nonce.trim(),
                 expiresAt.toString(),
-                snowId.trim().uppercase(Locale.ROOT),
+                cleanSnow,
                 canonicalPub,
                 deviceId.trim(),
-                networkId.trim().uppercase(Locale.ROOT),
+                cleanNet,
                 audience.trim().ifBlank { "render-hub-tunnel" }
             )
+            val includeNets = normalizedNets.size > 1 ||
+                (normalizedNets.size == 1 && normalizedNets[0] != cleanNet && networkIds != null)
+            if (includeNets || normalizedPeers.isNotEmpty()) {
+                fields.add(normalizedNets.joinToString(","))
+                if (normalizedPeers.isNotEmpty()) {
+                    fields.add(normalizedPeers.joinToString(","))
+                }
+            }
             for (f in fields) {
                 require(!f.contains('|') && !f.contains('\n') && !f.contains('\r') && !f.contains('\u0000')) {
                     "Challenge message field contains invalid delimiter or control character."

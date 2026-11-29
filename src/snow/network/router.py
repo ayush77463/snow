@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -2450,14 +2451,165 @@ class SessionRouter:
             return None
 
         device_id = node.device_id
-        msg = SnowMessage.create_request(action=action, data=clean_data)
+        send_data = dict(clean_data)
+        tm = getattr(self.capability_engine, "transfer_manager", None) if self.capability_engine else None
+        if tm is None and self.ws_server is not None:
+            tm = getattr(self.ws_server, "transfer_manager", None)
+
+        effective_timeout = float(timeout)
+        relay_file_streamer = getattr(self.relay_client, "send_file_via_relay", None)
+
+        # Binary E2E data plane for file uploads, receives, clipboard media/files, and captures over relay
+        if action == "file_send_request" and callable(relay_file_streamer):
+            tx_id = str(send_data.get("transfer_id") or "").strip()
+            rec = tm.get_transfer(tx_id) if (tm is not None and tx_id) else None
+            src_path = Path(rec.file_path) if (rec is not None and getattr(rec, "file_path", None)) else None
+            decl_size = int(send_data.get("file_size") or (rec.file_size if rec else 0) or 0)
+            from snow.network.relay_client import MAX_RELAY_TRANSFER_BYTES
+            if decl_size > MAX_RELAY_TRANSFER_BYTES:
+                return {
+                    "success": False,
+                    "status": "RELAY_QUOTA_EXCEEDED",
+                    "max_relay_bytes": MAX_RELAY_TRANSFER_BYTES,
+                    "error": "File exceeds the 100 MiB Remote Relay transfer cap. Connect via USB, Hotspot, or Wi-Fi LAN.",
+                    "target_device_id": device_id,
+                    "attempted_transports": attempted_transports,
+                    "routing": {
+                        "tier": "Tier 3.75 (Remote E2E Relay Tunnel)",
+                        "transport": "remote_relay",
+                        "reachability": "ONLINE_RELAYED",
+                        "target_device_id": device_id,
+                    },
+                }
+            if src_path is not None and src_path.is_file():
+                if tm is not None and hasattr(tm, "update_transfer_route"):
+                    tm.update_transfer_route(tx_id, transport="remote_relay", transport_badge="Remote • Uses Data")
+                stream_res = await relay_file_streamer(
+                    device_id,
+                    src_path,
+                    transfer_id=tx_id,
+                    kind="file",
+                    file_name=str(send_data.get("file_name") or src_path.name),
+                    sha256=str(send_data.get("sha256") or (rec.sha256 if rec else "") or ""),
+                    progress_cb=(lambda off, tot: tm.update_offset(tx_id, off)) if tm is not None else None,
+                    cancel_check=(lambda: rec.status.value == "CANCELLED") if rec is not None else None,
+                    wait_ack=True,
+                    ack_timeout=max(float(timeout), 60.0),
+                )
+                if not stream_res.get("success"):
+                    return {
+                        "success": False,
+                        "status": str(stream_res.get("status") or "TRANSFER_FAILED"),
+                        "error": str(stream_res.get("error") or "Relay file stream failed."),
+                        "target_device_id": device_id,
+                        "attempted_transports": attempted_transports,
+                        "routing": {
+                            "tier": "Tier 3.75 (Remote E2E Relay Tunnel)",
+                            "transport": "remote_relay",
+                            "reachability": "ONLINE_RELAYED",
+                            "target_device_id": device_id,
+                        },
+                    }
+                send_data["relay_staged"] = True
+            send_data["relay_mode"] = True
+            send_data["route_badge"] = "Remote • Uses Data"
+            effective_timeout = max(effective_timeout, 60.0)
+
+        elif action in ("file_receive_request", "android_file_receive", "snow_android_file_receive"):
+            tx_id = str(send_data.get("transfer_id") or uuid.uuid4().hex).strip()
+            send_data["transfer_id"] = tx_id
+            send_data["relay_mode"] = True
+            send_data["route_badge"] = "Remote • Uses Data"
+            if tm is not None and tm.get_transfer(tx_id) is None:
+                from snow.transfer.manager import TransferDirection
+                clean_fn = Path(str(send_data.get("file_name") or "remote_file.bin")).name
+                try:
+                    tm.create_transfer(
+                        device_id=device_id,
+                        file_name=clean_fn,
+                        file_size=int(send_data.get("file_size") or 0),
+                        sha256=str(send_data.get("sha256") or ("0" * 64)),
+                        direction=TransferDirection.UPLOAD,
+                        transfer_id=tx_id,
+                        transport="remote_relay",
+                        transport_badge="Remote • Uses Data",
+                    )
+                except Exception:
+                    pass
+            elif tm is not None and hasattr(tm, "update_transfer_route"):
+                tm.update_transfer_route(tx_id, transport="remote_relay", transport_badge="Remote • Uses Data")
+            effective_timeout = max(effective_timeout, 90.0)
+
+        elif action == "clipboard_push" and callable(relay_file_streamer):
+            cb_type = str(send_data.get("type") or "").strip().lower()
+            send_data["relay_mode"] = True
+            send_data["route_badge"] = "Remote • Uses Data"
+            if cb_type == "image":
+                tx_id = str(send_data.get("transfer_id") or "").strip()
+                rec = tm.get_transfer(tx_id) if (tm is not None and tx_id) else None
+                if rec is not None and getattr(rec, "file_path", None) and Path(rec.file_path).is_file():
+                    tm.update_transfer_route(tx_id, transport="remote_relay", transport_badge="Remote • Uses Data")
+                    await relay_file_streamer(
+                        device_id,
+                        rec.file_path,
+                        transfer_id=tx_id,
+                        kind="clipboard_image",
+                        file_name=str(send_data.get("file_name") or Path(rec.file_path).name),
+                        mime_type=str(send_data.get("mime_type") or "image/png"),
+                        sha256=str(send_data.get("sha256") or rec.sha256 or ""),
+                        item_id=str(send_data.get("item_id") or ""),
+                        wait_ack=True,
+                        ack_timeout=max(float(timeout), 30.0),
+                    )
+                    send_data["relay_staged"] = True
+            elif cb_type in ("file", "file_bundle"):
+                staged_ok = True
+                for entry in list(send_data.get("files") or []):
+                    if not isinstance(entry, dict):
+                        continue
+                    f_tid = str(entry.get("transfer_id") or "").strip()
+                    rec = tm.get_transfer(f_tid) if (tm is not None and f_tid) else None
+                    if rec is not None and getattr(rec, "file_path", None) and Path(rec.file_path).is_file():
+                        tm.update_transfer_route(f_tid, transport="remote_relay", transport_badge="Remote • Uses Data")
+                        sres = await relay_file_streamer(
+                            device_id,
+                            rec.file_path,
+                            transfer_id=f_tid,
+                            kind="clipboard_file",
+                            file_name=str(entry.get("file_name") or entry.get("name") or Path(rec.file_path).name),
+                            mime_type=str(entry.get("mime_type") or "application/octet-stream"),
+                            sha256=str(entry.get("sha256") or rec.sha256 or ""),
+                            item_id=str(send_data.get("item_id") or ""),
+                            wait_ack=True,
+                            ack_timeout=max(float(timeout), 45.0),
+                        )
+                        if sres.get("success"):
+                            entry["relay_staged"] = True
+                        else:
+                            staged_ok = False
+                send_data["relay_staged"] = staged_ok
+            effective_timeout = max(effective_timeout, 45.0)
+
+        elif action in (
+            "android_screenshot",
+            "snow_android_screenshot",
+            "android_camera_capture",
+            "snow_android_camera_capture",
+        ):
+            tx_id = str(send_data.get("transfer_id") or uuid.uuid4().hex).strip()
+            send_data["transfer_id"] = tx_id
+            send_data["relay_mode"] = True
+            send_data["route_badge"] = "Remote • Uses Data"
+            effective_timeout = max(effective_timeout, 45.0)
+
+        msg = SnowMessage.create_request(action=action, data=send_data)
 
         try:
             sent = await self.relay_client.send_message(device_id, msg)
             if not sent:
                 return None
 
-            resp = await self.relay_client.receive_message(device_id, timeout=timeout)
+            resp = await self.relay_client.receive_message(device_id, timeout=effective_timeout)
             if resp:
                 node.reachability_state = ReachabilityState.ONLINE_RELAYED
                 node.transport = "remote_relay"
@@ -2477,9 +2629,14 @@ class SessionRouter:
                     "error": err_text,
                     "target_device_id": device_id,
                     "attempted_transports": attempted_transports,
+                    "transport": "remote_relay",
+                    "transport_type": "remote_relay",
+                    "transport_badge": "Remote • Uses Data",
+                    "route_badge": "Remote • Uses Data",
                     "routing": {
                         "tier": "Tier 3.75 (Remote E2E Relay Tunnel)",
                         "transport": "remote_relay",
+                        "transport_badge": "Remote • Uses Data",
                         "reachability": "ONLINE_RELAYED",
                         "target_device_id": device_id,
                     },

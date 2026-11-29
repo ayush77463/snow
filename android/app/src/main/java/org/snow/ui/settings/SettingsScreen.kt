@@ -152,6 +152,8 @@ fun SettingsScreen(
     androidMcpError: String? = null,
     authorizedOAuthClients: List<org.snow.mcp.AuthorizedOAuthClientSummary> = emptyList(),
     onRevokeOAuthClient: (String) -> Unit = {},
+    pairedPeersCount: Int = 0,
+    relayVerifiedCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -451,6 +453,16 @@ fun SettingsScreen(
                         title = "Always-On Remote Access",
                         checked = alwaysOnRemoteAccess,
                         onCheckedChange = onToggleAlwaysOnRemoteAccess
+                    )
+                    Text(
+                        text = if (alwaysOnRemoteAccess) {
+                            "Multiplexed E2E Render Hub active for $pairedPeersCount paired peer(s)" +
+                                if (relayVerifiedCount > 0) " ($relayVerifiedCount connected)" else ""
+                        } else {
+                            "Connect over Internet when away from local Wi-Fi or USB"
+                        },
+                        style = SnowTypography.bodySmall,
+                        color = colors.textMuted
                     )
 
                     Divider(color = colors.borderSubtle, modifier = Modifier.padding(vertical = 10.dp))

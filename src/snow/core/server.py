@@ -7,8 +7,10 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from typing import Any, List, Optional
+import uuid
 
 from snow.capabilities.engine import CapabilityEngine
 from snow.capabilities.windows import (
@@ -178,6 +180,7 @@ class SnowCoreServer:
             on_usb_attached=self._on_usb_attached,
             on_usb_detached=self._on_usb_detached,
         )
+        self.ws_server.usb_watcher = self.usb_watcher
         self.session_router.usb_status_provider = self._usb_status_for_device
         self.relay_client: Optional[Any] = None
         self.relay_enabled: bool = getattr(self.config, "relay_enabled", False)
@@ -1061,6 +1064,45 @@ class SnowCoreServer:
                 return cand
         return ""
 
+    def _get_all_active_network_ids(self) -> list[str]:
+        """Return deduplicated sorted active SNW-NET-XXXXXXXX memberships from SQLite DB."""
+        from snow.security.identity import is_valid_network_id
+
+        db = getattr(self, "db_manager", None)
+        found: set[str] = set()
+        if db is not None and hasattr(db, "list_networks"):
+            try:
+                for net in db.list_networks() or []:
+                    cand = str((net or {}).get("network_id") or "").strip().upper()
+                    status = str((net or {}).get("status") or "ACTIVE").strip().upper()
+                    if is_valid_network_id(cand) and status == "ACTIVE":
+                        found.add(cand)
+            except Exception:
+                pass
+        primary = self._get_shared_active_network_id()
+        if primary:
+            found.add(primary)
+        return sorted(found)
+
+    def _get_paired_peer_snow_ids(self) -> list[str]:
+        """Return deduplicated sorted SNOW IDs of all locally paired peers."""
+        from snow.relay.auth import is_valid_snow_id
+
+        db = getattr(self, "db_manager", None)
+        if db is None or not hasattr(db, "list_paired_devices"):
+            return []
+        found: set[str] = set()
+        try:
+            for peer in db.list_paired_devices() or []:
+                sid = str(getattr(peer, "snow_id", None) or "").strip().upper()
+                if not sid and hasattr(db, "get_setting"):
+                    sid = str(db.get_setting(f"peer_snow_id:{getattr(peer, 'device_id', '')}") or "").strip().upper()
+                if sid and is_valid_snow_id(sid):
+                    found.add(sid)
+        except Exception:
+            pass
+        return sorted(found)
+
     def _load_instance_device_key(self):
         """Load DeviceKeyIdentity scoped to db_manager's directory if present, else default data dir."""
         from snow.security.identity import load_or_create_device_key_identity
@@ -1302,6 +1344,7 @@ class SnowCoreServer:
         merge_tx_id: Optional[str] = None,
         client_merge_approved: bool = False,
         surviving_network_id: Optional[str] = None,
+        pairing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Join a remote Render Hub rendezvous slot and execute E2E TLS pair_request."""
         import aiohttp
@@ -1428,6 +1471,8 @@ class SnowCoreServer:
                 pair_payload["client_merge_approved"] = True
             if surviving_network_id:
                 pair_payload["surviving_network_id"] = surviving_network_id
+            if pairing_mode:
+                pair_payload["pairing_mode"] = pairing_mode
 
             pair_msg = SnowMessage.create_request(action="pair_request", data=pair_payload)
             sent_ok = await bs_client.send_message(host_dev_id, pair_msg)
@@ -1524,6 +1569,7 @@ class SnowCoreServer:
         surviving_network_id: Optional[str] = None,
         use_rendezvous: bool = False,
         snow_id: str = "",
+        pairing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Establish outbound TLS/WSS peer connection (or Render Hub rendezvous), register in NodeRegistry and DB."""
         if use_rendezvous and not (host or "").strip():
@@ -1538,6 +1584,7 @@ class SnowCoreServer:
                 merge_tx_id=merge_tx_id,
                 client_merge_approved=client_merge_approved,
                 surviving_network_id=surviving_network_id,
+                pairing_mode=pairing_mode,
             )
 
         if not (host or "").strip():
@@ -1562,6 +1609,7 @@ class SnowCoreServer:
             merge_tx_id=merge_tx_id,
             client_merge_approved=client_merge_approved,
             surviving_network_id=surviving_network_id,
+            pairing_mode=pairing_mode,
         )
         if not res.success or not res.remote_device_id:
             await client.close()
@@ -1923,23 +1971,30 @@ class SnowCoreServer:
             dev_ident = getattr(self, "device_identity", None) or load_or_create_device_identity()
             local_dev_id = str(getattr(dev_ident, "device_id", "") or "").strip() or "desktop-core"
             canonical_snow = str(dev_key.snow_id or "").strip().upper()
-            shared_net_id = self._get_shared_active_network_id()
+            all_net_ids = self._get_all_active_network_ids()
+            shared_net_id = all_net_ids[0] if all_net_ids else self._get_shared_active_network_id()
+            paired_snow_ids = self._get_paired_peer_snow_ids()
         except Exception as exc:
             return False, "", "", f"Failed loading Ed25519 device identity: {exc}"
 
         base = hub_http_url.rstrip("/")
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as sess:
+                ch_body: dict[str, Any] = {
+                    "auth_kind": "device",
+                    "network_id": shared_net_id,
+                    "public_key": dev_key.public_key_b64,
+                    "device_id": local_dev_id,
+                    "snow_id": canonical_snow,
+                    "audience": "render-hub-tunnel",
+                }
+                if all_net_ids:
+                    ch_body["network_ids"] = all_net_ids
+                if paired_snow_ids:
+                    ch_body["peer_snow_ids"] = paired_snow_ids
                 async with sess.post(
                     f"{base}/v1/hub/challenge",
-                    json={
-                        "auth_kind": "device",
-                        "network_id": shared_net_id,
-                        "public_key": dev_key.public_key_b64,
-                        "device_id": local_dev_id,
-                        "snow_id": canonical_snow,
-                        "audience": "render-hub-tunnel",
-                    },
+                    json=ch_body,
                 ) as ch_resp:
                     ch_data = await ch_resp.json(content_type=None)
                     if ch_resp.status != 200 or not isinstance(ch_data, dict) or not ch_data.get("challenge_id"):
@@ -1952,18 +2007,25 @@ class SnowCoreServer:
                     device_id=local_dev_id,
                     network_id=shared_net_id,
                     audience="render-hub-tunnel",
+                    network_ids=all_net_ids if all_net_ids else None,
+                    peer_snow_ids=paired_snow_ids if paired_snow_ids else None,
                 )
+                sess_body: dict[str, Any] = {
+                    "challenge_id": ch_data["challenge_id"],
+                    "network_id": shared_net_id,
+                    "public_key": dev_key.public_key_b64,
+                    "signature": sig_b64,
+                    "device_id": local_dev_id,
+                    "snow_id": canonical_snow,
+                    "audience": "render-hub-tunnel",
+                }
+                if all_net_ids:
+                    sess_body["network_ids"] = all_net_ids
+                if paired_snow_ids:
+                    sess_body["peer_snow_ids"] = paired_snow_ids
                 async with sess.post(
                     f"{base}/v1/hub/session",
-                    json={
-                        "challenge_id": ch_data["challenge_id"],
-                        "network_id": shared_net_id,
-                        "public_key": dev_key.public_key_b64,
-                        "signature": sig_b64,
-                        "device_id": local_dev_id,
-                        "snow_id": canonical_snow,
-                        "audience": "render-hub-tunnel",
-                    },
+                    json=sess_body,
                 ) as sess_resp:
                     sess_data = await sess_resp.json(content_type=None)
                     token = str((sess_data or {}).get("token") or "").strip()
@@ -2244,6 +2306,14 @@ class SnowCoreServer:
                 if self._relay_supervisor_wake is not None:
                     self._relay_supervisor_wake.set()
 
+            all_net_ids = self._get_all_active_network_ids()
+            paired_snow_ids = self._get_paired_peer_snow_ids()
+            staging_root = (
+                Path(self.storage_manager.root_dir) / ".relay_staging"
+                if getattr(self, "storage_manager", None) and getattr(self.storage_manager, "root_dir", None)
+                else None
+            )
+
             client = RelayTunnelClient(
                 relay_url=self.relay_url,
                 device_id=local_dev_id,
@@ -2254,6 +2324,9 @@ class SnowCoreServer:
                 hub_token=hub_token,
                 network_id=shared_net_id,
                 snow_id=dev_snow,
+                network_ids=all_net_ids,
+                peer_snow_ids=paired_snow_ids,
+                staging_dir=staging_root,
                 on_disconnected=_on_relay_drop,
             )
 
@@ -2265,8 +2338,18 @@ class SnowCoreServer:
             async def _relay_request_dispatcher(source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
                 return await self._handle_incoming_relay_request(source_id, req)
 
+            def _relay_file_validator(source_id: str, _meta: dict[str, Any]) -> bool:
+                return bool(self.db_manager and self.db_manager.get_paired_device(source_id))
+
+            def _relay_progress_cb(_source_id: str, tx_id: str, offset: int, _total: int) -> None:
+                if getattr(self, "transfer_manager", None):
+                    self.transfer_manager.update_offset(tx_id, offset)
+
             client.request_dispatcher = _relay_request_dispatcher
             client.media_frame_handler = self._handle_incoming_relay_media_frame
+            client.file_receive_validator = _relay_file_validator
+            client.file_receive_handler = self._handle_incoming_relay_file
+            client.file_progress_handler = _relay_progress_cb
 
             connected = await client.connect()
             if connected:
@@ -2396,7 +2479,16 @@ class SnowCoreServer:
         if self.relay_client is not None and bool(getattr(self.relay_client, "_is_connected", False)):
             cur_group = str(getattr(self.relay_client, "group_id", "") or "")
             cur_net = str(getattr(self.relay_client, "network_id", "") or "").strip().upper()
-            if cur_group == desired_group_id and cur_net == shared_net_id:
+            cur_nets = sorted(getattr(self.relay_client, "network_ids", []) or [])
+            cur_peers = sorted(getattr(self.relay_client, "peer_snow_ids", []) or [])
+            all_nets = self._get_all_active_network_ids()
+            paired_peers = self._get_paired_peer_snow_ids()
+            if (
+                cur_group == desired_group_id
+                and cur_net == shared_net_id
+                and cur_nets == all_nets
+                and cur_peers == paired_peers
+            ):
                 return self.get_relay_status()
 
         return await self.configure_relay(enabled=True, group_id=desired_group_id)
@@ -2426,6 +2518,74 @@ class SnowCoreServer:
                 logger.debug("Background relay resync error: %s", exc)
 
         self._resync_task = asyncio.create_task(_bg_resync())
+
+    async def _handle_incoming_relay_file(
+        self,
+        source_id: str,
+        meta: dict[str, Any],
+        tmp_part: Path,
+    ) -> dict[str, Any]:
+        """Verify, atomically commit, and register a completed E2E SNOW_FILE_CHUNK upload."""
+        paired = self.db_manager.get_paired_device(source_id) if self.db_manager else None
+        if not paired:
+            return {"success": False, "status": "UNAUTHORIZED", "error": "Peer not paired."}
+
+        tx_id = str(meta.get("transfer_id") or uuid.uuid4().hex).strip()
+        kind = str(meta.get("kind") or "file").strip().lower()
+        clean_name = Path(str(meta.get("file_name") or f"relay_{tx_id[:8]}.bin").strip()).name
+        sha256_hex = str(meta.get("verified_sha256") or meta.get("sha256") or "").strip().lower()
+        size_bytes = int(meta.get("verified_size") if meta.get("verified_size") is not None else (meta.get("total_size") or 0))
+
+        dest_path = (
+            self.storage_manager.resolve_destination_path(clean_name)
+            if getattr(self, "storage_manager", None) is not None
+            else (Path(tmp_part).parent / clean_name)
+        )
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.move, str(tmp_part), str(dest_path))
+
+        tm = getattr(self, "transfer_manager", None)
+        if tm is not None:
+            from snow.transfer.manager import TransferDirection
+            rec = tm.get_transfer(tx_id)
+            if rec is None:
+                try:
+                    rec = tm.create_transfer(
+                        device_id=source_id,
+                        file_name=dest_path.name,
+                        file_size=size_bytes,
+                        sha256=sha256_hex or ("0" * 64),
+                        direction=TransferDirection.UPLOAD,
+                        transfer_id=tx_id,
+                        file_path=str(dest_path),
+                        transport="remote_relay",
+                        transport_badge="Remote • Uses Data",
+                    )
+                except Exception:
+                    rec = None
+            else:
+                rec.file_path = str(dest_path)
+                rec.file_name = dest_path.name
+                rec.file_size = size_bytes
+                if sha256_hex and len(sha256_hex) == 64:
+                    rec.sha256 = sha256_hex
+                tm.update_transfer_route(tx_id, transport="remote_relay", transport_badge="Remote • Uses Data")
+            if rec is not None:
+                tm.mark_completed(tx_id)
+
+        return {
+            "success": True,
+            "status": "SUCCESS",
+            "transfer_id": tx_id,
+            "kind": kind,
+            "file_name": dest_path.name,
+            "sha256": sha256_hex,
+            "size_bytes": size_bytes,
+            "saved_path": str(dest_path),
+            "transport": "remote_relay",
+            "transport_badge": "Remote • Uses Data",
+            "route_badge": "Remote • Uses Data",
+        }
 
     async def _handle_incoming_relay_request(self, source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
         """Dispatch incoming capability request received over inner E2E relay tunnel."""
@@ -2498,6 +2658,134 @@ class SnowCoreServer:
             device_id=source_id,
             origin=f"relay:{source_id}",
         )
+
+        if action == "relay_file_pull":
+            params = dict(data) if isinstance(data, dict) else {}
+            tx_id = str(params.get("transfer_id") or "").strip()
+            kind = str(params.get("kind") or "file").strip().lower()
+            item_id = str(params.get("item_id") or "").strip()
+            src_path: Optional[Path] = None
+            expected_sha = ""
+            out_name = ""
+
+            if tx_id and getattr(self, "transfer_manager", None) is not None:
+                rec = self.transfer_manager.get_transfer(tx_id)
+                if rec is not None and getattr(rec, "file_path", None) and Path(rec.file_path).is_file():
+                    src_path = Path(rec.file_path)
+                    expected_sha = str(getattr(rec, "sha256", "") or "")
+                    out_name = str(getattr(rec, "file_name", "") or src_path.name)
+
+            if src_path is None and kind in ("clipboard_image", "clipboard_file", "clipboard_bundle") and item_id:
+                cb_buf = getattr(self.capability_engine, "clipboard_buffer", None) if self.capability_engine else None
+                if cb_buf is not None:
+                    if kind == "clipboard_image":
+                        cand = cb_buf.get_image_path(item_id)
+                        if cand and cand.is_file():
+                            src_path = cand
+                    else:
+                        req_idx = params.get("index")
+                        req_fn = str(params.get("file_name") or "").strip()
+                        for ent in cb_buf.get_file_entries(item_id) or []:
+                            if (req_idx is not None and ent.get("index") == req_idx) or (req_fn and ent.get("name") == req_fn):
+                                cand = Path(ent["path"])
+                                if cand.is_file():
+                                    src_path = cand
+                                    expected_sha = str(ent.get("sha256") or "")
+                                    out_name = str(ent.get("name") or cand.name)
+                                    break
+
+            if src_path is None:
+                req_path = str(params.get("path") or params.get("file_path") or "").strip()
+                if req_path and hasattr(self, "windows_files"):
+                    resolved, r_err = self.windows_files.resolve_safe_path(req_path, must_exist=True, ctx=ctx)
+                    if not r_err and resolved is not None and resolved.is_file():
+                        src_path = resolved
+
+            if src_path is None or not src_path.is_file():
+                return SnowMessage.create_error(
+                    code="FILE_NOT_FOUND",
+                    message="Requested file not found or access denied.",
+                    correlation_id=req.id,
+                )
+
+            if self.relay_client is None or not hasattr(self.relay_client, "send_file_via_relay"):
+                return SnowMessage.create_error(
+                    code="RELAY_UNAVAILABLE",
+                    message="Relay tunnel client unavailable.",
+                    correlation_id=req.id,
+                )
+
+            if getattr(self, "transfer_manager", None) is not None and tx_id:
+                self.transfer_manager.update_transfer_route(
+                    tx_id,
+                    transport="remote_relay",
+                    transport_badge="Remote • Uses Data",
+                )
+
+            stream_res = await self.relay_client.send_file_via_relay(
+                source_id,
+                src_path,
+                transfer_id=tx_id or None,
+                kind=kind,
+                file_name=out_name or src_path.name,
+                sha256=expected_sha or None,
+                item_id=item_id,
+                wait_ack=True,
+                ack_timeout=60.0,
+            )
+            if stream_res.get("success"):
+                if getattr(self, "transfer_manager", None) is not None and tx_id:
+                    self.transfer_manager.mark_completed(tx_id)
+                return SnowMessage.create_response(
+                    correlation_id=req.id,
+                    payload={"status": "success", "action": "relay_file_pull", "data": stream_res},
+                )
+            return SnowMessage.create_error(
+                code=str(stream_res.get("status") or "TRANSFER_FAILED"),
+                message=str(stream_res.get("error") or "Failed streaming relay file."),
+                correlation_id=req.id,
+            )
+
+        if self.ws_server is not None and hasattr(self.ws_server, "dispatch_relay_request") and action in {
+            "ping",
+            "file_transfer_offer",
+            "file_list_transfers",
+            "file_transfer_status",
+            "file_transfer_update",
+            "file_transfer_cancel",
+            "desktop_status",
+            "desktop_app_launch",
+            "desktop_clipboard_get",
+            "desktop_clipboard_set",
+            "desktop_clipboard_sync_toggle",
+            "notification_event",
+            "desktop_file_list",
+            "desktop_file_stage_download",
+            "screen_stream_start",
+            "screen_stream_stop",
+            "screen_stream_status",
+            "screen_stream_subscribe",
+            "screen_stream_unsubscribe",
+            "screen_stream_senders",
+            "camera_photo_delivered",
+            "clipboard_buffer_list",
+            "clipboard_buffer_get",
+            "clipboard_buffer_add",
+            "clipboard_buffer_apply",
+            "clipboard_buffer_pin",
+            "clipboard_buffer_unpin",
+            "clipboard_buffer_delete",
+            "clipboard_buffer_clear",
+            "clipboard_ack",
+            "clipboard_history_sync",
+            "media_control",
+            "share_link",
+            "network_membership_proposal",
+            "network_membership_vote",
+        }:
+            rel_resp = await self.ws_server.dispatch_relay_request(source_id=source_id, message=req)
+            if rel_resp is not None:
+                return rel_resp
 
         try:
             # Clean data: reject caller-supplied authority overrides

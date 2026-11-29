@@ -91,7 +91,9 @@ fun SnowConnectSheet(
     onCancelPairingPin: () -> Unit = {},
     myNetworkId: String? = null,
     onConnectSnowIdStep1: ((String, (SnowIdStep1Result) -> Unit) -> Unit)? = null,
-    onConnectSnowIdStep2: ((snowId: String, pin: String, onResult: (Boolean, String?, Int?) -> Unit) -> Unit)? = null
+    onConnectSnowIdStep2: ((snowId: String, pin: String, onResult: (Boolean, String?, Int?) -> Unit) -> Unit)? = null,
+    selectedPairingMode: String = "join_network",
+    onPairingModeChanged: (String) -> Unit = {}
 ) {
     if (!visible) return
 
@@ -174,7 +176,43 @@ fun SnowConnectSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Pairing Mode Selector (Pair Only vs Join Network vs Invite Peers)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "join_network" to "Join Network",
+                    "pair_only" to "Pair Only",
+                    "invite_peers" to "Invite Peers"
+                ).forEach { (modeKey, modeLabel) ->
+                    val isSel = selectedPairingMode.equals(modeKey, ignoreCase = true)
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(
+                                1.dp,
+                                if (isSel) colors.accentCyan else colors.borderSubtle,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onPairingModeChanged(modeKey) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSel) colors.accentCyan.copy(alpha = 0.14f) else colors.surfaceElevated
+                    ) {
+                        Text(
+                            text = modeLabel,
+                            style = SnowTypography.labelSmall.copy(fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium),
+                            color = if (isSel) colors.accentCyan else colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Action 2: 2-Step SNOW ID -> PIN Connection Card
             var showManualInput by remember { mutableStateOf(false) }

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
+import os
+from pathlib import Path
+import tempfile
 import time
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, BinaryIO, Callable, Dict, Optional, Sequence, Set, Tuple, Union
+import uuid
 
 import aiohttp
 
@@ -22,7 +28,27 @@ logger = logging.getLogger(__name__)
 
 TUNNEL_INIT_SIGNAL = b"SNOW_TUNNEL_INIT"
 MEDIA_FRAME_MAGIC = b"SNOW_MEDIA_JPG\x00"
+FILE_CHUNK_MAGIC = b"SNOW_FILE_CHUNK\x00"
 MAX_RELAY_MEDIA_FRAME_BYTES = 512 * 1024
+MAX_RELAY_CHUNK_BYTES = 64 * 1024
+MAX_RELAY_TRANSFER_BYTES = 100 * 1024 * 1024
+
+
+@dataclass
+class _RelayIncomingFileState:
+    transfer_id: str
+    source_id: str
+    kind: str
+    file_name: str
+    mime_type: str
+    total_size: int
+    expected_sha256: str
+    part_path: Path
+    fh: BinaryIO
+    hasher: Any
+    meta: Dict[str, Any] = field(default_factory=dict)
+    expected_seq: int = 0
+    bytes_written: int = 0
 
 
 def is_tls_server_role(local_id: str, remote_id: str) -> bool:
@@ -51,6 +77,10 @@ class RelayTunnelClient:
         bootstrap_token: Optional[str] = None,
         network_id: Optional[str] = None,
         snow_id: Optional[str] = None,
+        network_ids: Optional[Sequence[str]] = None,
+        peer_snow_ids: Optional[Sequence[str]] = None,
+        staging_dir: Optional[Union[str, Path]] = None,
+        register_network_coordinator: Optional[bool] = None,
         on_disconnected: Optional[Callable[[Optional[str]], Any]] = None,
         heartbeat_interval_seconds: float = 20.0,
     ) -> None:
@@ -62,6 +92,26 @@ class RelayTunnelClient:
         self.bootstrap_token = bootstrap_token
         self.network_id = network_id
         self.snow_id = str(snow_id or "").strip().upper()
+        norm_nets = {
+            str(n).strip().upper()
+            for n in (network_ids or [])
+            if str(n or "").strip().upper().startswith("SNW-NET-")
+        }
+        clean_primary_net = str(network_id or "").strip().upper()
+        if clean_primary_net.startswith("SNW-NET-"):
+            norm_nets.add(clean_primary_net)
+        self.network_ids = sorted(norm_nets)
+        self.peer_snow_ids = sorted({
+            str(p).strip().upper()
+            for p in (peer_snow_ids or [])
+            if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+        })
+        self.staging_dir = (
+            Path(staging_dir)
+            if staging_dir
+            else (Path(tempfile.gettempdir()) / "snow_relay_staging")
+        )
+        self.register_network_coordinator = register_network_coordinator
         self.cert_path = cert_path
         self.key_path = key_path
         self.on_disconnected = on_disconnected
@@ -84,11 +134,19 @@ class RelayTunnelClient:
         self._incoming_queues: Dict[str, asyncio.Queue[SnowMessage]] = {}
         # peer_id -> handshake completion event
         self._handshake_events: Dict[str, asyncio.Event] = {}
+        # (source_id, transfer_id) -> _RelayIncomingFileState
+        self._incoming_file_transfers: Dict[Tuple[str, str], _RelayIncomingFileState] = {}
+        self._cancelled_transfers: Set[str] = set()
+        self._pending_file_acks: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
 
         # Optional request dispatcher callback: async (source_id: str, msg: SnowMessage) -> Optional[SnowMessage]
         self.request_dispatcher: Optional[Callable[[str, SnowMessage], Any]] = None
         # Optional async callback for incoming E2E screen media frames: async (source_id, meta, jpeg_bytes)
         self.media_frame_handler: Optional[Callable[[str, dict[str, Any], bytes], Awaitable[None]]] = None
+        # Optional validator + commit handler for incoming E2E SNOW_FILE_CHUNK streams
+        self.file_receive_validator: Optional[Callable[[str, dict[str, Any]], bool]] = None
+        self.file_receive_handler: Optional[Callable[[str, dict[str, Any], Path], Awaitable[dict[str, Any]]]] = None
+        self.file_progress_handler: Optional[Callable[[str, str, int, int], None]] = None
 
     def set_peer_pinned_fingerprint(
         self,
@@ -126,6 +184,12 @@ class RelayTunnelClient:
                 clean_net = str(self.network_id or "").strip().upper()
                 if clean_net:
                     hello_payload["network_id"] = clean_net
+                if self.network_ids:
+                    hello_payload["network_ids"] = list(self.network_ids)
+                if self.peer_snow_ids:
+                    hello_payload["peer_snow_ids"] = list(self.peer_snow_ids)
+                if self.register_network_coordinator is not None:
+                    hello_payload["register_network_coordinator"] = bool(self.register_network_coordinator)
             elif self.bootstrap_token:
                 hello_payload["bootstrap_token"] = self.bootstrap_token
                 clean_net = str(self.network_id or self.group_id or "").strip()
@@ -183,6 +247,50 @@ class RelayTunnelClient:
         self._tunnels.clear()
         self._incoming_queues.clear()
         self._handshake_events.clear()
+        self._cleanup_all_file_transfers()
+
+    def _cleanup_all_file_transfers(self, peer_id: Optional[str] = None) -> None:
+        for key in list(self._incoming_file_transfers.keys()):
+            if peer_id is not None and key[0] != peer_id:
+                continue
+            st = self._incoming_file_transfers.pop(key, None)
+            if st is not None:
+                try:
+                    st.fh.close()
+                except Exception:
+                    pass
+                try:
+                    st.part_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        if peer_id is None:
+            for tid, fut in list(self._pending_file_acks.items()):
+                if not fut.done():
+                    fut.set_result({"success": False, "status": "DISCONNECTED", "error": "Relay tunnel disconnected."})
+            self._pending_file_acks.clear()
+
+    def cancel_transfer(self, transfer_id: str) -> None:
+        """Mark a relay file transfer cancelled and clean up any active incoming staging state."""
+        clean_tid = str(transfer_id or "").strip()
+        if not clean_tid:
+            return
+        if len(self._cancelled_transfers) >= 512:
+            self._cancelled_transfers.clear()
+        self._cancelled_transfers.add(clean_tid)
+        for key in [k for k in self._incoming_file_transfers.keys() if k[1] == clean_tid]:
+            st = self._incoming_file_transfers.pop(key, None)
+            if st is not None:
+                try:
+                    st.fh.close()
+                except Exception:
+                    pass
+                try:
+                    st.part_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        fut = self._pending_file_acks.pop(clean_tid, None)
+        if fut is not None and not fut.done():
+            fut.set_result({"success": False, "status": "CANCELLED", "error": "Transfer cancelled."})
 
     async def _heartbeat_loop(self) -> None:
         """Send periodic application-level JSON keepalive pings so Render Hub keeps last_seen fresh."""
@@ -217,6 +325,7 @@ class RelayTunnelClient:
         self._peer_cert_paths.pop(peer_id, None)
         queue = self._incoming_queues.pop(peer_id, None)
         event = self._handshake_events.pop(peer_id, None)
+        self._cleanup_all_file_transfers(peer_id=peer_id)
 
         if event:
             event.set()
@@ -332,6 +441,202 @@ class RelayTunnelClient:
             await self._send_relay_frame(target_id, encrypted)
             return True
         return False
+
+    async def send_file_via_relay(
+        self,
+        target_id: str,
+        file_path: Union[str, Path],
+        transfer_id: Optional[str] = None,
+        kind: str = "file",
+        file_name: Optional[str] = None,
+        mime_type: str = "application/octet-stream",
+        sha256: Optional[str] = None,
+        item_id: str = "",
+        extra_meta: Optional[dict[str, Any]] = None,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        wait_ack: bool = True,
+        ack_timeout: float = 30.0,
+        handshake_timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Stream a local file <=100 MiB directly from disk in <=64 KiB E2E encrypted SNOW_FILE_CHUNK frames."""
+        src = Path(file_path)
+        if not src.is_file():
+            return {"success": False, "status": "FILE_NOT_FOUND", "error": f"Source file not found: '{src}'."}
+
+        total_size = src.stat().st_size
+        if total_size > MAX_RELAY_TRANSFER_BYTES:
+            return {
+                "success": False,
+                "status": "RELAY_QUOTA_EXCEEDED",
+                "max_relay_bytes": MAX_RELAY_TRANSFER_BYTES,
+                "error": (
+                    f"File size ({total_size} bytes) exceeds 100 MiB Remote Relay limit. "
+                    "Use USB, Hotspot, or Wi-Fi LAN for larger files."
+                ),
+            }
+
+        tx_id = str(transfer_id or uuid.uuid4().hex).strip()
+        clean_name = Path(str(file_name or src.name).strip() or src.name).name
+        file_sha256 = str(sha256 or "").strip().lower()
+        if len(file_sha256) != 64:
+            h = hashlib.sha256()
+            def _hash_file() -> str:
+                with open(src, "rb") as rf:
+                    while True:
+                        blk = rf.read(MAX_RELAY_CHUNK_BYTES)
+                        if not blk:
+                            break
+                        h.update(blk)
+                return h.hexdigest().lower()
+            file_sha256 = await asyncio.to_thread(_hash_file)
+
+        tunnel = self._tunnels.get(target_id)
+        if not tunnel or not tunnel.handshake_done:
+            ok = await self.initiate_e2e_tunnel(target_id, timeout=handshake_timeout)
+            if not ok:
+                return {"success": False, "status": "TUNNEL_UNAVAILABLE", "error": f"Unable to open E2E relay tunnel to '{target_id}'."}
+            tunnel = self._tunnels.get(target_id)
+            if not tunnel or not tunnel.handshake_done:
+                return {"success": False, "status": "TUNNEL_UNAVAILABLE", "error": f"Relay tunnel unavailable for '{target_id}'."}
+
+        ack_fut: Optional[asyncio.Future[Dict[str, Any]]] = None
+        if wait_ack:
+            loop = asyncio.get_running_loop()
+            ack_fut = loop.create_future()
+            self._pending_file_acks[tx_id] = ack_fut
+
+        self._cancelled_transfers.discard(tx_id)
+        seq = 0
+        offset = 0
+        try:
+            with open(src, "rb") as fh:
+                while True:
+                    if tx_id in self._cancelled_transfers or (cancel_check is not None and cancel_check()):
+                        cancel_header = {
+                            "transfer_id": tx_id,
+                            "kind": kind,
+                            "file_name": clean_name,
+                            "cancelled": True,
+                            "eof": True,
+                            "is_last": True,
+                        }
+                        cancel_plain = FILE_CHUNK_MAGIC + json.dumps(cancel_header, separators=(",", ":")).encode("utf-8") + b"\x00"
+                        tun_cur = self._tunnels.get(target_id)
+                        if tun_cur and tun_cur.handshake_done:
+                            enc = tun_cur.encrypt_application_data(cancel_plain)
+                            if enc:
+                                await self._send_relay_frame(target_id, enc)
+                        return {"success": False, "status": "CANCELLED", "transfer_id": tx_id, "error": "Transfer cancelled."}
+
+                    chunk = await asyncio.to_thread(fh.read, MAX_RELAY_CHUNK_BYTES)
+                    if not chunk:
+                        if seq == 0:
+                            is_last = True
+                            empty_chunk = b""
+                        else:
+                            break
+                    else:
+                        empty_chunk = chunk
+                        is_last = (offset + len(empty_chunk)) >= total_size
+
+                    header: Dict[str, Any] = {
+                        "transfer_id": tx_id,
+                        "kind": kind,
+                        "file_name": clean_name,
+                        "mime_type": mime_type,
+                        "seq": seq,
+                        "offset": offset,
+                        "total_size": total_size,
+                        "sha256": file_sha256,
+                        "is_last": bool(is_last),
+                        "eof": bool(is_last),
+                    }
+                    if item_id:
+                        header["item_id"] = item_id
+                    if extra_meta:
+                        for ek, ev in extra_meta.items():
+                            if ek not in header and ev is not None:
+                                header[ek] = ev
+
+                    tun_cur = self._tunnels.get(target_id)
+                    if not tun_cur or not tun_cur.handshake_done or not self._is_connected:
+                        return {"success": False, "status": "DISCONNECTED", "transfer_id": tx_id, "error": "Relay tunnel disconnected during transfer."}
+
+                    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+                    plaintext = FILE_CHUNK_MAGIC + header_bytes + b"\x00" + empty_chunk
+                    encrypted = tun_cur.encrypt_application_data(plaintext)
+                    if not encrypted:
+                        return {"success": False, "status": "ENCRYPT_FAILED", "transfer_id": tx_id, "error": "Failed encrypting chunk."}
+                    await self._send_relay_frame(target_id, encrypted)
+
+                    offset += len(empty_chunk)
+                    seq += 1
+                    if progress_cb is not None:
+                        try:
+                            progress_cb(offset, total_size)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0)
+                    if is_last:
+                        break
+
+            if wait_ack and ack_fut is not None:
+                ack_res = await asyncio.wait_for(ack_fut, timeout=ack_timeout)
+                if not ack_res.get("success", False):
+                    return {
+                        "success": False,
+                        "status": str(ack_res.get("status") or "TRANSFER_FAILED"),
+                        "transfer_id": tx_id,
+                        "file_name": clean_name,
+                        "sha256": file_sha256,
+                        "error": str(ack_res.get("error") or "Peer rejected relay file transfer."),
+                        "transport": "remote_relay",
+                        "transport_badge": "Remote • Uses Data",
+                        "route_badge": "Remote • Uses Data",
+                    }
+                return {
+                    "success": True,
+                    "status": "SUCCESS",
+                    "transfer_id": tx_id,
+                    "file_name": clean_name,
+                    "sha256": file_sha256,
+                    "size_bytes": total_size,
+                    "saved_path": ack_res.get("saved_path"),
+                    "transport": "remote_relay",
+                    "transport_badge": "Remote • Uses Data",
+                    "route_badge": "Remote • Uses Data",
+                    "ack": ack_res,
+                }
+
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "transfer_id": tx_id,
+                "file_name": clean_name,
+                "sha256": file_sha256,
+                "size_bytes": total_size,
+                "transport": "remote_relay",
+                "transport_badge": "Remote • Uses Data",
+                "route_badge": "Remote • Uses Data",
+            }
+        except asyncio.TimeoutError:
+            return {
+                "success": False,
+                "status": "REQUEST_TIMEOUT",
+                "transfer_id": tx_id,
+                "error": f"Timed out waiting for relay file acknowledgement for '{clean_name}'.",
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "status": "TRANSFER_FAILED",
+                "transfer_id": tx_id,
+                "error": f"Relay file streaming failed: {exc}",
+            }
+        finally:
+            if wait_ack:
+                self._pending_file_acks.pop(tx_id, None)
 
     async def receive_message(self, peer_id: str, timeout: Optional[float] = None) -> Optional[SnowMessage]:
         """Receive the next decrypted SnowMessage from a specific peer tunnel."""
@@ -467,8 +772,18 @@ class RelayTunnelClient:
                     except Exception as me:
                         logger.warning("Failed parsing encrypted screen frame from [%s]: %s", source_id, me)
                     return
+                if decrypted.startswith(FILE_CHUNK_MAGIC):
+                    await self._handle_incoming_file_chunk(source_id, decrypted[len(FILE_CHUNK_MAGIC):])
+                    return
                 try:
                     msg_obj = SnowMessage.from_json(decrypted.decode("utf-8"))
+                    if msg_obj.action == "relay_file_ack":
+                        ack_payload = dict(msg_obj.data or {})
+                        ack_tid = str(ack_payload.get("transfer_id") or "").strip()
+                        fut = self._pending_file_acks.pop(ack_tid, None) if ack_tid else None
+                        if fut is not None and not fut.done():
+                            fut.set_result(ack_payload)
+                        return
                     queue = self._incoming_queues.setdefault(source_id, asyncio.Queue())
                     await queue.put(msg_obj)
 
@@ -476,6 +791,207 @@ class RelayTunnelClient:
                         asyncio.create_task(self._dispatch_incoming_request(source_id, msg_obj))
                 except Exception as de:
                     logger.warning("Failed parsing decrypted message from [%s]: %s", source_id, de)
+
+    async def _send_file_ack(self, target_id: str, payload: Dict[str, Any]) -> None:
+        try:
+            ack_msg = SnowMessage.create_request(action="relay_file_ack", data=payload)
+            await self.send_message(target_id, ack_msg)
+        except Exception as exc:
+            logger.debug("Non-fatal relay_file_ack send failure to [%s]: %s", target_id, exc)
+
+    async def _handle_incoming_file_chunk(self, source_id: str, rest: bytes) -> None:
+        """Assemble streamed E2E binary file chunks directly on disk with SHA-256 verification."""
+        sep_idx = rest.find(b"\x00")
+        if sep_idx <= 0:
+            return
+        try:
+            meta = json.loads(rest[:sep_idx].decode("utf-8"))
+        except Exception as exc:
+            logger.warning("Malformed SNOW_FILE_CHUNK header from [%s]: %s", source_id, exc)
+            return
+        if not isinstance(meta, dict):
+            return
+
+        tx_id = str(meta.get("transfer_id") or "").strip()
+        if not tx_id:
+            return
+        chunk_bytes = rest[sep_idx + 1:]
+        key = (source_id, tx_id)
+
+        if meta.get("cancelled") or tx_id in self._cancelled_transfers:
+            st_old = self._incoming_file_transfers.pop(key, None)
+            if st_old is not None:
+                try:
+                    st_old.fh.close()
+                except Exception:
+                    pass
+                try:
+                    st_old.part_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return
+
+        if len(chunk_bytes) > MAX_RELAY_CHUNK_BYTES:
+            await self._send_file_ack(source_id, {
+                "transfer_id": tx_id,
+                "success": False,
+                "status": "CHUNK_TOO_LARGE",
+                "error": "Chunk exceeds 64 KiB relay limit.",
+            })
+            return
+
+        st = self._incoming_file_transfers.get(key)
+        if st is None:
+            seq = int(meta.get("seq", 0))
+            offset = int(meta.get("offset", 0))
+            total_size = int(meta.get("total_size", 0))
+            if seq != 0 or offset != 0 or total_size < 0 or total_size > MAX_RELAY_TRANSFER_BYTES:
+                await self._send_file_ack(source_id, {
+                    "transfer_id": tx_id,
+                    "success": False,
+                    "status": "INVALID_FILE_STREAM",
+                    "error": "Invalid initial relay chunk bounds or quota exceeded.",
+                })
+                return
+            if self.file_receive_validator is not None and not self.file_receive_validator(source_id, meta):
+                await self._send_file_ack(source_id, {
+                    "transfer_id": tx_id,
+                    "success": False,
+                    "status": "UNAUTHORIZED",
+                    "error": "Peer or transfer unauthorized for relay file upload.",
+                })
+                return
+            if len(self._incoming_file_transfers) >= 64:
+                await self._send_file_ack(source_id, {
+                    "transfer_id": tx_id,
+                    "success": False,
+                    "status": "TOO_MANY_TRANSFERS",
+                    "error": "Too many concurrent incoming relay transfers.",
+                })
+                return
+
+            clean_name = Path(str(meta.get("file_name") or f"relay_{tx_id[:8]}.bin").strip()).name
+            kind = str(meta.get("kind") or "file").strip().lower()
+            mime_type = str(meta.get("mime_type") or "application/octet-stream").strip()
+            expected_sha = str(meta.get("sha256") or "").strip().lower()
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            part_path = self.staging_dir / f".relay_{uuid.uuid4().hex}_{clean_name}.part"
+            fh = open(part_path, "wb")
+            st = _RelayIncomingFileState(
+                transfer_id=tx_id,
+                source_id=source_id,
+                kind=kind,
+                file_name=clean_name,
+                mime_type=mime_type,
+                total_size=total_size,
+                expected_sha256=expected_sha,
+                part_path=part_path,
+                fh=fh,
+                hasher=hashlib.sha256(),
+                meta=dict(meta),
+            )
+            self._incoming_file_transfers[key] = st
+
+        seq = int(meta.get("seq", -1))
+        offset = int(meta.get("offset", -1))
+        if (
+            seq != st.expected_seq
+            or offset != st.bytes_written
+            or (st.bytes_written + len(chunk_bytes)) > st.total_size
+        ):
+            self._incoming_file_transfers.pop(key, None)
+            try:
+                st.fh.close()
+            except Exception:
+                pass
+            try:
+                st.part_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            await self._send_file_ack(source_id, {
+                "transfer_id": tx_id,
+                "success": False,
+                "status": "SEQUENCE_ERROR",
+                "error": f"Out-of-order or oversized chunk (seq={seq}, expected={st.expected_seq}).",
+            })
+            return
+
+        if chunk_bytes:
+            await asyncio.to_thread(st.fh.write, chunk_bytes)
+            st.hasher.update(chunk_bytes)
+            st.bytes_written += len(chunk_bytes)
+        st.expected_seq += 1
+
+        if self.file_progress_handler is not None:
+            try:
+                self.file_progress_handler(source_id, tx_id, st.bytes_written, st.total_size)
+            except Exception:
+                pass
+
+        is_done = bool(meta.get("is_last") or meta.get("eof"))
+        if not is_done:
+            return
+
+        self._incoming_file_transfers.pop(key, None)
+        try:
+            await asyncio.to_thread(st.fh.flush)
+            await asyncio.to_thread(os.fsync, st.fh.fileno())
+            st.fh.close()
+        except Exception:
+            try:
+                st.fh.close()
+            except Exception:
+                pass
+
+        computed_sha = st.hasher.hexdigest().lower()
+        if st.bytes_written != st.total_size or (st.expected_sha256 and computed_sha != st.expected_sha256):
+            try:
+                st.part_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            await self._send_file_ack(source_id, {
+                "transfer_id": tx_id,
+                "kind": st.kind,
+                "file_name": st.file_name,
+                "success": False,
+                "status": "INTEGRITY_MISMATCH",
+                "error": f"SHA-256 or byte count mismatch ({st.bytes_written}/{st.total_size}).",
+            })
+            return
+
+        final_meta = {**st.meta, **meta, "verified_sha256": computed_sha, "verified_size": st.bytes_written}
+        ack_payload: Dict[str, Any] = {
+            "transfer_id": tx_id,
+            "kind": st.kind,
+            "file_name": st.file_name,
+            "sha256": computed_sha,
+            "size_bytes": st.bytes_written,
+            "success": True,
+            "status": "SUCCESS",
+            "transport": "remote_relay",
+            "transport_badge": "Remote • Uses Data",
+            "route_badge": "Remote • Uses Data",
+        }
+        try:
+            if self.file_receive_handler is not None:
+                res = await self.file_receive_handler(source_id, final_meta, st.part_path)
+                if isinstance(res, dict):
+                    ack_payload.update(res)
+        except Exception as exc:
+            logger.error("Error committing incoming relay file [%s]: %s", tx_id, exc)
+            ack_payload.update({
+                "success": False,
+                "status": "COMMIT_FAILED",
+                "error": str(exc),
+            })
+        finally:
+            try:
+                if st.part_path.exists():
+                    st.part_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        await self._send_file_ack(source_id, ack_payload)
 
     async def _dispatch_incoming_request(self, source_id: str, req: SnowMessage) -> None:
         """Asynchronously dispatch an incoming request and return the response."""

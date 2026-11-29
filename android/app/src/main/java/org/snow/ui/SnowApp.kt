@@ -174,8 +174,11 @@ fun SnowApp(
     var peerAppsError by remember { mutableStateOf<String?>(null) }
     val safFolderUri = repository.safFolderManager.getDestinationDisplayName()
 
-    // Approvals state (observed directly from shared repository StateFlow)
+    // Approvals & Multi-network consent state (observed directly from shared repository StateFlow)
     val pendingApprovalsList by repository.pendingApprovals.collectAsState()
+    val networksList by repository.networksState.collectAsState()
+    val membershipProposalsList by repository.pendingMembershipProposals.collectAsState()
+    val selectedPairingMode by repository.selectedPairingMode.collectAsState()
 
     // Federation grants state
     var federationGrantsList by remember { mutableStateOf<List<Map<String, Any?>>>(emptyList()) }
@@ -679,6 +682,21 @@ fun SnowApp(
                                     }
                                 }
                             },
+                            networks = networksList,
+                            onUpdateNetworkPolicy = { netId, policy ->
+                                repository.setNetworkApprovalPolicy(netId, policy) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onProposeNetworkMember = { netId, devId ->
+                                repository.createMembershipProposal(netId, devId) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
                             onGenerateFederationCode = {
                                 if (isGeneratingFederationCode) return@DevicesScreen
                                 isGeneratingFederationCode = true
@@ -953,6 +971,8 @@ fun SnowApp(
                             androidMcpError = repository.androidMcpTunnelState.collectAsState().value.lastError,
                             authorizedOAuthClients = repository.authorizedOAuthClients.collectAsState().value,
                             onRevokeOAuthClient = { cid -> repository.revokeAuthorizedOAuthClient(cid) },
+                            pairedPeersCount = savedDevices.size,
+                            relayVerifiedCount = connectedPeerSessions.values.count { it.transportKind == "relay" },
                             remoteAiLinkUrl = repository.getRemoteAiLinkDiagnostics().first,
                             remoteAiLinkStatus = repository.getRemoteAiLinkDiagnostics().second,
                             relayEndpoint = repository.getRemoteRelayEndpoint(),
@@ -1050,7 +1070,15 @@ fun SnowApp(
                     onResolveApproval = { reqId, decision ->
                         repository.resolveApproval(reqId, decision) { }
                     },
-                    initialTab = approvalsInitialTab
+                    initialTab = approvalsInitialTab,
+                    membershipProposals = membershipProposalsList,
+                    onVoteMembershipProposal = { propId, approve ->
+                        repository.voteMembershipProposal(propId, approve) { _, msg ->
+                            if (!msg.isNullOrBlank()) {
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 )
 
                 if (showShareDialog) {
@@ -1181,7 +1209,9 @@ fun SnowApp(
                         repository.cancelPeerHostPairing()
                         connectQrJson = repository.generatePeerHostQrJson(includePin = false)
                     },
-                    myNetworkId = adoptedNetworkId
+                    myNetworkId = adoptedNetworkId,
+                    selectedPairingMode = selectedPairingMode,
+                    onPairingModeChanged = { mode -> repository.setSelectedPairingMode(mode) }
                 )
 
                 val activeMergeDecision = pendingNetworkDecision

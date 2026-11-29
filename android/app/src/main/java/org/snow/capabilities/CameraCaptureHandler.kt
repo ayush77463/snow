@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.snow.network.RelayClient
 import org.snow.security.SafeLog
 import org.snow.transfer.FileTransferClient
 import java.io.File
@@ -22,7 +23,7 @@ import java.util.UUID
  * Enforces:
  * 1. Explicit runtime CAMERA permission.
  * 2. Active foreground state and visible user interaction.
- * 3. Bounded photo acquisition and HTTPS streaming upload via port 8766.
+ * 3. Bounded photo acquisition and HTTPS streaming upload via port 8766 (or E2E chunked relay).
  *
  * An AI request cannot silently trigger camera capture from the background.
  */
@@ -30,6 +31,7 @@ class CameraCaptureHandler(
     private val context: Context,
     private val transferClientProvider: () -> FileTransferClient?
 ) {
+    var relayClientProvider: () -> RelayClient? = { null }
     companion object {
         private const val TAG = "CameraCaptureHandler"
         const val MAX_IMAGE_WIDTH = 1920
@@ -80,11 +82,15 @@ class CameraCaptureHandler(
     }
 
     /**
-     * Execute photo capture and upload JPEG via authenticated HTTPS port 8766.
+     * Execute photo capture and upload JPEG via authenticated HTTPS port 8766
+     * (or E2E chunked relay data plane when remote).
      */
+    @JvmOverloads
     suspend fun capturePhoto(
         serverHost: String,
-        transferPort: Int = 8766
+        transferPort: Int = 8766,
+        relayMode: Boolean = false,
+        targetPeerId: String = ""
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
         // 1. Permission Check
         if (!hasCameraPermission()) {
@@ -109,7 +115,9 @@ class CameraCaptureHandler(
         }
 
         val transferClient = transferClientProvider()
-        if (transferClient == null) {
+        val relayClient = relayClientProvider()
+        val relayAvailable = relayClient != null && relayClient.isSessionAndTunnelVerified()
+        if (transferClient == null && !relayAvailable) {
             SafeLog.e(TAG, "Transfer client unavailable for photo upload.")
             return@withContext mapOf(
                 "success" to false,
@@ -159,37 +167,82 @@ class CameraCaptureHandler(
             // 5. Compute SHA-256
             val sha256 = FileTransferClient.computeSha256(tempFile)
 
-            // 6. Upload via authenticated HTTPS
-            val uploadRes = transferClient.uploadFile(
-                serverHost = serverHost,
-                transferPort = transferPort,
-                file = tempFile
-            )
-
-            if (uploadRes !is FileTransferClient.TransferResult.Success) {
-                val errMsg = if (uploadRes is FileTransferClient.TransferResult.Error) uploadRes.message else "Upload failed"
-                SafeLog.e(TAG, "Failed uploading camera photo: $errMsg")
-                return@withContext mapOf(
-                    "success" to false,
-                    "status" to "UPLOAD_FAILED",
-                    "error" to "HTTPS transfer failed: $errMsg"
+            // 6. Upload via authenticated HTTPS or E2E chunked relay
+            val isExplicitRelay = relayMode ||
+                serverHost.equals("relay", ignoreCase = true) ||
+                serverHost.equals("render-hub", ignoreCase = true)
+            var uploadRes: FileTransferClient.TransferResult? = null
+            if (!isExplicitRelay && transferClient != null && serverHost.isNotBlank()) {
+                uploadRes = transferClient.uploadFile(
+                    serverHost = serverHost,
+                    transferPort = transferPort,
+                    file = tempFile
                 )
             }
 
-            val transferId = uploadRes.transferId
+            if (uploadRes is FileTransferClient.TransferResult.Success) {
+                val transferId = uploadRes.transferId
+                stagedPhotoFile?.delete()
+                stagedPhotoFile = null
+                SafeLog.i(TAG, "Android camera photo captured and uploaded successfully (file=$fileName, size=$sizeBytes).")
+                return@withContext mapOf(
+                    "success" to true,
+                    "status" to "SUCCESS",
+                    "file_name" to fileName,
+                    "size_bytes" to sizeBytes,
+                    "sha256" to sha256,
+                    "transfer_id" to transferId
+                )
+            }
 
-            // Critical retention rule: Delete staged photo ONLY after confirmed successful delivery
-            stagedPhotoFile?.delete()
-            stagedPhotoFile = null
+            val effRelayPeer = targetPeerId.trim().takeIf { it.isNotBlank() }
+                ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+                ?: runCatching {
+                    org.snow.ui.SnowUiRepository.getInstance(context).resolveTargetPeerContext()?.deviceId
+                }.getOrNull()
+                ?: ""
+            if (relayClient != null && relayClient.isSessionAndTunnelVerified() && effRelayPeer.isNotBlank()) {
+                val txId = "cam_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                val relayRes = relayClient.sendFileViaRelay(
+                    targetPeerId = effRelayPeer,
+                    sourceFile = tempFile,
+                    transferId = txId,
+                    kind = "camera_photo",
+                    fileName = fileName,
+                    mimeType = "image/jpeg",
+                    sha256 = sha256
+                )
+                val rStatus = (relayRes["status"] as? String)?.lowercase().orEmpty()
+                if (rStatus == "ok" || rStatus == "accepted" || rStatus == "success") {
+                    stagedPhotoFile?.delete()
+                    stagedPhotoFile = null
+                    SafeLog.i(TAG, "Android camera photo captured and uploaded over E2E relay (file=$fileName, size=$sizeBytes).")
+                    return@withContext mapOf(
+                        "success" to true,
+                        "status" to "SUCCESS",
+                        "file_name" to fileName,
+                        "size_bytes" to sizeBytes,
+                        "sha256" to sha256,
+                        "transfer_id" to txId,
+                        "transport" to "remote_relay",
+                        "route_badge" to "Remote • Uses Data",
+                        "relay_staged" to true
+                    )
+                }
+                val rErr = (relayRes["error"] as? String) ?: "Relay upload failed"
+                return@withContext mapOf(
+                    "success" to false,
+                    "status" to "UPLOAD_FAILED",
+                    "error" to "Relay transfer failed: $rErr"
+                )
+            }
 
-            SafeLog.i(TAG, "Android camera photo captured and uploaded successfully (file=$fileName, size=$sizeBytes).")
+            val errMsg = if (uploadRes is FileTransferClient.TransferResult.Error) uploadRes.message else "Upload failed"
+            SafeLog.e(TAG, "Failed uploading camera photo: $errMsg")
             return@withContext mapOf(
-                "success" to true,
-                "status" to "SUCCESS",
-                "file_name" to fileName,
-                "size_bytes" to sizeBytes,
-                "sha256" to sha256,
-                "transfer_id" to transferId
+                "success" to false,
+                "status" to "UPLOAD_FAILED",
+                "error" to "HTTPS transfer failed: $errMsg"
             )
 
         } catch (e: Exception) {

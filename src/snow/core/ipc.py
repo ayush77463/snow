@@ -664,6 +664,145 @@ class SnowIpcServer:
                     "error": str(exc),
                 }, now_authed
 
+        if op in (
+            "networks_list",
+            "network_policy_update",
+            "network_proposal_create",
+            "network_proposals_list",
+            "network_proposal_vote",
+        ):
+            if op != "networks_list" and op != "network_proposals_list" and (not ctx or ctx.principal != ExecutionPrincipal.OWNER_MANUAL):
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": "Operation requires OWNER_MANUAL authority.",
+                }, now_authed
+
+            db_mgr = getattr(self.core_server, "db_manager", None) or getattr(self, "db_manager", None)
+            if not db_mgr and self.capability_engine:
+                db_mgr = self.capability_engine.db_manager
+            if not db_mgr:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "INTERNAL_ERROR",
+                    "error": "Database manager unavailable.",
+                }, now_authed
+
+            try:
+                if op == "networks_list":
+                    nets = db_mgr.list_networks(status=payload.get("status", "ACTIVE")) if hasattr(db_mgr, "list_networks") else []
+                    return {
+                        "version": IPC_PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "success": True,
+                        "status": "SUCCESS",
+                        "data": {"networks": nets},
+                    }, now_authed
+
+                if op == "network_policy_update":
+                    net_id = str(payload.get("network_id") or "").strip().upper()
+                    policy = str(payload.get("approval_policy") or "").strip().lower()
+                    updated = db_mgr.set_network_approval_policy(net_id, policy)
+                    return {
+                        "version": IPC_PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "success": True,
+                        "status": "SUCCESS",
+                        "data": {"network": updated},
+                    }, now_authed
+
+                if op == "network_proposals_list":
+                    props = db_mgr.list_pending_membership_proposals() if hasattr(db_mgr, "list_pending_membership_proposals") else []
+                    return {
+                        "version": IPC_PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "success": True,
+                        "status": "SUCCESS",
+                        "data": {"proposals": props},
+                    }, now_authed
+
+                from snow.security.identity import load_or_create_device_identity
+                local_dev_id = getattr(getattr(self.core_server, "device_identity", None), "device_id", None)
+                if not local_dev_id:
+                    local_dev_id = load_or_create_device_identity().device_id
+
+                if op == "network_proposal_create":
+                    net_id = str(payload.get("target_network_id") or payload.get("network_id") or "").strip().upper()
+                    cand_id = str(payload.get("candidate_device_id") or "").strip()
+                    cand_name = str(payload.get("candidate_device_name") or cand_id).strip()
+                    cand_snow = str(payload.get("candidate_snow_id") or "").strip().upper()
+                    action_type = str(payload.get("action_type") or "join_network").strip().lower()
+                    voters = payload.get("required_voter_ids")
+                    prop = db_mgr.create_network_membership_proposal(
+                        target_network_id=net_id,
+                        candidate_device_id=cand_id,
+                        candidate_device_name=cand_name,
+                        candidate_snow_id=cand_snow,
+                        sponsor_device_id=str(payload.get("sponsor_device_id") or local_dev_id),
+                        action_type=action_type,
+                        required_voter_ids=voters,
+                    )
+                    return {
+                        "version": IPC_PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "success": True,
+                        "status": "SUCCESS",
+                        "data": {"proposal": prop},
+                    }, now_authed
+
+                # network_proposal_vote
+                prop_id = str(payload.get("proposal_id") or "").strip()
+                decision = str(payload.get("decision") or "").strip().lower()
+                voter_id = str(payload.get("voter_device_id") or local_dev_id).strip()
+                online_ids = payload.get("online_member_ids")
+                if online_ids is None and getattr(self.core_server, "node_registry", None) is not None:
+                    online_ids = [
+                        n.device_id for n in self.core_server.node_registry.list_nodes()
+                        if getattr(n, "is_connected", False)
+                    ] + [local_dev_id]
+                prop = db_mgr.cast_membership_vote(
+                    proposal_id=prop_id,
+                    voter_device_id=voter_id,
+                    decision=decision,
+                    online_member_ids=online_ids,
+                    finalize=bool(payload.get("finalize", False)),
+                )
+                if prop.get("status") in ("APPROVED_FULL", "APPROVED_SUBSET"):
+                    resync_fn = getattr(self.core_server, "_trigger_relay_resync_safe", None) or getattr(
+                        self.core_server, "resync_relay_group_membership", None
+                    )
+                    if callable(resync_fn):
+                        maybe_coro = resync_fn()
+                        if inspect.isawaitable(maybe_coro):
+                            await maybe_coro
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": True,
+                    "status": "SUCCESS",
+                    "data": {"proposal": prop},
+                }, now_authed
+            except PermissionError as pex:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": str(pex),
+                }, now_authed
+            except Exception as exc:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "INVALID_ARGUMENT",
+                    "error": str(exc),
+                }, now_authed
+
         if op == "mesh_connect_peer":
             if not ctx or ctx.principal != ExecutionPrincipal.OWNER_MANUAL:
                 return {
@@ -719,6 +858,8 @@ class SnowIpcServer:
                         connect_kwargs["use_rendezvous"] = use_rendezvous
                     if accepts_kw or "snow_id" in sig_cp.parameters:
                         connect_kwargs["snow_id"] = snow_id
+                    if (accepts_kw or "pairing_mode" in sig_cp.parameters) and payload.get("pairing_mode"):
+                        connect_kwargs["pairing_mode"] = str(payload.get("pairing_mode") or "").strip().lower()
                 except Exception:
                     pass
                 res = await self.core_server.connect_peer(**connect_kwargs)
@@ -3401,9 +3542,17 @@ class SnowIpcServer:
                             self._async_transfer_cleanup_paths.pop(record.transfer_id, None)
                     if record.status == TransferState.CANCELLED:
                         return
-                    dispatch_res = await _dispatch_once(min(timeout, 30.0))
+                    dispatch_res = await _dispatch_once(max(min(timeout, 90.0), 60.0))
                     if record.status == TransferState.CANCELLED:
                         return
+                    res_tr = dispatch_res.get("transport") or (dispatch_res.get("routing") or {}).get("transport")
+                    res_badge = dispatch_res.get("transport_badge") or dispatch_res.get("route_badge") or (dispatch_res.get("routing") or {}).get("transport_badge")
+                    if res_tr or res_badge:
+                        cs.transfer_manager.update_transfer_route(
+                            record.transfer_id,
+                            transport=str(res_tr or record.transport),
+                            transport_badge=str(res_badge or record.transport_badge),
+                        )
                     if not dispatch_res.get("success"):
                         cs.transfer_manager.mark_failed(
                             record.transfer_id,
@@ -3414,7 +3563,7 @@ class SnowIpcServer:
                     remote_status = str(
                         (inner or {}).get("status") or dispatch_res.get("status") or ""
                     ).strip().upper()
-                    if remote_status in ("SUCCESS", "COMPLETED"):
+                    if remote_status in ("SUCCESS", "COMPLETED") or dispatch_res.get("status") == "SUCCESS":
                         cs.transfer_manager.mark_completed(record.transfer_id)
                 except asyncio.CancelledError:
                     cs.transfer_manager.cancel_transfer(record.transfer_id, device_id)
@@ -3462,7 +3611,13 @@ class SnowIpcServer:
                     except Exception:
                         pass
             res_transport = route_res.get("transport_type") or route_res.get("transport") or record.transport
-            res_badge = route_res.get("transport_badge") or record.transport_badge
+            res_badge = route_res.get("transport_badge") or route_res.get("route_badge") or record.transport_badge
+            if res_transport or res_badge:
+                cs.transfer_manager.update_transfer_route(
+                    record.transfer_id,
+                    transport=str(res_transport),
+                    transport_badge=str(res_badge),
+                )
             if route_res.get("success"):
                 cs.transfer_manager.mark_completed(record.transfer_id)
                 return {
@@ -3640,13 +3795,21 @@ class SnowIpcServer:
                 timeout=timeout,
             )
             if route_res.get("success"):
-                return {
+                res_tr = route_res.get("transport") or (route_res.get("routing") or {}).get("transport") or ""
+                res_badge = route_res.get("transport_badge") or route_res.get("route_badge") or (route_res.get("routing") or {}).get("transport_badge") or ""
+                out_ok = {
                     "success": True,
                     "status": "SUCCESS",
                     "file_name": clean_name,
                     "skipped_duplicate": False,
                     "data": route_res.get("data"),
                 }
+                if res_tr:
+                    out_ok["transport"] = res_tr
+                if res_badge:
+                    out_ok["transport_badge"] = res_badge
+                    out_ok["route_badge"] = res_badge
+                return out_ok
             else:
                 err_msg = route_res.get("error") or "File receive failed on target device."
                 return {

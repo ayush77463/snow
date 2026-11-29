@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.snow.ui.PendingApprovalItem
+import org.snow.ui.PendingMembershipProposal
 import org.snow.ui.UiLogEntry
 import org.snow.ui.components.SnowBadgeType
 import org.snow.ui.components.SnowCard
@@ -66,7 +67,9 @@ fun SnowApprovalsSheet(
     pendingApprovals: List<PendingApprovalItem>,
     logs: List<UiLogEntry> = emptyList(),
     onResolveApproval: (requestId: String, decision: String) -> Unit,
-    initialTab: Int = 0
+    initialTab: Int = 0,
+    membershipProposals: List<PendingMembershipProposal> = emptyList(),
+    onVoteMembershipProposal: (proposalId: String, approve: Boolean) -> Unit = { _, _ -> }
 ) {
     if (!visible) return
 
@@ -107,7 +110,8 @@ fun SnowApprovalsSheet(
                         style = SnowTypography.titleLarge,
                         color = colors.textPrimary
                     )
-                    if (pendingApprovals.isNotEmpty()) {
+                    val totalBadgeCount = pendingApprovals.size + membershipProposals.size
+                    if (totalBadgeCount > 0) {
                         Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
@@ -116,7 +120,7 @@ fun SnowApprovalsSheet(
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = pendingApprovals.size.toString(),
+                                text = totalBadgeCount.toString(),
                                 style = SnowTypography.labelSmall.copy(fontSize = 10.sp, color = Color.Black)
                             )
                         }
@@ -135,7 +139,7 @@ fun SnowApprovalsSheet(
             }
 
             // Approvals List
-            if (pendingApprovals.isEmpty()) {
+            if (pendingApprovals.isEmpty() && membershipProposals.isEmpty()) {
                 SnowEmptyState(
                     title = "No Pending Approvals",
                     description = "All incoming capability executions and agent operations are currently authorized or idle.",
@@ -145,6 +149,13 @@ fun SnowApprovalsSheet(
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    items(membershipProposals, key = { "prop_${it.proposalId}" }) { proposal ->
+                        SnowMembershipProposalCard(
+                            proposal = proposal,
+                            onApprove = { onVoteMembershipProposal(proposal.proposalId, true) },
+                            onDeny = { onVoteMembershipProposal(proposal.proposalId, false) }
+                        )
+                    }
                     items(pendingApprovals, key = { it.requestId }) { item ->
                         SnowApprovalCard(
                             item = item,
@@ -285,6 +296,88 @@ private fun SnowApprovalCard(
                             color = Color.White
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SnowMembershipProposalCard(
+    proposal: PendingMembershipProposal,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit
+) {
+    val colors = LocalSnowColors.current
+    val haptic = LocalHapticFeedback.current
+    SnowCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "NETWORK JOIN REQUEST",
+                    style = SnowTypography.labelSmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
+                    color = colors.accentCyan
+                )
+                SnowStatusBadge(
+                    text = if (proposal.approvalPolicy == "owner_only") "OWNER VOTE" else "MEMBER VOTE",
+                    type = SnowBadgeType.PROCESSING
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "${proposal.candidateName.ifBlank { proposal.candidateDeviceId }} requested to join ${proposal.networkId}",
+                style = SnowTypography.bodyMedium,
+                color = colors.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            val candSnow = proposal.candidateSnowId.ifBlank { proposal.candidateDeviceId }
+            val sponsor = proposal.sponsorName.ifBlank { proposal.sponsorDeviceId.ifBlank { "Member" } }
+            Text(
+                text = "Candidate: $candSnow • Invited by $sponsor",
+                style = SnowTypography.bodySmall,
+                color = colors.textSecondary
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(9999.dp))
+                        .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.4f), RoundedCornerShape(9999.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onDeny()
+                        },
+                    shape = RoundedCornerShape(9999.dp),
+                    color = Color(0xFFEF4444).copy(alpha = 0.1f)
+                ) {
+                    Text(
+                        text = "Deny",
+                        style = SnowTypography.labelMedium,
+                        color = Color(0xFFEF4444),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(9999.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onApprove()
+                        },
+                    shape = RoundedCornerShape(9999.dp),
+                    color = colors.accentEmerald
+                ) {
+                    Text(
+                        text = "Approve",
+                        style = SnowTypography.labelMedium,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+                    )
                 }
             }
         }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -44,7 +45,7 @@ from snow.security.db import DatabaseManager, hash_token
 from snow.security.identity import DeviceIdentity, is_valid_uuidv4, load_or_create_device_identity
 from snow.security.pairing import PairingManager, PairingOutcome
 from snow.security.policy import ACTION_TO_CAPABILITY, PeerCapabilityPolicy
-from snow.security.session import SessionManager
+from snow.security.session import SessionManager, SessionRecord
 from snow.security.tls import (
     DEFAULT_CERT_FILE,
     DEFAULT_KEY_FILE,
@@ -578,6 +579,55 @@ class SnowWebSocketServer:
         finally:
             self._pending_requests.pop(request.id, None)
 
+    async def dispatch_relay_request(
+        self,
+        source_id: str,
+        message: SnowMessage,
+    ) -> Optional[SnowMessage]:
+        """Execute an authenticated paired-peer request received via E2E Relay identically to WSS."""
+        assert message.payload is not None
+        action = message.payload.get("action")
+        data = dict(message.payload.get("data")) if isinstance(message.payload.get("data"), dict) else {}
+        paired_dev = self.db_manager.get_paired_device(source_id) if self.db_manager else None
+        if not paired_dev:
+            return SnowMessage.create_error(
+                code=ErrorCode.UNAUTHORIZED,
+                message="Unpaired peer not authorized.",
+                correlation_id=message.id,
+            )
+
+        captured_responses: list[str] = []
+
+        class _RelayWsSink:
+            async def send(self, payload_text: str) -> None:
+                captured_responses.append(payload_text)
+
+            async def close(self, *args: Any, **kwargs: Any) -> None:
+                return None
+
+        class _RelayPeerClient:
+            def __init__(self) -> None:
+                self.connection_id = f"relay:{source_id}"
+                self.remote_address = ("relay", 0)
+                self.websocket = _RelayWsSink()
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        synthetic_session = SessionRecord(
+            session_id=f"relay-sess-{source_id}-{message.id}",
+            device_id=source_id,
+            connection_id=f"relay:{source_id}",
+            created_at=now_iso,
+            last_seen=now_iso,
+            trust_tier=getattr(paired_dev, "trust_tier", "peer"),
+        )
+        await self._dispatch_authenticated_request(_RelayPeerClient(), message, action, data, synthetic_session)
+        if captured_responses:
+            try:
+                return SnowMessage.from_json(captured_responses[-1])
+            except Exception:
+                pass
+        return None
+
     async def _handle_request(self, client, message: SnowMessage) -> None:
         """Handle incoming request actions.
 
@@ -630,6 +680,18 @@ class SnowWebSocketServer:
                     )
                     await client.websocket.send(error_response.to_json())
                     return
+            await self._dispatch_authenticated_request(client, message, action, data, session)
+
+    async def _dispatch_authenticated_request(
+        self,
+        client,
+        message: SnowMessage,
+        action: Optional[str],
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        if True:
+            if session is not None:
 
                 # 1. Identity validation: verify caller device is still paired and not revoked
                 paired_dev = self.db_manager.get_paired_device(session.device_id)
@@ -826,6 +888,12 @@ class SnowWebSocketServer:
                 await self._handle_federation_revoke(client, message, data, session, is_owner)
             elif action == "federation_kill_switch":
                 await self._handle_federation_kill_switch(client, message, data, session, is_owner)
+            elif action == "network_membership_proposal":
+                await self._handle_network_membership_proposal(client, message, data, session)
+            elif action == "network_membership_vote":
+                await self._handle_network_membership_vote(client, message, data, session)
+            elif action in ("windows_lock_screen", "snow_windows_lock_screen"):
+                await self._send_engine_wss_result(client, message, "windows_lock_screen", data, ctx, session)
             else:
                 logger.warning("Rejected unsupported action '%s' from client [%s]",
                                action, client.connection_id)
@@ -835,6 +903,86 @@ class SnowWebSocketServer:
                     correlation_id=message.id,
                 )
                 await client.websocket.send(error_response.to_json())
+
+    async def _handle_network_membership_proposal(
+        self, client, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Handle network admission or peer-invite consent proposal from a paired member."""
+        sponsor = session.device_id if session else str(data.get("sponsor_device_id") or "").strip()
+        target_net = str(data.get("target_network_id") or data.get("network_id") or "").strip().upper()
+        cand_id = str(data.get("candidate_device_id") or "").strip()
+        if not target_net or not cand_id or not sponsor:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="Requires 'target_network_id' and 'candidate_device_id'.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+        try:
+            prop = self.db_manager.create_network_membership_proposal(
+                target_network_id=target_net,
+                candidate_device_id=cand_id,
+                candidate_device_name=str(data.get("candidate_device_name") or cand_id),
+                candidate_snow_id=str(data.get("candidate_snow_id") or ""),
+                sponsor_device_id=sponsor,
+                action_type=str(data.get("action_type") or "join_network").strip().lower(),
+                required_voter_ids=data.get("required_voter_ids"),
+                proposal_id=data.get("proposal_id"),
+            )
+            resp = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={"status": "success", "action": "network_membership_proposal", "data": {"proposal": prop}},
+            )
+            await client.websocket.send(resp.to_json())
+        except Exception as exc:
+            err = SnowMessage.create_error(code=ErrorCode.INTERNAL_ERROR, message=str(exc), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+
+    async def _handle_network_membership_vote(
+        self, client, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Record a paired member's vote on a network membership proposal."""
+        voter = session.device_id if session else str(data.get("voter_device_id") or "").strip()
+        prop_id = str(data.get("proposal_id") or "").strip()
+        decision = str(data.get("decision") or "").strip().lower()
+        if not prop_id or not voter or not decision:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="Requires 'proposal_id' and 'decision' ('approve' or 'reject').",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+        try:
+            online_ids = data.get("online_member_ids")
+            if online_ids is None and getattr(self, "node_registry", None) is not None:
+                online_ids = [
+                    n.device_id for n in self.node_registry.list_nodes()
+                    if getattr(n, "is_connected", False)
+                ] + [self.device_identity.device_id]
+            updated = self.db_manager.cast_membership_vote(
+                proposal_id=prop_id,
+                voter_device_id=voter,
+                decision=decision,
+                online_member_ids=online_ids,
+                finalize=bool(data.get("finalize", False)),
+            )
+            if updated.get("status") in ("APPROVED_FULL", "APPROVED_SUBSET"):
+                cs = getattr(self, "core_server", None)
+                if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+                    asyncio.create_task(cs._trigger_relay_resync_safe())
+            resp = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={"status": "success", "action": "network_membership_vote", "data": {"proposal": updated}},
+            )
+            await client.websocket.send(resp.to_json())
+        except PermissionError as pex:
+            err = SnowMessage.create_error(code=ErrorCode.UNAUTHORIZED, message=str(pex), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+        except Exception as exc:
+            err = SnowMessage.create_error(code=ErrorCode.INTERNAL_ERROR, message=str(exc), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
 
     def _is_device_full_control(self, device_id: Optional[str]) -> bool:
         """Screen sharing is strictly permitted for Full Control peers only."""
@@ -2130,6 +2278,16 @@ class SnowWebSocketServer:
 
         # Socket is loopback
         if clean_decl in ("usb_adb", "usb"):
+            usb_w = getattr(self, "usb_watcher", None) or getattr(
+                getattr(self, "core_server", None), "usb_watcher", None
+            )
+            if usb_w is not None and hasattr(usb_w, "get_status_snapshot"):
+                try:
+                    snap = usb_w.get_status_snapshot()
+                    if snap and snap.get("usb_ready"):
+                        return "usb_adb"
+                except Exception as exc:
+                    logger.debug("Cached UsbWatcher snapshot failed: %s", exc)
             from snow.cli import find_adb_binary, get_connected_adb_devices
             try:
                 adb_bin = find_adb_binary()
@@ -2765,8 +2923,16 @@ class SnowWebSocketServer:
                 network_conflict = False
                 merge_tx_id: Optional[str] = None
                 resp_network_id: Optional[str] = None
+                membership_proposal_id: Optional[str] = None
+                pairing_mode = str(data.get("pairing_mode") or "").strip().lower()
 
-                if host_net_id is None and client_net_id is None:
+                if pairing_mode == "pair_only":
+                    paired_net_id = None
+                    paired_rel = "direct_peer"
+                    net_action = "PAIR_ONLY"
+                    network_conflict = False
+                    resp_network_id = None
+                elif host_net_id is None and client_net_id is None:
                     # Case 1: Standalone + Standalone -> form one canonical SNW-NET-XXXXXXXX shared network
                     seed_net_id: Optional[str] = None
                     try:
@@ -2787,10 +2953,35 @@ class SnowWebSocketServer:
                     resp_network_id = paired_net_id
                 elif host_net_id is not None and client_net_id is None:
                     # Case 2a: Standalone client joins existing host network
-                    paired_net_id = host_net_id
-                    paired_rel = "member"
-                    net_action = "JOINED"
-                    resp_network_id = host_net_id
+                    existing_members = [
+                        p for p in (self.db_manager.list_paired_devices() or [])
+                        if getattr(p, "network_id", None) == host_net_id
+                        and getattr(p, "relationship", "member") == "member"
+                        and p.device_id != client_device_id
+                    ]
+                    if (
+                        pairing_mode in ("join_network", "invite_peers")
+                        and existing_members
+                        and hasattr(self.db_manager, "create_network_membership_proposal")
+                    ):
+                        prop = self.db_manager.create_network_membership_proposal(
+                            target_network_id=host_net_id,
+                            candidate_device_id=client_device_id,
+                            candidate_device_name=client_device_name,
+                            candidate_snow_id=str(data.get("snow_id") or "").strip().upper(),
+                            sponsor_device_id=self.device_identity.device_id,
+                            action_type="invite_peers" if pairing_mode == "invite_peers" else "join_network",
+                        )
+                        membership_proposal_id = prop["proposal_id"]
+                        paired_net_id = None
+                        paired_rel = "external_network"
+                        net_action = "CONSENT_PENDING"
+                        resp_network_id = None
+                    else:
+                        paired_net_id = host_net_id
+                        paired_rel = "member"
+                        net_action = "JOINED"
+                        resp_network_id = host_net_id
                 elif host_net_id is None and client_net_id is not None:
                     # Case 2b: Standalone host adopts existing canonical client network
                     adopted = self.db_manager.ensure_active_network(
@@ -2878,6 +3069,21 @@ class SnowWebSocketServer:
                             self.db_manager.set_setting(f"device_legacy_snow_id:{client_device_id}", legacy_client_snow)
                 except Exception:
                     pass
+                if resp_network_id and hasattr(self.db_manager, "add_network_membership"):
+                    try:
+                        self.db_manager.add_network_membership(
+                            resp_network_id,
+                            self.device_identity.device_id,
+                            role="owner",
+                        )
+                        if paired_rel == "member":
+                            self.db_manager.add_network_membership(
+                                resp_network_id,
+                                client_device_id,
+                                role="owner" if assigned_tier == "owner" else "member",
+                            )
+                    except Exception:
+                        pass
                 if resp_network_id and getattr(self, "federation_manager", None):
                     self.federation_manager.local_network_id = resp_network_id
                 self.db_manager.log_audit_event(
@@ -2958,6 +3164,8 @@ class SnowWebSocketServer:
                     pair_data["client_network_id"] = client_net_id
                 if merge_tx_id:
                     pair_data["merge_tx_id"] = merge_tx_id
+                if membership_proposal_id:
+                    pair_data["membership_proposal_id"] = membership_proposal_id
 
                 response = SnowMessage.create_response(
                     correlation_id=message.id,
@@ -3556,6 +3764,12 @@ class SnowWebSocketServer:
         cancelled = self.transfer_manager.cancel_transfer(transfer_id, device_id)
         part_path = self.storage_manager.get_part_path(transfer_id)
         self.storage_manager.delete_part_file(part_path)
+        rel_cli = getattr(getattr(self, "core_server", None), "relay_client", None)
+        if rel_cli is not None and hasattr(rel_cli, "cancel_transfer"):
+            try:
+                rel_cli.cancel_transfer(transfer_id)
+            except Exception:
+                pass
 
         response = SnowMessage.create_response(
             correlation_id=message.id,
@@ -3605,6 +3819,8 @@ class SnowWebSocketServer:
                         "uptime_seconds": sys_info.get("uptime_seconds", 0.0),
                         "os_name": sys_info.get("os_name", ""),
                         "os_version": sys_info.get("os_version", ""),
+                        "cpu": cpu_data,
+                        "memory": mem_data,
                     },
                 },
             )

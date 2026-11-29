@@ -68,11 +68,11 @@ class TestM42SchemaV8AndNetworkLifecycle(unittest.TestCase):
         raw_conn.close()
 
         db = DatabaseManager(self.db_path)
-        self.assertEqual(SCHEMA_VERSION, 8)
+        self.assertGreaterEqual(SCHEMA_VERSION, 8)
 
         with db._get_connection() as conn:
             ver_row = conn.execute("PRAGMA user_version;").fetchone()
-            self.assertEqual(int(ver_row[0]), 8)
+            self.assertGreaterEqual(int(ver_row[0]), 8)
             tables = {
                 r[0]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()

@@ -457,6 +457,7 @@ class AndroidPeerHostServer(
         val rawClientNet = (data["client_network_id"] as? String)?.trim()?.uppercase()
         val clientNetId = rawClientNet?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
         val decision = (data["network_decision"] as? String)?.trim()?.lowercase()
+        val pairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase() ?: "join_network"
         val reqTxId = (data["merge_tx_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
         // Never honor client-supplied host_owner_approved or trust_tier in incoming pair_request.
         val assignedTier = "peer"
@@ -469,7 +470,13 @@ class AndroidPeerHostServer(
         var effectiveHostNetworkId = hostNetId
         var pairedNetId: String?
 
-        if (hostNetId == null && clientNetId == null) {
+        if (pairingMode == "pair_only") {
+            relationship = "direct_peer"
+            netAction = "PAIR_ONLY"
+            networkConflict = false
+            respNetworkId = null
+            pairedNetId = null
+        } else if (hostNetId == null && clientNetId == null) {
             val formedId = AndroidPeerHostManager.generateCanonicalNetworkId()
             effectiveHostNetworkId = formedId
             dynamicHostNetworkId = formedId

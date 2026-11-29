@@ -1306,13 +1306,47 @@ class SnowWebServer:
         res = await self.bridge.call("device_reconnect", {"device_id": device_id})
         return web.json_response(res)
 
+    @staticmethod
+    async def _probe_tcp_reachable(host: str, port: int, timeout: float = 1.2) -> bool:
+        """Fast concurrent-safe TCP connectivity check to avoid waiting 10s when peer is remote."""
+        clean = str(host or "").strip()
+        if not clean or port <= 0 or port > 65535:
+            return False
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(clean, int(port)), timeout=timeout)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    async def _find_reachable_lan_host(self, hosts: list[str], port: int, timeout: float = 1.2) -> Optional[str]:
+        """Concurrently probe LAN/USB IP candidates within timeout and return highest-ranked reachable host."""
+        clean_hosts = [str(h or "").strip() for h in hosts if str(h or "").strip()]
+        if not clean_hosts:
+            return None
+        results = await asyncio.gather(
+            *(self._probe_tcp_reachable(h, port, timeout=timeout) for h in clean_hosts),
+            return_exceptions=True,
+        )
+        for h, ok in zip(clean_hosts, results):
+            if ok is True:
+                return h
+        return None
+
     async def _auto_reconnect_paired_peer(
         self,
         *,
         snow_id: str,
         resolved_entry: dict[str, Any],
     ) -> web.Response:
-        """Auto-reconnect or confirm active connection for an already-paired peer with zero PIN."""
+        """Auto-reconnect or confirm active connection for an already-paired peer with zero PIN.
+
+        Resolution order: live session -> fast 1.2s LAN/USB probe -> E2E Render Hub relay.
+        """
         clean_snow = str(resolved_entry.get("snow_id") or snow_id or "").strip().upper()
         dev_id = str(resolved_entry.get("device_id") or "").strip()
 
@@ -1337,6 +1371,9 @@ class SnowWebServer:
                                 "status": "CONNECTED",
                                 "snow_id": clean_snow,
                                 "device_id": d_id or dev_id,
+                                "transport": d.get("active_transport") or d.get("transport") or "",
+                                "transport_badge": d.get("transport_badge") or "",
+                                "route_badge": d.get("transport_badge") or "",
                             })
             except Exception:
                 pass
@@ -1345,14 +1382,16 @@ class SnowWebServer:
             try:
                 recon = await self.bridge.call("device_reconnect", {"device_id": dev_id})
                 if isinstance(recon, dict) and recon.get("success"):
-                    return web.json_response({
-                        "success": True,
-                        "already_paired": True,
-                        "status": "CONNECTED",
-                        "snow_id": clean_snow,
-                        "device_id": dev_id,
-                        "data": recon.get("data") or {},
-                    })
+                    r_data = recon.get("data") if isinstance(recon.get("data"), dict) else {}
+                    if r_data.get("is_connected") is not False:
+                        return web.json_response({
+                            "success": True,
+                            "already_paired": True,
+                            "status": "CONNECTED",
+                            "snow_id": clean_snow,
+                            "device_id": dev_id,
+                            "data": r_data,
+                        })
             except Exception:
                 pass
 
@@ -1362,22 +1401,47 @@ class SnowWebServer:
                 port = int(resolved_entry.get("port") or 8765)
             except (TypeError, ValueError):
                 port = 8765
+            if await self._probe_tcp_reachable(host, port, timeout=1.2):
+                try:
+                    conn_res = await self.bridge.mesh_connect_peer(
+                        host=host,
+                        port=port,
+                        pin="",
+                        expected_fingerprint=str(resolved_entry.get("cert_fingerprint") or ""),
+                        handshake_token="",
+                    )
+                    if isinstance(conn_res, dict) and conn_res.get("success"):
+                        return web.json_response({
+                            "success": True,
+                            "already_paired": True,
+                            "status": "CONNECTED",
+                            "snow_id": clean_snow,
+                            "device_id": dev_id,
+                            "data": conn_res.get("data") or {},
+                        })
+                except Exception:
+                    pass
+
+        # Instant failover to E2E TLS tunnel over Render Hub (zero PIN for paired peer)
+        if dev_id and hasattr(self.bridge, "call"):
             try:
-                conn_res = await self.bridge.mesh_connect_peer(
-                    host=host,
-                    port=port,
-                    pin="",
-                    expected_fingerprint=str(resolved_entry.get("cert_fingerprint") or ""),
-                    handshake_token="",
+                ping_res = await self.bridge.call(
+                    "device_request",
+                    {"device_id": dev_id, "action": "ping", "data": {}, "timeout": 6.0},
+                    timeout=7.5,
                 )
-                if isinstance(conn_res, dict) and conn_res.get("success"):
+                if isinstance(ping_res, dict) and ping_res.get("success"):
+                    r_data = ping_res.get("data") if isinstance(ping_res.get("data"), dict) else {}
                     return web.json_response({
                         "success": True,
                         "already_paired": True,
                         "status": "CONNECTED",
                         "snow_id": clean_snow,
                         "device_id": dev_id,
-                        "data": conn_res.get("data") or {},
+                        "transport": "remote_relay",
+                        "transport_badge": "Remote • Uses Data",
+                        "route_badge": "Remote • Uses Data",
+                        "data": r_data,
                     })
             except Exception:
                 pass
@@ -1410,6 +1474,7 @@ class SnowWebServer:
         surviving_network_id: Optional[str],
         use_rendezvous: bool = False,
         snow_id: str = "",
+        pairing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Call bridge.mesh_connect_peer (or IPC mesh_connect_peer directly when using rendezvous)."""
         bridge = self.bridge
@@ -1427,6 +1492,8 @@ class SnowWebServer:
             "client_merge_approved": client_merge_approved,
             "surviving_network_id": surviving_network_id,
         }
+        if pairing_mode:
+            payload["pairing_mode"] = pairing_mode
         if use_rendezvous:
             if (
                 isinstance(bridge, SnowMcpBridge)
@@ -1523,6 +1590,7 @@ class SnowWebServer:
         merge_tx_id = (body.get("merge_tx_id") or "").strip() or None
         client_merge_approved = bool(body.get("client_merge_approved", False))
         surviving_network_id = (body.get("surviving_network_id") or "").strip().upper() or None
+        pairing_mode = (body.get("pairing_mode") or "").strip().lower() or None
 
         if step == "resolve":
             from snow.relay.auth import is_valid_network_id, is_valid_snow_id
@@ -1646,8 +1714,17 @@ class SnowWebServer:
                 return web.json_response({"success": False, "error": "Invalid port number."}, status=400)
             port = 8765
 
+        if host and snow_id_query and (pin or handshake_token) and not use_rendezvous:
+            try:
+                probe_port = int(port_raw)
+            except (TypeError, ValueError):
+                probe_port = 8765
+            if not await self._probe_tcp_reachable(host, probe_port, timeout=1.2):
+                host = ""
+                use_rendezvous = True
+
         # Resolve local network_id automatically when caller is already part of a mesh network
-        if client_network_id is None:
+        if client_network_id is None and pairing_mode != "pair_only":
             try:
                 cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
                 db_mgr = getattr(self, "db_manager", None) or getattr(cap_eng, "db_manager", None)
@@ -1673,6 +1750,7 @@ class SnowWebServer:
             surviving_network_id=surviving_network_id,
             use_rendezvous=use_rendezvous,
             snow_id=snow_id_query,
+            pairing_mode=pairing_mode,
         )
 
         # Fallback to Render Hub rendezvous if direct LAN dial failed unreachable and snow_id+pin were given
@@ -1698,6 +1776,7 @@ class SnowWebServer:
                 surviving_network_id=surviving_network_id,
                 use_rendezvous=True,
                 snow_id=snow_id_query,
+                pairing_mode=pairing_mode,
             )
 
         if not res.get("success"):
@@ -1788,7 +1867,19 @@ class SnowWebServer:
             if ip_addr and ip_addr not in candidate_hosts:
                 candidate_hosts.append(str(ip_addr))
 
-        if not candidate_hosts:
+        port = int(body.get("port") or validated["port"])
+        pin = str(body.get("pin") or validated.get("pin") or "").strip()
+        handshake_token = str(validated.get("handshake_token") or "").strip()
+        expected_fp = str(validated.get("fp") or "").strip()
+        target_net_id = validated.get("network_id")
+        target_snow_id = str(validated.get("snow_id") or "").strip().upper()
+        network_decision = (body.get("network_decision") or "").strip().lower() or None
+        merge_tx_id = (body.get("merge_tx_id") or "").strip() or None
+        client_merge_approved = bool(body.get("client_merge_approved", False))
+        surviving_network_id = (body.get("surviving_network_id") or "").strip().upper() or None
+        pairing_mode = (body.get("pairing_mode") or "").strip().lower() or None
+
+        if not candidate_hosts and not (target_snow_id and (pin or handshake_token)):
             return web.json_response(
                 {
                     "success": False,
@@ -1798,33 +1889,55 @@ class SnowWebServer:
                 status=400,
             )
 
-        port = int(body.get("port") or validated["port"])
-        pin = str(body.get("pin") or validated.get("pin") or "").strip()
-        handshake_token = str(validated.get("handshake_token") or "").strip()
-        expected_fp = str(validated.get("fp") or "").strip()
-        target_net_id = validated.get("network_id")
-        network_decision = (body.get("network_decision") or "").strip().lower() or None
-        merge_tx_id = (body.get("merge_tx_id") or "").strip() or None
-        client_merge_approved = bool(body.get("client_merge_approved", False))
-        surviving_network_id = (body.get("surviving_network_id") or "").strip().upper() or None
-
         client_network_id = None
-        try:
-            cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
-            db_mgr = getattr(self, "db_manager", None) or getattr(cap_eng, "db_manager", None)
-            if db_mgr is not None and hasattr(db_mgr, "get_active_network"):
-                active_net = db_mgr.get_active_network()
-                if isinstance(active_net, dict) and active_net.get("network_id"):
-                    client_network_id = str(active_net["network_id"]).strip().upper()
-        except Exception:
-            client_network_id = None
+        if pairing_mode != "pair_only":
+            try:
+                cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
+                db_mgr = getattr(self, "db_manager", None) or getattr(cap_eng, "db_manager", None)
+                if db_mgr is not None and hasattr(db_mgr, "get_active_network"):
+                    active_net = db_mgr.get_active_network()
+                    if isinstance(active_net, dict) and active_net.get("network_id"):
+                        client_network_id = str(active_net["network_id"]).strip().upper()
+            except Exception:
+                client_network_id = None
 
         last_res: dict[str, Any] = {"success": False, "status": "CONNECTION_FAILED", "error": "Unable to reach peer endpoints."}
-        chosen_host = candidate_hosts[0]
-        for cand_host in candidate_hosts:
-            last_res = await self.bridge.mesh_connect_peer(
-                host=cand_host,
-                port=port,
+        chosen_host = candidate_hosts[0] if candidate_hosts else ""
+
+        # Fast 1.2s concurrent TCP probe across candidate LAN/USB IPs; pivot to Render Hub immediately if unreachable
+        reachable_host = await self._find_reachable_lan_host(candidate_hosts, port, timeout=1.2) if candidate_hosts else None
+        if reachable_host:
+            chosen_host = reachable_host
+            connect_kw: dict[str, Any] = {
+                "host": reachable_host,
+                "port": port,
+                "pin": pin,
+                "expected_fingerprint": expected_fp,
+                "handshake_token": handshake_token,
+                "network_id": target_net_id,
+                "client_network_id": client_network_id,
+                "network_decision": network_decision,
+                "merge_tx_id": merge_tx_id,
+                "client_merge_approved": client_merge_approved,
+                "surviving_network_id": surviving_network_id,
+            }
+            if pairing_mode:
+                connect_kw["pairing_mode"] = pairing_mode
+            last_res = await self.bridge.mesh_connect_peer(**connect_kw)
+
+        if (
+            not last_res.get("success")
+            and target_snow_id
+            and (pin or handshake_token)
+            and (
+                not reachable_host
+                or str(last_res.get("status") or "").upper()
+                in ("PAIRING_UNREACHABLE", "TRANSPORT_ERROR", "TIMEOUT", "CONNECTION_REFUSED", "CONNECT_ERROR", "CONNECTION_FAILED")
+            )
+        ):
+            last_res = await self._invoke_mesh_connect_peer(
+                host="",
+                port=0,
                 pin=pin,
                 expected_fingerprint=expected_fp,
                 handshake_token=handshake_token,
@@ -1834,14 +1947,16 @@ class SnowWebServer:
                 merge_tx_id=merge_tx_id,
                 client_merge_approved=client_merge_approved,
                 surviving_network_id=surviving_network_id,
+                use_rendezvous=True,
+                snow_id=target_snow_id,
+                pairing_mode=pairing_mode,
             )
             if last_res.get("success"):
-                chosen_host = cand_host
-                break
+                chosen_host = ""
 
         if last_res.get("success") and last_res.get("data"):
             remote_dev_id = last_res["data"].get("remote_device_id")
-            if remote_dev_id:
+            if remote_dev_id and chosen_host:
                 try:
                     from snow.network.network_model import SnowNetworkManager
                     db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
@@ -2419,6 +2534,122 @@ class SnowWebServer:
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
 
+    async def handle_api_networks_list(self, request: web.Request) -> web.Response:
+        """Return all active canonical SNOW networks and member lists for this device."""
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call("networks_list", payload={}, timeout=4.0)
+                if ipc_res.get("success") and isinstance(ipc_res.get("data"), dict):
+                    return web.json_response({"success": True, "networks": ipc_res["data"].get("networks", [])})
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            nets = db_mgr.list_networks(status="ACTIVE") if db_mgr and hasattr(db_mgr, "list_networks") else []
+            return web.json_response({"success": True, "networks": nets})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_api_network_policy_update(self, request: web.Request) -> web.Response:
+        """Update admission consent policy ('all_members' vs 'owner_only') for a network."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        net_id = str(body.get("network_id") or "").strip().upper()
+        policy = str(body.get("approval_policy") or "").strip().lower()
+        if not net_id or not policy:
+            return web.json_response({"success": False, "error": "network_id and approval_policy required."}, status=400)
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call(
+                    "network_policy_update",
+                    payload={"network_id": net_id, "approval_policy": policy},
+                    timeout=4.0,
+                )
+                if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                    if not ipc_res.get("success"):
+                        return web.json_response({"success": False, "error": ipc_res.get("error", "Policy update failed.")}, status=400)
+                    return web.json_response({"success": True, "network": (ipc_res.get("data") or {}).get("network")})
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            updated = db_mgr.set_network_approval_policy(net_id, policy)
+            return web.json_response({"success": True, "network": updated})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+
+    async def handle_api_network_proposals_list(self, request: web.Request) -> web.Response:
+        """List non-expired pending multi-network membership & invite proposals."""
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call("network_proposals_list", payload={}, timeout=4.0)
+                if ipc_res.get("success") and isinstance(ipc_res.get("data"), dict):
+                    return web.json_response({"success": True, "proposals": ipc_res["data"].get("proposals", [])})
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            props = db_mgr.list_pending_membership_proposals() if db_mgr and hasattr(db_mgr, "list_pending_membership_proposals") else []
+            return web.json_response({"success": True, "proposals": props})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_api_network_proposals_create(self, request: web.Request) -> web.Response:
+        """Create a generalized network admission or peer-invite consent proposal."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call("network_proposal_create", payload=body, timeout=4.0)
+                if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                    if not ipc_res.get("success"):
+                        return web.json_response({"success": False, "error": ipc_res.get("error", "Create failed.")}, status=400)
+                    return web.json_response({"success": True, "proposal": (ipc_res.get("data") or {}).get("proposal")})
+            from snow.security.identity import load_or_create_device_identity
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            local_id = load_or_create_device_identity().device_id
+            prop = db_mgr.create_network_membership_proposal(
+                target_network_id=str(body.get("target_network_id") or body.get("network_id") or "").strip().upper(),
+                candidate_device_id=str(body.get("candidate_device_id") or "").strip(),
+                candidate_device_name=str(body.get("candidate_device_name") or ""),
+                candidate_snow_id=str(body.get("candidate_snow_id") or ""),
+                sponsor_device_id=str(body.get("sponsor_device_id") or local_id),
+                action_type=str(body.get("action_type") or "join_network"),
+                required_voter_ids=body.get("required_voter_ids"),
+            )
+            return web.json_response({"success": True, "proposal": prop})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+
+    async def handle_api_network_proposals_vote(self, request: web.Request) -> web.Response:
+        """Cast an explicit member/owner consent vote on a network membership proposal."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        prop_id = str(body.get("proposal_id") or "").strip()
+        decision = str(body.get("decision") or "").strip().lower()
+        if not prop_id or not decision:
+            return web.json_response({"success": False, "error": "proposal_id and decision required."}, status=400)
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call("network_proposal_vote", payload=body, timeout=5.0)
+                if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                    if not ipc_res.get("success"):
+                        err_st = 403 if ipc_res.get("status") == "POLICY_DENIED" else 400
+                        return web.json_response({"success": False, "error": ipc_res.get("error", "Vote failed.")}, status=err_st)
+                    return web.json_response({"success": True, "proposal": (ipc_res.get("data") or {}).get("proposal")})
+            from snow.security.identity import load_or_create_device_identity
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            local_id = load_or_create_device_identity().device_id
+            prop = db_mgr.cast_membership_vote(
+                proposal_id=prop_id,
+                voter_device_id=str(body.get("voter_device_id") or local_id),
+                decision=decision,
+                online_member_ids=body.get("online_member_ids"),
+                finalize=bool(body.get("finalize", False)),
+            )
+            return web.json_response({"success": True, "proposal": prop})
+        except PermissionError as pex:
+            return web.json_response({"success": False, "error": str(pex)}, status=403)
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+
     async def handle_api_pair_qr(self, request: web.Request) -> web.Response:
         """Generate temporary pairing PIN (optional), QR code metadata, and vector SVG."""
         trust_tier = "owner"
@@ -2734,6 +2965,13 @@ class SnowWebServer:
                 data_copy.setdefault("destination_dir", str(transfers_dir))
                 data_copy.setdefault("destination_path", str(transfers_dir / Path(file_name).name))
                 res["data"] = data_copy
+                for k in ("transport", "transport_badge", "route_badge"):
+                    if data_copy.get(k) and not res.get(k):
+                        res[k] = data_copy[k]
+            if res.get("transport_badge") and not res.get("route_badge"):
+                res["route_badge"] = res["transport_badge"]
+            elif res.get("route_badge") and not res.get("transport_badge"):
+                res["transport_badge"] = res["route_badge"]
         return web.json_response(res)
 
     async def handle_api_files_destinations(self, request: web.Request) -> web.Response:
@@ -3151,7 +3389,41 @@ class SnowWebServer:
             return web.Response(status=500, text=str(exc))
 
     async def handle_api_desktop_lock(self, request: web.Request) -> web.Response:
-        """Securely lock the host Windows workstation (OWNER_MANUAL only)."""
+        """Securely lock the local or targeted remote Windows workstation (OWNER_MANUAL only)."""
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+
+        target_dev_id = str(body.get("device_id") or "").strip()
+        local_dev_id = ""
+        try:
+            from snow.security.identity import load_or_create_device_identity
+            local_dev_id = str(load_or_create_device_identity().device_id or "").strip()
+        except Exception:
+            local_dev_id = ""
+
+        if target_dev_id and target_dev_id not in ("local", "desktop-core", local_dev_id):
+            if hasattr(self.bridge, "call"):
+                rem_res = await self.bridge.call(
+                    "device_request",
+                    {
+                        "device_id": target_dev_id,
+                        "action": "windows_lock_screen",
+                        "data": {},
+                        "timeout": 8.0,
+                    },
+                    timeout=9.0,
+                )
+                status_code = 200 if rem_res.get("success") else (503 if rem_res.get("status") == "DEVICE_UNREACHABLE" else 400)
+                return web.json_response(rem_res, status=status_code)
+            return web.json_response(
+                {"success": False, "error": "Core bridge unavailable for remote workstation lock."},
+                status=503,
+            )
+
         if sys.platform != "win32":
             return web.json_response(
                 {"success": False, "error": "Workstation lock is only supported on Windows."},
@@ -4603,6 +4875,25 @@ class SnowWebServer:
                 "host": "127.0.0.1",
                 "port": 8765,
             }
+
+        if is_valid_network_id(clean_id):
+            net_row = db_mgr.get_network(clean_id) if (db_mgr and hasattr(db_mgr, "get_network")) else None
+            if net_row:
+                owner_id = str(net_row.get("owner_device_id") or "").strip()
+                owner_peer = db_mgr.get_paired_device(owner_id) if (db_mgr and owner_id) else None
+                return {
+                    "success": True,
+                    "found": True,
+                    "is_network": True,
+                    "is_paired": bool(owner_peer is not None or owner_id == local_ident.device_id),
+                    "source": "network_db",
+                    "network_id": clean_id,
+                    "network_name": str(net_row.get("network_name") or clean_id),
+                    "snow_id": clean_id,
+                    "device_id": owner_id or local_ident.device_id,
+                    "host": str(getattr(owner_peer, "last_known_host", "") or "").strip() if owner_peer else "",
+                    "port": int(getattr(owner_peer, "last_known_port", 8765) or 8765) if owner_peer else 8765,
+                }
 
         # 2. Check existing local paired-device database first (including legacy aliases)
         paired_match: Optional[Any] = None
@@ -6493,6 +6784,11 @@ class SnowWebServer:
         app.router.add_post("/api/identity/recovery/export", self.handle_api_device_recovery_export)
         app.router.add_post("/api/identity/recovery/restore", self.handle_api_device_recovery_restore)
         app.router.add_get("/api/network/topology", self.handle_api_network_topology)
+        app.router.add_get("/api/networks", self.handle_api_networks_list)
+        app.router.add_post("/api/networks/policy", self.handle_api_network_policy_update)
+        app.router.add_get("/api/network/proposals", self.handle_api_network_proposals_list)
+        app.router.add_post("/api/network/proposals", self.handle_api_network_proposals_create)
+        app.router.add_post("/api/network/proposals/vote", self.handle_api_network_proposals_vote)
         app.router.add_get("/api/network/merge/pending", self.handle_api_network_merge_pending)
         app.router.add_post("/api/network/merge/approve", self.handle_api_network_merge_approve)
         app.router.add_post("/api/network/merge/keep-separate", self.handle_api_network_merge_keep_separate)

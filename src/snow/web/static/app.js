@@ -3595,6 +3595,14 @@
             let reload = false;
             try {
                 const data = JSON.parse(xhr.responseText || "{}");
+                const initBadge = data.transport_badge || data.route_badge || data.data?.transport_badge || data.data?.route_badge || "";
+                if (initBadge || data.transport || data.data?.transport) {
+                    entry.routeBadge = getTransferRouteBadgeInfo({
+                        transport_badge: initBadge,
+                        transport: data.transport || data.data?.transport || "",
+                    });
+                    renderActiveTransfers();
+                }
                 const serverTid = data.transfer_id || data.data?.transfer_id;
                 if ((xhr.status === 202 || data.status === "ACCEPTED") && serverTid) {
                     entry.serverTransferId = serverTid;
@@ -3605,12 +3613,21 @@
                         const st = await apiRequest(`/api/files/transfer/${encodeURIComponent(serverTid)}/status`);
                         if (entry.cancelled || !activeTransfers.has(entry.id)) break;
                         const stData = st?.data || {};
+                        const pollBadge = stData.transport_badge || stData.route_badge || "";
+                        if (pollBadge || stData.transport) {
+                            entry.routeBadge = getTransferRouteBadgeInfo({
+                                transport_badge: pollBadge,
+                                transport: stData.transport || "",
+                            });
+                        }
                         const state = String(stData.state || stData.transfer_status || "").toUpperCase();
                         if (state === "COMPLETED") {
+                            renderActiveTransfers();
                             showNotificationToast(`Sent ${entry.filename}!`, "success");
                             reload = true;
                             break;
                         } else if (state === "CANCELLED" || state === "FAILED" || !st?.success) {
+                            renderActiveTransfers();
                             showNotificationToast(stData.error_message || st?.error || `Failed sending ${entry.filename}`, "error");
                             break;
                         } else {
@@ -3680,6 +3697,14 @@
             });
             const dlRes = await resp.json().catch(() => ({}));
             if (entry.cancelled) return;
+            const dlBadge = dlRes?.transport_badge || dlRes?.route_badge || dlRes?.data?.transport_badge || dlRes?.data?.route_badge || "";
+            if (dlBadge || dlRes?.transport || dlRes?.data?.transport) {
+                entry.routeBadge = getTransferRouteBadgeInfo({
+                    transport_badge: dlBadge,
+                    transport: dlRes?.transport || dlRes?.data?.transport || "",
+                });
+                renderActiveTransfers();
+            }
             if (resp.ok && dlRes && dlRes.success) {
                 const savedDir = dlRes.destination_dir || pcTransfersDestDir || "PC Transfers";
                 showNotificationToast(`Downloaded ${entry.filename} to ${savedDir}`, "success");
@@ -4679,13 +4704,10 @@
         const selectedProvider = cfg.provider || "render";
         if (providerSel) providerSel.value = selectedProvider;
         if (devIdRes?.snow_id) canonicalSnowId = devIdRes.snow_id;
-        if (hubRes?.network_id && !activeMeshNetworkId) {
-            activeMeshNetworkId = hubRes.network_id;
-        }
         const diagSnowEl = document.getElementById("diag-my-snow-id");
         const diagNetEl = document.getElementById("diag-my-network-id");
         if (diagSnowEl) diagSnowEl.textContent = canonicalSnowId || "--";
-        if (diagNetEl) diagNetEl.textContent = activeMeshNetworkId || "Standalone";
+        if (diagNetEl) diagNetEl.textContent = activeMeshNetworkFormed && activeMeshNetworkId ? activeMeshNetworkId : "Standalone";
 
         const statusOk = Boolean(statusRes && statusRes.success);
         const configuredRenderRoute = (statusOk ? statusRes.configured_render_url : "") || devIdRes?.permanent_mcp_url || "";
@@ -4763,14 +4785,16 @@
         const badge = document.getElementById("approvals-count-badge");
         const topbarBadge = document.getElementById("topbar-approvals-badge");
 
-        const [capRes, oauthRes] = await Promise.all([
+        const [capRes, oauthRes, memberPropRes] = await Promise.all([
             apiRequest("/api/approvals"),
             apiRequest("/api/mcp/oauth/pending"),
+            apiRequest("/api/network/proposals"),
         ]);
 
         const capApprovals = capRes?.requests || capRes?.approvals || capRes?.pending || [];
         const oauthPending = (oauthRes && Array.isArray(oauthRes.pending)) ? oauthRes.pending : [];
-        const total = capApprovals.length + oauthPending.length;
+        const memberPending = (memberPropRes && Array.isArray(memberPropRes.proposals)) ? memberPropRes.proposals : [];
+        const total = capApprovals.length + oauthPending.length + memberPending.length;
 
         if (badge) badge.textContent = `${total} Pending`;
         if (topbarBadge) {
@@ -4840,6 +4864,57 @@
                 await apiRequest("/api/mcp/oauth/reject", "POST", { request_id: oa.request_id });
                 showNotificationToast("OAuth client rejected.", "warning");
                 loadApprovals();
+            };
+            container.appendChild(card);
+        });
+
+        // Render Multi-Network Membership Consent Proposals
+        memberPending.forEach(prop => {
+            const propId = String(prop.proposal_id || "");
+            const netName = prop.network_name || prop.target_network_id || "SNOW Network";
+            const candName = prop.candidate_device_name || prop.candidate_device_id || "Peer";
+            const candSnow = prop.candidate_snow_id ? ` (${prop.candidate_snow_id})` : "";
+            const sponsor = prop.sponsor_device_id || "Member";
+            const actionLabel = prop.action_type === "invite_peers" ? "Peer Invite" : "Network Join Request";
+            const card = document.createElement("div");
+            card.className = "notif-card";
+            card.innerHTML = `
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-bold text-primary truncate">${escapeHtml(netName)}</span>
+                    <span class="chip chip-sm chip-amber">${escapeHtml(actionLabel)}</span>
+                </div>
+                <span class="text-xs text-secondary">Candidate: <strong>${escapeHtml(candName)}</strong>${escapeHtml(candSnow)}</span>
+                <span class="text-xs text-muted">Sponsor: ${escapeHtml(sponsor)} • Policy: ${escapeHtml(prop.approval_policy || "all_members")}</span>
+                <div class="flex gap-2 mt-1">
+                    <button class="btn btn-xs btn-primary btn-nmp-approve w-full">Approve</button>
+                    <button class="btn btn-xs btn-danger btn-nmp-deny w-full">Deny</button>
+                </div>
+            `;
+            card.querySelector(".btn-nmp-approve").onclick = async () => {
+                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "approve" });
+                if (res && res.success) {
+                    const st = String(res.proposal?.status || "");
+                    const toastMsg = st === "APPROVED_FULL"
+                        ? `Approved! ${candName} joined ${netName}.`
+                        : (st === "APPROVED_SUBSET"
+                            ? `Partial consent formed overlapping network ${res.proposal?.resulting_network_id || ""}.`
+                            : "Vote recorded; waiting for remaining member votes.");
+                    showNotificationToast(toastMsg, "success");
+                } else {
+                    showNotificationToast(res?.error || "Failed recording network vote", "error");
+                }
+                loadApprovals();
+                refreshAllData();
+            };
+            card.querySelector(".btn-nmp-deny").onclick = async () => {
+                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "reject" });
+                if (res && res.success) {
+                    showNotificationToast("Network admission vote recorded (rejected).", "info");
+                } else {
+                    showNotificationToast(res?.error || "Failed rejecting network proposal", "error");
+                }
+                loadApprovals();
+                refreshAllData();
             };
             container.appendChild(card);
         });
@@ -5364,13 +5439,79 @@
         const mergeListEl = document.getElementById("network-merge-proposals-container");
         if (!mergeCard || !mergeListEl) return;
         const pending = Array.isArray(pendingNetworkMergeProposals) ? pendingNetworkMergeProposals : [];
-        if (pending.length === 0) {
+        const networksList = Array.isArray(window.__snowActiveNetworks) ? window.__snowActiveNetworks : [];
+        const memberProps = Array.isArray(window.__snowMembershipProposals) ? window.__snowMembershipProposals : [];
+        if (pending.length === 0 && networksList.length === 0 && memberProps.length === 0) {
             mergeCard.classList.add("d-none");
             mergeListEl.innerHTML = "";
             return;
         }
         mergeCard.classList.remove("d-none");
         mergeListEl.innerHTML = "";
+
+        networksList.forEach(net => {
+            const nid = String(net.network_id || "");
+            const nname = String(net.network_name || nid || "SNOW Network");
+            const policy = String(net.approval_policy || "all_members");
+            const memberCount = Array.isArray(net.member_ids) ? net.member_ids.length : 1;
+            const nCard = document.createElement("div");
+            nCard.className = "p-2 flex flex-col gap-2";
+            nCard.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
+            nCard.innerHTML = `
+                <div class="flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                        <div class="text-xs font-bold text-primary truncate">${escapeHtml(nname)}</div>
+                        <div class="text-xs mono text-cyan">${escapeHtml(nid)} • ${memberCount} member${memberCount === 1 ? "" : "s"}</div>
+                    </div>
+                    <select class="form-select text-xs net-policy-select" style="width: auto; min-width: 140px;">
+                        <option value="all_members" ${policy === "all_members" ? "selected" : ""}>All Members Vote</option>
+                        <option value="owner_only" ${policy === "owner_only" ? "selected" : ""}>Owner Only</option>
+                    </select>
+                </div>
+            `;
+            nCard.querySelector(".net-policy-select").onchange = async (ev) => {
+                const newPol = ev.target.value;
+                const pRes = await apiRequest("/api/networks/policy", "POST", { network_id: nid, approval_policy: newPol });
+                if (pRes && pRes.success) {
+                    showNotificationToast(`Updated admission policy for ${nname}.`, "success");
+                    pollStateUpdates();
+                } else {
+                    showNotificationToast(pRes?.error || "Failed updating network policy", "error");
+                }
+            };
+            mergeListEl.appendChild(nCard);
+        });
+
+        memberProps.forEach(prop => {
+            const propId = String(prop.proposal_id || "");
+            const card = document.createElement("div");
+            card.className = "p-2 flex flex-col gap-2";
+            card.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
+            card.innerHTML = `
+                <div class="text-xs text-primary">
+                    Network admission request for <strong class="mono text-cyan">${escapeHtml(prop.network_name || prop.target_network_id)}</strong>
+                </div>
+                <div class="text-xs text-muted">
+                    Candidate: <strong>${escapeHtml(prop.candidate_device_name || prop.candidate_device_id)}</strong> ${prop.candidate_snow_id ? `(${escapeHtml(prop.candidate_snow_id)})` : ""} • Sponsor: ${escapeHtml(prop.sponsor_device_id || "Member")}
+                </div>
+                <div class="flex gap-2">
+                    <button class="btn btn-xs btn-primary btn-nmp-yes">Approve</button>
+                    <button class="btn btn-xs btn-danger btn-nmp-no">Deny</button>
+                </div>
+            `;
+            card.querySelector(".btn-nmp-yes").onclick = async () => {
+                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "approve" });
+                showNotificationToast(res?.success ? "Vote recorded." : (res?.error || "Vote failed"), res?.success ? "success" : "error");
+                refreshAllData();
+            };
+            card.querySelector(".btn-nmp-no").onclick = async () => {
+                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "reject" });
+                showNotificationToast(res?.success ? "Proposal vote recorded (rejected)." : (res?.error || "Vote failed"), res?.success ? "info" : "error");
+                refreshAllData();
+            };
+            mergeListEl.appendChild(card);
+        });
+
         pending.forEach(prop => {
             const txId = String(prop.tx_id || "");
             const srcNet = String(prop.source_network_id || "");
@@ -5419,13 +5560,15 @@
         const myPollSeq = ++pollStateSeq;
         let pollRecorded = false;
         try {
-            // 1. System status, Core health, Network identity & Pending merges
-            const [statusRes, sysStatus, fedRes, netRes, mergeRes] = await Promise.all([
+            // 1. System status, Core health, Network identity & Pending merges/proposals
+            const [statusRes, sysStatus, fedRes, netRes, mergeRes, netsRes, memberPropsRes] = await Promise.all([
                 apiRequest("/api/status"),
                 apiRequest("/api/system/status"),
                 apiRequest("/api/federation/grants"),
                 apiRequest("/api/network/identity"),
                 apiRequest("/api/network/merge/pending"),
+                apiRequest("/api/networks"),
+                apiRequest("/api/network/proposals"),
             ]);
             if (myPollSeq !== pollStateSeq || isPageTearingDown) return;
 
@@ -5438,6 +5581,8 @@
             } else {
                 pendingNetworkMergeProposals = [];
             }
+            window.__snowActiveNetworks = (netsRes && netsRes.success && Array.isArray(netsRes.networks)) ? netsRes.networks : [];
+            window.__snowMembershipProposals = (memberPropsRes && memberPropsRes.success && Array.isArray(memberPropsRes.proposals)) ? memberPropsRes.proposals : [];
             renderNetworkIdentityAndMerges();
 
             const statusOk = Boolean(statusRes && statusRes.success && (statusRes.daemon_online ?? true));

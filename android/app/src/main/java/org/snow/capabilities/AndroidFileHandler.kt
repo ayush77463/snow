@@ -11,22 +11,26 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.snow.network.RelayClient
 import org.snow.security.SafeLog
 import org.snow.transfer.FileTransferClient
 import org.snow.ui.files.SafFolderManager
 import java.io.File
+import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android bidirectional file transfer capability handler.
  *
- * Implements Sub-Milestone 6.5:
- * - Directs incoming desktop files into app-scoped storage via FileTransferClient.downloadFile.
- * - Uploads requested Android files to Desktop Core via FileTransferClient.uploadFile.
+ * Implements Sub-Milestone 6.5 & M4.7B E2E relay fallback:
+ * - Directs incoming desktop files into app-scoped storage via FileTransferClient.downloadFile or staged E2E relay.
+ * - Uploads requested Android files to Desktop Core via FileTransferClient.uploadFile or streaming SNOW_FILE_CHUNK\0 relay.
  * - Strictly enforces scoped path containment and 64 KiB streaming chunk digests.
- * - Reuses existing Phase 3 authenticated HTTPS streaming infrastructure on port 8766.
+ * - Reuses existing Phase 3 authenticated HTTPS streaming infrastructure on port 8766 when reachable.
  */
 class AndroidFileHandler @JvmOverloads constructor(
     private val context: Context,
@@ -35,6 +39,7 @@ class AndroidFileHandler @JvmOverloads constructor(
     private val allFilesAccessProvider: (() -> Boolean)? = null,
     internal val safNodeProviderOverride: (() -> SafNode?)? = null
 ) {
+    var relayClientProvider: () -> RelayClient? = { null }
     interface SafNode {
         val name: String?
         val isDirectory: Boolean
@@ -79,9 +84,35 @@ class AndroidFileHandler @JvmOverloads constructor(
                 context.contentResolver?.openOutputStream(doc.uri)
             }
     }
+    data class StagedRelayEntry(
+        val transferId: String,
+        val file: File,
+        val sha256: String,
+        val sizeBytes: Long,
+        val sourceId: String,
+        val createdMs: Long = System.currentTimeMillis()
+    )
+
     private val fileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
     private val cancelledTransferIds = ConcurrentHashMap.newKeySet<String>()
+    private val stagedRelayFiles = ConcurrentHashMap<String, StagedRelayEntry>()
+
+    fun registerStagedRelayFile(transferId: String, file: File, sha256: String, sourceId: String = "") {
+        val cleanId = transferId.trim()
+        if (cleanId.isEmpty() || !file.exists()) return
+        stagedRelayFiles[cleanId] = StagedRelayEntry(
+            transferId = cleanId,
+            file = file,
+            sha256 = sha256.trim().lowercase(),
+            sizeBytes = file.length(),
+            sourceId = sourceId.trim()
+        )
+    }
+
+    fun getStagedRelayFile(transferId: String): StagedRelayEntry? = stagedRelayFiles[transferId.trim()]
+
+    fun consumeStagedRelayFile(transferId: String): StagedRelayEntry? = stagedRelayFiles.remove(transferId.trim())
 
     companion object {
         private const val TAG = "AndroidFileHandler"
@@ -116,6 +147,10 @@ class AndroidFileHandler @JvmOverloads constructor(
         val job = activeDownloadJobs.remove(cleanId)
         job?.cancel()
         transferClientProvider()?.cancelTransfer(cleanId)
+        relayClientProvider()?.cancelTransfer(cleanId)
+        stagedRelayFiles.remove(cleanId)?.let { entry ->
+            try { entry.file.delete() } catch (_: Exception) {}
+        }
         val stagingDir = try {
             SafFolderManager(context).getStagingDir()
         } catch (_: Exception) {
@@ -163,9 +198,108 @@ class AndroidFileHandler @JvmOverloads constructor(
             return@withContext mapOf("status" to "error", "error" to "Invalid destination filename.")
         }
 
+        val relayClient = relayClientProvider()
+        val relayStaged = (data["relay_staged"] as? Boolean) == true
+        val relayMode = (data["relay_mode"] as? Boolean) == true ||
+            relayStaged ||
+            serverHost.equals("relay", ignoreCase = true) ||
+            serverHost.equals("render-hub", ignoreCase = true)
+        val relaySourcePeer = (data["relay_source_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: (data["origin_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: (if (relayClient?.isPeerTunnelEstablished(serverHost) == true) serverHost else "")
+            ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+            ?: ""
+
         val client = transferClientProvider()
-        if (client == null) {
+        val relayReady = relayClient != null && relayClient.isSessionAndTunnelVerified() && relaySourcePeer.isNotBlank()
+        if (client == null && !relayStaged && getStagedRelayFile(transferId) == null && !relayReady) {
             return@withContext mapOf("status" to "error", "error" to "FileTransferClient not initialized.")
+        }
+
+        suspend fun commitFromRelayEntry(
+            stagedEntry: StagedRelayEntry,
+            safManager: SafFolderManager?,
+            hasConfiguredSaf: Boolean
+        ): Map<String, Any?> {
+            val actualSha = try {
+                FileTransferClient.computeSha256(stagedEntry.file)
+            } catch (_: Exception) {
+                ""
+            }
+            if (!actualSha.equals(expectedSha256.trim(), ignoreCase = true)) {
+                try { stagedEntry.file.delete() } catch (_: Exception) {}
+                return mapOf(
+                    "status" to "error",
+                    "transfer_id" to transferId,
+                    "error" to "Relay staged file SHA-256 verification failed."
+                )
+            }
+            val expectedBytes = stagedEntry.file.length()
+            val commitOutcome = commitDownloadedFile(
+                stagedFile = stagedEntry.file,
+                safeFileName = safeFileName,
+                expectedBytes = expectedBytes,
+                safManager = safManager,
+                hasConfiguredSaf = hasConfiguredSaf,
+            )
+            return if (commitOutcome.isFailure) {
+                try { stagedEntry.file.delete() } catch (_: Exception) {}
+                val errMsg = commitOutcome.exceptionOrNull()?.message ?: "Failed saving relay file."
+                mapOf("status" to "error", "transfer_id" to transferId, "error" to errMsg)
+            } else {
+                val (savedPath, storageMode) = commitOutcome.getOrThrow()
+                SafeLog.i(TAG, "Relay download committed [$storageMode]: $savedPath ($expectedBytes bytes)")
+                mapOf(
+                    "status" to "success",
+                    "transfer_id" to transferId,
+                    "file_name" to safeFileName,
+                    "bytes_downloaded" to expectedBytes,
+                    "sha256" to actualSha,
+                    "saved_path" to savedPath,
+                    "storage_mode" to storageMode,
+                    "transport" to "remote_relay",
+                    "route_badge" to "Remote • Uses Data"
+                )
+            }
+        }
+
+        suspend fun tryRelayPullAndCommit(
+            safManager: SafFolderManager?,
+            hasConfiguredSaf: Boolean
+        ): Map<String, Any?>? {
+            if (relayClient == null || !relayClient.isSessionAndTunnelVerified() || relaySourcePeer.isBlank()) {
+                return null
+            }
+            val pullMeta = buildMap<String, Any?> {
+                put("transfer_id", transferId)
+                put("file_name", safeFileName)
+                put("sha256", expectedSha256)
+                (data["path"] as? String)?.let { put("path", it) }
+            }
+            val pullResp = relayClient.sendRequestAwait(
+                targetPeerId = relaySourcePeer,
+                action = "relay_file_pull",
+                data = pullMeta,
+                timeoutMs = 20_000L
+            )
+            if (pullResp == null || !pullResp.isSuccess) {
+                return mapOf(
+                    "status" to "error",
+                    "transfer_id" to transferId,
+                    "error" to (pullResp?.error?.message ?: "Relay file pull timed out or failed.")
+                )
+            }
+            val waitDeadline = System.currentTimeMillis() + 15_000L
+            var stagedEntry = consumeStagedRelayFile(transferId)
+            while (stagedEntry == null && System.currentTimeMillis() < waitDeadline && !cancelledTransferIds.contains(transferId)) {
+                delay(75L)
+                stagedEntry = consumeStagedRelayFile(transferId)
+            }
+            return if (stagedEntry != null) {
+                commitFromRelayEntry(stagedEntry, safManager, hasConfiguredSaf)
+            } else {
+                mapOf("status" to "error", "transfer_id" to transferId, "error" to "Relay file chunks did not arrive.")
+            }
         }
 
         suspend fun executeDownloadAndCommit(): Map<String, Any?> {
@@ -179,6 +313,23 @@ class AndroidFileHandler @JvmOverloads constructor(
             } catch (_: Exception) {
                 null
             }
+            // Check already staged E2E relay chunks first
+            var preStaged = consumeStagedRelayFile(transferId)
+            if (preStaged == null && relayStaged) {
+                val stagedWait = System.currentTimeMillis() + 2_500L
+                while (preStaged == null && System.currentTimeMillis() < stagedWait && !cancelledTransferIds.contains(transferId)) {
+                    delay(50L)
+                    preStaged = consumeStagedRelayFile(transferId)
+                }
+            }
+            if (preStaged != null) {
+                return commitFromRelayEntry(preStaged, safManager, hasConfiguredSaf = (safUri != null))
+            }
+            if (relayMode) {
+                return tryRelayPullAndCommit(safManager, hasConfiguredSaf = (safUri != null))
+                    ?: mapOf("status" to "error", "transfer_id" to transferId, "error" to "Relay peer tunnel unavailable.")
+            }
+
             val stagingDir = try {
                 safManager?.getStagingDir() ?: File(context.cacheDir, "snow_staging").apply { mkdirs() }
             } catch (_: Exception) {
@@ -187,7 +338,7 @@ class AndroidFileHandler @JvmOverloads constructor(
             val stagedFile = File(stagingDir, "${transferId}_$safeFileName")
 
             SafeLog.i(TAG, "Downloading incoming file '$safeFileName' [transfer_id=$transferId]...")
-            val result = client.downloadFile(
+            val result = client!!.downloadFile(
                 serverHost = serverHost,
                 transferPort = transferPort,
                 transferId = transferId,
@@ -195,6 +346,14 @@ class AndroidFileHandler @JvmOverloads constructor(
                 expectedSha256 = expectedSha256,
                 resume = true
             )
+
+            if (result is FileTransferClient.TransferResult.Error) {
+                val relayFallback = tryRelayPullAndCommit(safManager, hasConfiguredSaf = (safUri != null))
+                if (relayFallback != null && relayFallback["status"] == "success") {
+                    try { stagedFile.delete() } catch (_: Exception) {}
+                    return relayFallback
+                }
+            }
 
             return when (result) {
                 is FileTransferClient.TransferResult.Success -> {
@@ -431,6 +590,93 @@ class AndroidFileHandler @JvmOverloads constructor(
         val requestedScope = data["scope"] as? String
         val principal = data["principal"] as? String ?: "AI_MCP"
         val subpath = data["subpath"] as? String
+        val relayClient = relayClientProvider()
+        val relayMode = (data["relay_mode"] as? Boolean) == true ||
+            serverHost.equals("relay", ignoreCase = true) ||
+            serverHost.equals("render-hub", ignoreCase = true)
+        val effRelayPeer = (data["relay_source_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: (data["origin_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: (if (relayClient?.isPeerTunnelEstablished(serverHost) == true) serverHost else "")
+            ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+            ?: ""
+        val txId = (data["transfer_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: "rf_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+
+        suspend fun streamFileViaRelay(file: File): Map<String, Any?> {
+            val rc = relayClient ?: return mapOf("status" to "error", "error" to "Relay client unavailable.")
+            if (file.length() > RelayClient.MAX_RELAY_TRANSFER_BYTES) {
+                return mapOf(
+                    "status" to "error",
+                    "error" to "RELAY_SIZE_LIMIT_EXCEEDED: File exceeds 100 MiB relay transfer limit."
+                )
+            }
+            val sha = FileTransferClient.computeSha256(file)
+            val r = rc.sendFileViaRelay(
+                targetPeerId = effRelayPeer,
+                sourceFile = file,
+                transferId = txId,
+                kind = "file",
+                fileName = file.name,
+                sha256 = sha
+            )
+            val st = (r["status"] as? String)?.lowercase().orEmpty()
+            return if (st == "ok" || st == "accepted" || st == "success") {
+                mapOf(
+                    "status" to "success",
+                    "transfer_id" to txId,
+                    "file_name" to file.name,
+                    "bytes_uploaded" to file.length(),
+                    "sha256" to sha,
+                    "transport" to "remote_relay",
+                    "route_badge" to "Remote • Uses Data",
+                    "relay_staged" to true
+                )
+            } else {
+                mapOf("status" to "error", "transfer_id" to txId, "error" to (r["error"] as? String ?: "Relay upload failed"))
+            }
+        }
+
+        suspend fun streamSafViaRelay(safDoc: androidx.documentfile.provider.DocumentFile): Map<String, Any?> {
+            val rc = relayClient ?: return mapOf("status" to "error", "error" to "Relay client unavailable.")
+            val totalLen = safDoc.length()
+            if (totalLen > RelayClient.MAX_RELAY_TRANSFER_BYTES) {
+                return mapOf(
+                    "status" to "error",
+                    "error" to "RELAY_SIZE_LIMIT_EXCEEDED: File exceeds 100 MiB relay transfer limit."
+                )
+            }
+            val sha = context.contentResolver.openInputStream(safDoc.uri)?.use {
+                FileTransferClient.computeSha256(it)
+            } ?: return mapOf("status" to "error", "error" to "Unable to open SAF file stream for digest.")
+            val displayName = safDoc.name ?: safeFileName
+            val r = rc.sendStreamViaRelay(
+                targetPeerId = effRelayPeer,
+                streamOpener = {
+                    context.contentResolver.openInputStream(safDoc.uri)
+                        ?: throw IOException("Unable to open SAF file stream for '$displayName'")
+                },
+                totalSize = totalLen,
+                transferId = txId,
+                kind = "file",
+                fileName = displayName,
+                sha256 = sha
+            )
+            val st = (r["status"] as? String)?.lowercase().orEmpty()
+            return if (st == "ok" || st == "accepted" || st == "success") {
+                mapOf(
+                    "status" to "success",
+                    "transfer_id" to txId,
+                    "file_name" to displayName,
+                    "bytes_uploaded" to totalLen,
+                    "sha256" to sha,
+                    "transport" to "remote_relay",
+                    "route_badge" to "Remote • Uses Data",
+                    "relay_staged" to true
+                )
+            } else {
+                mapOf("status" to "error", "transfer_id" to txId, "error" to (r["error"] as? String ?: "Relay SAF upload failed"))
+            }
+        }
 
         val isFullStorageEligible = isAllFilesAccessGranted() && principal == "OWNER_MANUAL" && requestedScope != "saf"
 
@@ -439,6 +685,13 @@ class AndroidFileHandler @JvmOverloads constructor(
             val sharedFile = resolveSharedStorageFile(subpath, safeFileName)
             if (sharedFile != null && sharedFile.exists() && sharedFile.isFile) {
                 val client = transferClientProvider()
+                val canRelay = relayClient != null && relayClient.isSessionAndTunnelVerified() && effRelayPeer.isNotBlank()
+                if (relayMode || (client == null && canRelay)) {
+                    if (!canRelay) {
+                        return@withContext mapOf("status" to "error", "error" to "Relay peer tunnel unavailable.")
+                    }
+                    return@withContext streamFileViaRelay(sharedFile)
+                }
                 if (client == null) {
                     return@withContext mapOf("status" to "error", "error" to "FileTransferClient not initialized.")
                 }
@@ -469,12 +722,16 @@ class AndroidFileHandler @JvmOverloads constructor(
                         )
                     }
                     is FileTransferClient.TransferResult.Error -> {
-                        SafeLog.e(TAG, "Full storage upload failed: ${result.message}")
-                        mapOf(
-                            "status" to "error",
-                            "transfer_id" to result.transferId,
-                            "error" to result.message
-                        )
+                        if (canRelay) {
+                            streamFileViaRelay(sharedFile)
+                        } else {
+                            SafeLog.e(TAG, "Full storage upload failed: ${result.message}")
+                            mapOf(
+                                "status" to "error",
+                                "transfer_id" to result.transferId,
+                                "error" to result.message
+                            )
+                        }
                     }
                 }
             }
@@ -484,6 +741,13 @@ class AndroidFileHandler @JvmOverloads constructor(
         val safDoc = resolveSafDocument(subpath, safeFileName)
         if (safDoc != null && safDoc.exists() && safDoc.isFile) {
             val client = transferClientProvider()
+            val canRelay = relayClient != null && relayClient.isSessionAndTunnelVerified() && effRelayPeer.isNotBlank()
+            if (relayMode || (client == null && canRelay)) {
+                if (!canRelay) {
+                    return@withContext mapOf("status" to "error", "error" to "Relay peer tunnel unavailable.")
+                }
+                return@withContext streamSafViaRelay(safDoc)
+            }
             if (client == null) {
                 return@withContext mapOf("status" to "error", "error" to "FileTransferClient not initialized.")
             }
@@ -516,12 +780,16 @@ class AndroidFileHandler @JvmOverloads constructor(
                     )
                 }
                 is FileTransferClient.TransferResult.Error -> {
-                    SafeLog.e(TAG, "SAF upload failed: ${result.message}")
-                    mapOf(
-                        "status" to "error",
-                        "transfer_id" to result.transferId,
-                        "error" to result.message
-                    )
+                    if (canRelay) {
+                        streamSafViaRelay(safDoc)
+                    } else {
+                        SafeLog.e(TAG, "SAF upload failed: ${result.message}")
+                        mapOf(
+                            "status" to "error",
+                            "transfer_id" to result.transferId,
+                            "error" to result.message
+                        )
+                    }
                 }
             }
         }
@@ -532,6 +800,42 @@ class AndroidFileHandler @JvmOverloads constructor(
             "error" to "FILE_NOT_FOUND",
             "message" to "File '$safeFileName' does not exist in Android shared storage or SAF folder."
         )
+    }
+
+    /**
+     * Handle incoming relay_file_pull request: safely resolves an authorized local/SAF file
+     * and streams it back over E2E Relay SNOW_FILE_CHUNK\0 chunks.
+     */
+    suspend fun handleRelayFilePull(
+        data: Map<String, Any?>?,
+        defaultSourcePeerId: String = ""
+    ): Map<String, Any?> = withContext(Dispatchers.IO) {
+        if (data == null) {
+            return@withContext mapOf("status" to "error", "error" to "Missing relay_file_pull payload.")
+        }
+        val pathStr = (data["path"] as? String)?.trim()?.replace('\\', '/')?.trim('/')
+        val explicitSubpath = (data["subpath"] as? String)?.trim()?.trim('/')
+        val explicitName = (data["file_name"] as? String)?.trim()
+        val (derivedSub, derivedName) = when {
+            !explicitName.isNullOrBlank() -> explicitSubpath to explicitName
+            !pathStr.isNullOrBlank() -> {
+                val idx = pathStr.lastIndexOf('/')
+                if (idx >= 0) pathStr.substring(0, idx) to pathStr.substring(idx + 1) else null to pathStr
+            }
+            else -> null to null
+        }
+        if (derivedName.isNullOrBlank()) {
+            return@withContext mapOf("status" to "error", "error" to "Missing file_name or path for relay_file_pull.")
+        }
+        val forwardData = data.toMutableMap().apply {
+            put("file_name", derivedName)
+            if (!derivedSub.isNullOrBlank()) put("subpath", derivedSub)
+            put("relay_mode", true)
+            if (get("relay_source_id") == null && defaultSourcePeerId.isNotBlank() && !defaultSourcePeerId.equals("relay", true)) {
+                put("relay_source_id", defaultSourcePeerId)
+            }
+        }
+        handleFileReceiveRequest(forwardData, serverHost = "relay", defaultTransferPort = 8766)
     }
 
     /**

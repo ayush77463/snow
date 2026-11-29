@@ -12,7 +12,7 @@ import re
 import secrets
 import socket
 import threading
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import uuid
 
 from snow.relay.auth import (
@@ -598,8 +598,12 @@ class DeviceKeyIdentity:
         device_id: str = "",
         network_id: str = "",
         audience: str = "render-hub-tunnel",
+        network_ids: Optional[List[str]] = None,
+        peer_snow_ids: Optional[List[str]] = None,
     ) -> str:
         """Sign a per-device Render Hub challenge using the canonical domain-separated format."""
+        ch_nets = challenge.get("network_ids") if network_ids is None else network_ids
+        ch_peers = challenge.get("peer_snow_ids") if peer_snow_ids is None else peer_snow_ids
         msg = canonical_device_hub_challenge_message(
             challenge_id=str(challenge.get("challenge_id") or ""),
             nonce=str(challenge.get("nonce") or ""),
@@ -609,6 +613,8 @@ class DeviceKeyIdentity:
             device_id=device_id,
             network_id=network_id,
             audience=audience,
+            network_ids=ch_nets,
+            peer_snow_ids=ch_peers,
         )
         return self.sign_message(msg)
 

@@ -6,12 +6,15 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.snow.network.RelayClient
 import org.snow.protocol.ErrorCode
 import org.snow.protocol.SnowError
 import org.snow.security.SafeLog
 import org.snow.transfer.FileTransferClient
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Central router dispatching incoming SNOW Device Protocol v1 requests to
@@ -21,7 +24,26 @@ class AndroidCapabilityDispatcher(
     private val context: Context,
     private val transferClientProvider: () -> FileTransferClient?
 ) {
+    var relayClientProvider: () -> RelayClient? = { null }
+        set(value) {
+            field = value
+            fileHandler.relayClientProvider = value
+            screenCaptureHandler.relayClientProvider = value
+            cameraCaptureHandler.relayClientProvider = value
+        }
     var transferStatusReporter: ((Map<String, Any?>) -> Unit)? = null
+    private val stagedClipboardRelayFiles = ConcurrentHashMap<String, Pair<File, String>>()
+
+    fun registerStagedClipboardFile(transferId: String, file: File, sha256: String) {
+        val clean = transferId.trim()
+        if (clean.isNotEmpty() && file.exists()) {
+            stagedClipboardRelayFiles[clean] = file to sha256.trim().lowercase()
+        }
+    }
+
+    fun consumeStagedClipboardFile(transferId: String): Pair<File, String>? =
+        stagedClipboardRelayFiles.remove(transferId.trim())
+
     companion object {
         private const val TAG = "CapabilityDispatcher"
     }
@@ -30,7 +52,10 @@ class AndroidCapabilityDispatcher(
     val ringerHandler = RingerHandler(context)
     val clipboardHandler = ClipboardHandler(context)
     val appLauncherHandler = AppLauncherHandler(context)
-    val fileHandler = AndroidFileHandler(context, transferClientProvider)
+    val fileHandler = AndroidFileHandler(
+        context = context,
+        transferClientProvider = transferClientProvider
+    )
     val messagingHandler = MessagingHandler(context)
     val mediaControlHandler = MediaControlHandler(context)
     val linkShareHandler = LinkShareHandler(context)
@@ -56,7 +81,8 @@ class AndroidCapabilityDispatcher(
         )
         val files = setOf(
             "file_list", "android_file_list", "file_send_request",
-            "file_receive_request", "android_file_receive", "ring_phone", "android_ring",
+            "file_receive_request", "android_file_receive", "relay_file_pull",
+            "ring_phone", "android_ring",
             "transfer_cancel", "file_transfer_cancel",
             "android_file_read", "snow_android_file_read",
             "android_file_write", "snow_android_file_write",
@@ -406,6 +432,19 @@ class AndroidCapabilityDispatcher(
                     Pair(null, SnowError(code = ErrorCode.FILE_NOT_FOUND, message = res["error"] as? String ?: "File send failed"))
                 }
             }
+            "relay_file_pull" -> {
+                val res = fileHandler.handleRelayFilePull(data, defaultSourcePeerId = serverHost)
+                if (res["status"] == "success" || res["success"] == true) {
+                    Pair(res, null)
+                } else {
+                    val code = if ((res["error"] as? String)?.contains("FILE_NOT_FOUND") == true) {
+                        ErrorCode.FILE_NOT_FOUND
+                    } else {
+                        ErrorCode.INTERNAL_ERROR
+                    }
+                    Pair(null, SnowError(code = code, message = res["error"] as? String ?: "Relay file pull failed"))
+                }
+            }
             "send_message" -> {
                 val recipient = data?.get("recipient") as? String
                 val message = data?.get("message") as? String
@@ -493,7 +532,19 @@ class AndroidCapabilityDispatcher(
                 Pair(res, null)
             }
             "android_screenshot", "screen_capture" -> {
-                val res = screenCaptureHandler.captureScreen(serverHost = serverHost, transferPort = defaultTransferPort)
+                val rc = relayClientProvider()
+                val relayMode = (data?.get("relay_mode") as? Boolean) == true ||
+                    serverHost.equals("relay", ignoreCase = true) ||
+                    (rc != null && rc.isPeerTunnelEstablished(serverHost))
+                val targetPeer = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: (data?.get("origin_device_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: (if (rc != null && rc.isPeerTunnelEstablished(serverHost)) serverHost else "")
+                val res = screenCaptureHandler.captureScreen(
+                    serverHost = serverHost,
+                    transferPort = defaultTransferPort,
+                    relayMode = relayMode,
+                    targetPeerId = targetPeer
+                )
                 if (res["success"] == true) {
                     Pair(res, null)
                 } else {
@@ -502,7 +553,19 @@ class AndroidCapabilityDispatcher(
                 }
             }
             "android_camera_capture", "camera_capture" -> {
-                val res = cameraCaptureHandler.capturePhoto(serverHost = serverHost, transferPort = defaultTransferPort)
+                val rc = relayClientProvider()
+                val relayMode = (data?.get("relay_mode") as? Boolean) == true ||
+                    serverHost.equals("relay", ignoreCase = true) ||
+                    (rc != null && rc.isPeerTunnelEstablished(serverHost))
+                val targetPeer = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: (data?.get("origin_device_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: (if (rc != null && rc.isPeerTunnelEstablished(serverHost)) serverHost else "")
+                val res = cameraCaptureHandler.capturePhoto(
+                    serverHost = serverHost,
+                    transferPort = defaultTransferPort,
+                    relayMode = relayMode,
+                    targetPeerId = targetPeer
+                )
                 if (res["success"] == true) {
                     Pair(res, null)
                 } else {
@@ -586,13 +649,18 @@ class AndroidCapabilityDispatcher(
         }
 
         val type = (data?.get("type") as? String)?.trim()?.lowercase() ?: "text"
+        val rc = relayClientProvider()
+        val isRelayCtx = (data?.get("relay_mode") as? Boolean) == true ||
+            (data?.get("relay_staged") as? Boolean) == true ||
+            serverHost.equals("relay", ignoreCase = true) ||
+            (rc != null && rc.isPeerTunnelEstablished(serverHost))
         if (type == "file" || type == "file_bundle") {
-            if (repo == null || transferClient == null || serverHost.isBlank()) {
+            if (repo == null || (!isRelayCtx && (transferClient == null || serverHost.isBlank()))) {
                 return Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "Transfer client or repository not ready"))
             }
             val bundleResult = repo.handleIncomingClipboardFilePush(
                 data = data ?: emptyMap(),
-                transferClient = transferClient,
+                transferClient = transferClient ?: FileTransferClient(context, ""),
                 serverHost = serverHost,
                 defaultTransferPort = defaultTransferPort
             )
@@ -628,22 +696,72 @@ class AndroidCapabilityDispatcher(
             val transferPort = (data?.get("transfer_port") as? Number)?.toInt() ?: defaultTransferPort
             val mimeType = (data?.get("mime_type") as? String)?.lowercase() ?: "image/png"
             val ext = if (mimeType.contains("jpeg") || mimeType.contains("jpg")) "jpg" else "png"
-            if (transferClient == null || transferId.isNullOrBlank() || serverHost.isBlank()) {
-                return Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "Transfer client not ready"))
-            }
             val cacheDir = ClipboardHandler.getClipboardCacheDir(context)
             val fileName = "clip_${sha256.take(16)}.$ext"
             val localFile = File(cacheDir, fileName)
             ClipboardHandler.pruneImageCache(cacheDir, preserveFileName = fileName)
 
-            val dlRes = transferClient.downloadFile(
-                serverHost = serverHost,
-                transferPort = transferPort,
-                transferId = transferId,
-                destinationFile = localFile,
-                expectedSha256 = sha256
-            )
+            // Check relay-staged clipboard file first
+            var dlRes: FileTransferClient.TransferResult? = null
+            if (!transferId.isNullOrBlank()) {
+                var stagedPair = consumeStagedClipboardFile(transferId)
+                if (stagedPair == null && isRelayCtx) {
+                    val waitEnd = System.currentTimeMillis() + 2_000L
+                    while (stagedPair == null && System.currentTimeMillis() < waitEnd) {
+                        delay(50L)
+                        stagedPair = consumeStagedClipboardFile(transferId)
+                    }
+                }
+                if (stagedPair != null) {
+                    val (stagedF, stagedSha) = stagedPair
+                    val actualSha = try { FileTransferClient.computeSha256(stagedF) } catch (_: Exception) { stagedSha }
+                    if (sha256.isBlank() || actualSha.equals(sha256, ignoreCase = true)) {
+                        stagedF.copyTo(localFile, overwrite = true)
+                        try { stagedF.delete() } catch (_: Exception) {}
+                        dlRes = FileTransferClient.TransferResult.Success(transferId = transferId, sha256 = actualSha, file = localFile)
+                    } else {
+                        try { stagedF.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
+
+            if (dlRes == null) {
+                if (!isRelayCtx && transferClient != null && !transferId.isNullOrBlank() && serverHost.isNotBlank()) {
+                    dlRes = transferClient.downloadFile(
+                        serverHost = serverHost,
+                        transferPort = transferPort,
+                        transferId = transferId,
+                        destinationFile = localFile,
+                        expectedSha256 = sha256
+                    )
+                }
+                if (dlRes !is FileTransferClient.TransferResult.Success && !transferId.isNullOrBlank() && rc != null && rc.isSessionAndTunnelVerified()) {
+                    val pullPeer = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                        ?: originDeviceId?.takeIf { rc.isPeerTunnelEstablished(it) }
+                        ?: (if (rc.isPeerTunnelEstablished(serverHost)) serverHost else "")
+                        ?: rc.targetPeerId
+                    if (pullPeer.isNotBlank()) {
+                        val pullResp = rc.sendRequestAwait(pullPeer, "relay_file_pull", mapOf("transfer_id" to transferId, "sha256" to sha256, "file_name" to fileName), 15_000L)
+                        if (pullResp != null && pullResp.isSuccess) {
+                            val waitEnd = System.currentTimeMillis() + 10_000L
+                            var staged = consumeStagedClipboardFile(transferId)
+                            while (staged == null && System.currentTimeMillis() < waitEnd) {
+                                delay(60L)
+                                staged = consumeStagedClipboardFile(transferId)
+                            }
+                            if (staged != null && (sha256.isBlank() || staged.second.equals(sha256, true))) {
+                                staged.first.copyTo(localFile, overwrite = true)
+                                try { staged.first.delete() } catch (_: Exception) {}
+                                dlRes = FileTransferClient.TransferResult.Success(transferId = transferId, sha256 = staged.second, file = localFile)
+                            }
+                        }
+                    }
+                }
+            }
             if (dlRes !is FileTransferClient.TransferResult.Success) {
+                if (transferClient == null && !isRelayCtx) {
+                    return Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "Transfer client not ready"))
+                }
                 return Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "Failed downloading clipboard image"))
             }
             if (dlRes.file.length() > ClipboardHandler.MAX_IMAGE_BYTES) {

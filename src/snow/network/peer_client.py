@@ -127,6 +127,7 @@ class SnowPeerClient:
         merge_tx_id: Optional[str] = None,
         client_merge_approved: bool = False,
         surviving_network_id: Optional[str] = None,
+        pairing_mode: Optional[str] = None,
     ) -> PeerConnectionResult:
         """Establish WebSocket connection, verify TLS certificate, and authenticate/pair."""
         scheme = "wss" if self.use_tls else "ws"
@@ -203,6 +204,8 @@ class SnowPeerClient:
                     pair_payload["client_merge_approved"] = True
                 if surviving_network_id:
                     pair_payload["surviving_network_id"] = str(surviving_network_id).strip().upper()
+                if pairing_mode:
+                    pair_payload["pairing_mode"] = str(pairing_mode).strip().lower()
 
                 pair_req = SnowMessage.create_request(
                     action="pair_request",

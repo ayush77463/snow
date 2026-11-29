@@ -159,6 +159,24 @@ class TransferManager:
             record.updated_at = datetime.now(timezone.utc).isoformat()
             return True
 
+    def update_transfer_route(
+        self,
+        transfer_id: str,
+        *,
+        transport: str = "",
+        transport_badge: str = "",
+        pinned_host: str = "",
+        pinned_port: int = 0,
+    ) -> bool:
+        """Update dynamic transport attribution metadata for an existing transfer."""
+        return self.set_route_metadata(
+            transfer_id,
+            transport,
+            transport_badge,
+            pinned_host=pinned_host,
+            pinned_port=pinned_port,
+        )
+
     def get_transfer(self, transfer_id: str) -> Optional[TransferRecord]:
         """Retrieve a transfer record by transfer_id."""
         with self._lock:
