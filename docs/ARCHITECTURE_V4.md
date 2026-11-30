@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Archive (SNOW V4):** This specification captures the Phase 30 V4.0.0 baseline. For the current **`v7.1.0`** architecture on `master_snow`, see [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
 # SNOW V4 Architecture Specification (V4.0.0 Release Baseline)
 
 **Project:** SNOW — Synthesized Node Orchestration Wireless  

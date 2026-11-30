@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Archive (Phase 28B Evaluation):** Recorded when SNOW exposed `42` tools (`2026-11-22`). The architectural decision (keep `mcp.server.fastmcp` for `stdio` and hardened `RemoteMcpGateway` for network HTTP) remains in effect in **`v7.1.0`** (`70` Windows tools); see [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
 # FastMCP vs. SNOW Hardened Remote MCP Gateway: Empirical Evaluation
 **Document Date:** 2026-11-22  
 **Evaluation Scope:** SNOW V4 Phase 28B Architecture & Security Baseline  

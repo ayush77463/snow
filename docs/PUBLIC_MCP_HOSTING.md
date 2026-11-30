@@ -1,116 +1,67 @@
-# SNOW Remote MCP Platform: 24/7 Public Hosting Guide
+# SNOW Remote MCP & Relay Hosting Guide (`v7.1.0`)
 
-**Execution Date:** 2026-11-22  
-**Platform:** SNOW V4 (`v4/product-evolution`)  
+**Branch:** `master_snow` (`a657ad5`)<br/>
+**Options Covered:**
+1. **Payload-Blind Relay Hub (`src/snow/relay/`)** — Render Free Tier ([render.yaml](../render.yaml)) or Docker container providing `/v1/tunnel` E2E WebSockets and `/u/<SNOW_ID>/mcp` reverse proxy for both Windows PCs and standalone Android phones.
+2. **Always-On Cloud VPS Gateway (`deploy/`)** — Caddy (automatic Let's Encrypt TLS) + `RemoteMcpGateway` (`:8771`).
+3. **Ephemeral Workstation Tunnel (`snow expose`)** — Zero-port-forwarding Cloudflare or Tailscale HTTPS tunnel while your laptop is awake.
 
 ---
 
-## 1. Architectural Overview
+## 1. Hosting Comparison
 
-SNOW allows remote AI assistants (Claude Web/Desktop, ChatGPT, Gemini) to access local and cross-device capabilities without exposing raw internal ports or compromising device security.
+| Deployment Option | Uptime | PC Needed Online? | Relay Caps & Notes |
+| :--- | :--- | :--- | :--- |
+| **Render / Docker Relay Hub** ([render.yaml](../render.yaml), [Dockerfile](../src/snow/relay/Dockerfile)) | 24/7 (free plan sleeps idle) | No — Android `/u/<PHONE_SNOW_ID>/mcp` works standalone | Payload-blind (`<= 100 MiB` transfers, `<= 512 KiB` / `<= 5 FPS` screen share, `100 MiB/hr` default rolling quota, `2 MiB` forwarded HTTP MCP payload). |
+| **Cloud VPS Gateway** ([deploy/docker-compose.yml](../deploy/docker-compose.yml)) | 24/7 | Routes local/paired mesh via gateway | Full Caddy TLS 1.3 + OAuth 2.1 + PKCE + CIMD SSRF protection; non-root container UID `10001`. |
+| **Laptop Tunnel (`snow expose`)** | While PC awake | Yes | Fastest zero-server setup (`snow expose --provider cloudflared` or `tailscale`). |
 
-```text
-Remote AI Client (Claude / ChatGPT / Gemini)
-         ↓  (HTTPS + OAuth 2.1 + PKCE S256)
-Public Internet (Domain: mcp.yourdomain.com)
-         ↓  (Port 80/443)
-Caddy Reverse Proxy (Automatic TLS 1.3 via Let's Encrypt)
-         ↓  (Internal Docker Network, Port 8771)
-SNOW Remote MCP Gateway
-         ↓  (Local IPC / Authenticated Session)
-ExecutionPrincipal.AI_MCP
-         ↓
-CapabilityEngine & ApprovalPolicyEngine
-         ↓
-Local Windows / Connected Android Mesh Operations
+---
+
+## 2. Option A: Self-Host the Relay Hub (Docker / Render)
+
+### Using Render
+Deploy directly from [render.yaml](../render.yaml) (configured for [src/snow/relay/Dockerfile](../src/snow/relay/Dockerfile)):
+- Exposes health endpoint `/health` returning `{"status": "healthy", "service": "snow-relay", ...}`.
+- Uses `SNOW_RELAY_HOST=0.0.0.0`, `SNOW_RELAY_ENABLED=1`, and auto-generated `SNOW_RELAY_SECRET`.
+- **Important Free-Tier Caveat:** Render's `free` plan spins down after inactivity, adding a cold-start delay to the first request after idle.
+
+### Using Docker
+```powershell
+docker build -f src/snow/relay/Dockerfile -t snow-relay .
+docker run -d --name snow-relay `
+  -p 8770:8770 `
+  -e SNOW_RELAY_ENABLED=1 `
+  -e SNOW_RELAY_SECRET="<generate-random-secret>" `
+  snow-relay
 ```
+Key environment tunables (`src/snow/relay/config.py`):
+- `SNOW_RELAY_MAX_FRAME_SIZE` (default `25 MiB`)
+- `SNOW_RELAY_MAX_QUOTA` (default `100 MiB` per hour)
+- `SNOW_RELAY_MAX_CONNS_PER_GROUP` (default `10`)
+- `SNOW_RELAY_MAX_HTTP_FORWARD_BYTES` (default `2 MiB`)
 
 ---
 
-## 2. Deployment Architecture: Cloud VPS vs. Laptop Tunnel
+## 3. Option B: Cloud VPS Gateway (`deploy/`)
 
-It is vital to understand the difference between permanent 24/7 hosting and ephemeral local tunnels:
-
-| Property | Cloud VPS Deployment (`deploy/docker-compose.yml`) | Ephemeral Laptop Tunnel (`snow expose`) |
-|---|---|---|
-| **Availability** | 24/7 continuous uptime | Only when laptop is awake and tunnel running |
-| **Network IP** | Static public IPv4/IPv6 | Dynamic tunnel egress |
-| **TLS Certificates** | Managed Let's Encrypt / ZeroSSL on custom domain | Cloudflare / Tailscale edge certificates |
-| **Ideal For** | Always-on MCP Hub coordinating multi-device mesh | Quick testing, demos, and ad-hoc AI sessions |
-| **Device Execution** | Coordinates paired devices via Relay Mesh | Directly executes local Windows + paired Android |
-
----
-
-## 3. Deployment Instructions (Cloud VPS)
-
-### Prerequisites
-- Docker Engine 24+ and Docker Compose v2.
-- A registered domain or subdomain (e.g. `mcp.example.com`) with DNS `A`/`AAAA` records pointed to the VPS IP.
-- Inbound ports `80` and `443` open on VPS firewall.
-
-### Step-by-Step Setup
-
-1. **Clone repository and enter deployment directory:**
+1. Enter `deploy/` and configure environment variables:
    ```bash
    cd deploy
-   ```
-
-2. **Configure environment:**
-   ```bash
    cp .env.example .env
-   nano .env
    ```
-   Set:
-   ```env
-   SNOW_DOMAIN=mcp.yourdomain.com
-   CADDY_ACME_EMAIL=your-email@example.com
-   SNOW_MCP_PUBLIC_URL=https://mcp.yourdomain.com
-   ```
-
-3. **Launch the stack:**
+   Set `SNOW_DOMAIN`, `CADDY_ACME_EMAIL`, and `SNOW_MCP_PUBLIC_URL=https://mcp.yourdomain.com`.
+2. Start Caddy + `RemoteMcpGateway`:
    ```bash
    docker compose up -d
-   ```
-
-4. **Verify container health and TLS issuance:**
-   ```bash
-   docker compose ps
-   docker compose logs caddy
    curl -I https://mcp.yourdomain.com/health
-   ```
-   Expected response: `HTTP/2 200` with `status: healthy`.
-
-5. **Verify OAuth Discovery Endpoints:**
-   ```bash
-   curl https://mcp.yourdomain.com/.well-known/oauth-protected-resource
    curl https://mcp.yourdomain.com/.well-known/oauth-authorization-server
    ```
+3. Point your remote AI connector to `https://mcp.yourdomain.com/mcp`.
 
 ---
 
-## 4. Connecting Your AI Client
-
-### Claude Desktop / Claude Web
-1. Provide the Streamable HTTP endpoint:
-   `https://mcp.yourdomain.com/mcp`
-2. Authentication will automatically initiate via OAuth 2.1 PKCE authorization code flow.
-
-### ChatGPT (Developer Mode / Custom Connector)
-1. Add custom connector pointing to:
-   `https://mcp.yourdomain.com/mcp`
-2. Configure OAuth 2.1 Authorization Code Flow with PKCE S256.
-
----
-
-## 5. Security & Operational Hardening
-
-- **Non-Root Execution:** The Docker container runs as UID `10001` (`snow`).
-- **Internal Only Gateway:** Port `8771` is NOT published to the host; only Caddy communicates with the gateway over `snow_net`.
-- **SSRF & DNS-Rebinding Defense:** Client ID Metadata Documents (CIMD) validate resolved IP addresses and pin connections to prevent attacker pivoting into private networks.
-- **Strict Execution Principal:** All remote operations run as `ExecutionPrincipal.AI_MCP`. Sensitive operations require user consent via the approval policy engine.
-- **Backup & Recovery:**
-  To back up paired device database and state:
-  ```bash
-  docker compose exec snow-mcp-gateway tar czf /tmp/backup.tar.gz -C /home/snow/.snow .
-  docker cp $(docker compose ps -q snow-mcp-gateway):/tmp/backup.tar.gz ./backup.tar.gz
-  ```
+## 4. Security Properties
+- **No Unauthenticated Access:** Every `/mcp` request requires an OAuth 2.1 PKCE (`S256`) Bearer token; Relay Hub `/u/{snow_id}/*` reverse-proxy forwards OAuth directly to the target PC or Android endpoint while holding zero decryption keys for `/v1/tunnel`.
+- **SSRF & Proxy Safety:** `RemoteMcpGateway` restricts `X-Forwarded-For` parsing to `SNOW_MCP_TRUSTED_PROXIES` (`127.0.0.1,::1` default) and binds CIMD fetches via `PinnedIPHTTPSConnection` rejecting private/loopback/link-local ranges.
+- **Principal Enforcement:** All remote AI invocations run strictly under `ExecutionPrincipal.AI_MCP`.

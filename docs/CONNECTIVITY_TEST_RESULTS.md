@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Physical Hardware Verification Log (Phases 1.4–6) & `v7.1.0` Alignment:** The sections below preserve the exact physical hardware logs collected on **Lenovo V15** (`Windows 11 Build 10.0.26300`) and **Realme `RMX5110`** (`Android`) during Phases 1.4–6 (`v1`/`v2` baseline). For **`v7.1.0`** on branch `master_snow` (`commit a657ad5`), automated verification passes **1,331 Python tests** and **480 Android unit tests across 71 suites** (`0` failures), with **70/70** Windows MCP tools verified by `snow doctor --json`.
+
 # SNOW — Phase 1.4 Physical Connectivity & Discovery Test Results
 
 **Date of Execution**: November 15, 2026<br/>

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Archive (V2 Capstone Report):** Preserves the Phase 18 (`24`-tool V2) capstone report verbatim. For the **`v7.1.0`** architecture (`70` Windows / `65` Android tools, Relay Hub, Workflows, Smart Files) on `master_snow`, see [../ARCHITECTURE.md](../ARCHITECTURE.md) and [../README.md](../README.md).
+
 # SNOW: A Headless, Cross-Device AI Capability Platform (V2)
 ## Final Comprehensive System Architecture, Security & Engineering Report
 

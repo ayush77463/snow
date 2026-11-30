@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Archive (SNOW V2):** This specification captures the Phase 11–18 V2 baseline (`24` tools). For the current **`v7.1.0`** architecture on `master_snow` (`70` Windows / `65` Android tools), see [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
 # SNOW V2 — Architecture Specification
 ## AI-Native Symmetric Cross-Device Capability Platform (Phases 11–18)
 

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Archive (SNOW V3):** This specification captures the Phase 25 V3.0.0 baseline (`34` tools). For the current **`v7.1.0`** architecture on `master_snow`, see [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
 # SNOW V3 Architecture Specification
 
 **Project:** SNOW — Synthesized Node Orchestration Wireless

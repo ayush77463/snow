@@ -1,110 +1,64 @@
-# SNOW Android Client
+# SNOW Android Client (`v7.1.0`)
 
-Minimal Kotlin Android connectivity client for **SNOW**, a headless cross-device AI capability bridge.
-
-The Android client connects to the SNOW Desktop Core over a local Wi-Fi / hotspot network using WebSockets and the **SNOW Device Protocol v1**.
+Native Kotlin & Jetpack Compose Android application for **SNOW**, supporting both paired PC↔Phone / Phone↔Phone device control and standalone **Android Native MCP** (`OAuth 2.1 + PKCE S256`) over the Render Relay Hub.
 
 ---
 
 ## 1. Specifications & Environment
 
-- **Language**: Kotlin 1.9.22
-- **Android Gradle Plugin**: 8.2.2 / Gradle 8.5
-- **Compile SDK**: 34 (Android 14)
-- **Target SDK**: 34
-- **Min SDK**: 26 (Android 8.0 Oreo)
-- **Java Compatibility**: Java 17 (`sourceCompatibility` & `targetCompatibility`)
+- **App Version:** `7.1.0` (`versionCode = 6`)
+- **Language / Build Tools:** Kotlin `1.9.22`, Android Gradle Plugin `8.2.2`, Gradle `8.5`
+- **Compile / Target / Min SDK:** `compileSdk = 34`, `targetSdk = 34`, `minSdk = 26` (Android 8.0 Oreo+)
+- **Java Target:** Java `17`
+- **UI Framework:** Jetpack Compose Material 3 (`SnowTheme` Light/Dark, `MainActivity`, `SnowApp`, 4 bottom tabs: `Home`, `Tools`, `Devices`, `Settings` + 5-pill `HorizontalPager` inside `Tools`: `Files`, `Apps`, `Media`, `Terminal`, `Screen`)
+- **Unit Test Baseline (`v7.1.0`):** `480` JVM unit tests across `71` suites (`0` failures, `lintDebug` clean)
 
 ---
 
-## 2. Package Architecture
+## 2. Package Architecture (`android/app/src/main/java/org/snow/`)
 
-The code is located in `android/app/src/main/java/org/snow/`:
-
-```
-org.snow/
-├── protocol/
-│   ├── Constants.kt               # Protocol version (1), limits, message types, and error codes
-│   ├── SnowMessage.kt             # Immutable message envelope model and type-safe factories
-│   ├── SnowError.kt               # Standardized error structure (code, message)
-│   ├── JsonSerialization.kt       # Wire JSON serialization enforcing Clean Serialization Invariant
-│   ├── ProtocolValidationError.kt # Typed protocol exception with optional correlation_id
-│   └── ProtocolValidator.kt       # Strict wire-level validator conforming to Python schema
-├── network/
-│   ├── ConnectionState.kt         # DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING
-│   ├── BackoffPolicy.kt           # Exponential backoff (1s -> 30s) with randomized jitter
-│   └── SnowWebSocketClient.kt     # OkHttp WebSocket client, single lifecycle, heartbeat loop
-├── service/
-│   └── SnowForegroundService.kt   # Foreground service (connectedDevice) with notification
-└── ui/
-    └── MainActivity.kt            # Single-screen UI with connection card, status, ping, and logs
-```
+- `protocol/` — Immutable **SNOW Device Protocol v1** models (`SnowMessage`, `SnowError`), JSON serialization enforcing the Clean Serialization Invariant (null fields omitted), and strict validation (`ProtocolValidator`).
+- `network/` — Transport & connectivity stack:
+  - `SnowWebSocketClient.kt` & `TransportOrchestrator.kt` (`USB -> Hotspot -> Wi-Fi LAN -> Remote Relay`, Make-Before-Break switching, `15s` heartbeats / `45s` timeout, `BackoffPolicy`)
+  - `RelayClient.kt` & `E2eRelayTunnel.kt` (Ed25519 Render Hub session, multiplexed `ONLINE_RELAYED` per-peer E2E TLS 1.3 `SSLEngine` tunnels, `SNOW_FILE_CHUNK\0`, `SNOW_MEDIA_JPG\0`)
+  - `AndroidPeerHostManager.kt`, `AndroidPeerHostServer.kt`, `AndroidPeerMediaServer.kt` (Android↔Android mesh hosting on WSS `:8767` and TLS Peer Media `:8769`)
+  - `DiscoveryManager.kt` & `DeviceNode.kt` (UDP beacons advertising `SNW-XXXX-XXXX`)
+- `capabilities/` — Device handlers (`AndroidCapabilityDispatcher`, `AndroidFileHandler`, `AndroidSmartFilesHandler`, `AndroidWorkflowEngine`, `LiveScreenStreamHandler`, `ScreenCaptureHandler`, `CameraCaptureHandler`, `ClipboardHandler`, `AppLauncherHandler`, `BatteryHandler`, `DndHandler`, `LinkShareHandler`, `MediaControlHandler`, `MessagingHandler`, `RingerHandler`, `ScreenshotObserver`, `SystemStatusHandler`, `WhatsAppHandler`, `ActionNotificationHelper`).
+- `mcp/` — Standalone native MCP over Relay Hub (`/u/<PHONE_SNOW_ID>/mcp`): `AndroidMcpResponder.kt` (**65** tools + **3** resources + canonical JSON approval hashing), `AndroidOAuthManager.kt` (`snow:read`, `snow:write`, `snow:execute`, `snow:mesh`), `AndroidMcpRelayForwarder.kt`, `AndroidRemoteMcpController.kt`.
+- `security/` — `DeviceKeyManager.kt` / `DeviceKeyIdentity.kt` (BouncyCastle pure-Java Ed25519 `SNW-XXXX-XXXX`), `KeyStoreManager.kt` & `TokenStorage.kt` (hardware-backed Android Keystore `AES/GCM/NoPadding`; zero `EncryptedSharedPreferences`), `TlsConfig.kt` (`SnowTrustManager` + `EncryptedCertPinStorage`), `AndroidSelfSignedCertGenerator.kt`, `PairingFlow.kt`.
+- `service/` — `SnowForegroundService.kt` (`connectedDevice` foreground service with disconnect notification) & `SnowNotificationListenerService.kt` (in-memory only max 50 items, banking/OTP/authenticator denylist).
+- `transfer/` — `FileTransferClient.kt` (chunked HTTPS streaming on `:8766` / `:8769` with SHA-256 verification and byte-range resume).
+- `ui/` — Jetpack Compose screens (`home/`, `tools/`, `devices/`, `settings/`, `files/`, `dashboard/`, `connect/`, `components/`, `navigation/`, `shell/`, `theme/`), `SnowUiRepository.kt`, `SafeStagingManager.kt`, `ClipSyncActivity.kt`, `ShareActivity.kt`, `PortraitCaptureActivity.kt`.
 
 ---
 
-## 3. Wire Protocol & Serialization Invariant
+## 3. Android Platform & Security Realities
 
-The client adheres to **SNOW Device Protocol v1**:
-
-- **Integer Version**: `version = 1`.
-- **Standard Types**: `"request"`, `"response"`, `"error"`, `"heartbeat"`, `"heartbeat_ack"`.
-- **UUIDv4**: Strict RFC 4122 UUIDv4 for message `id` and `correlation_id`.
-- **Zero-Offset UTC Timestamps**: ISO-8601 timestamps ending in `Z` (e.g., `2026-11-15T14:15:30.123456Z`).
-- **Clean Serialization Invariant**:
-  Optional fields (`correlation_id`, `payload`, `error`) **must never be serialized as `null`**.
-  When null, they are completely omitted from the JSON payload.
-
----
-
-## 4. Network Security & Cleartext Policy
-
-- **Release Builds**:
-  Defined in `app/src/main/res/xml/network_security_config.xml`.
-  `cleartextTrafficPermitted="false"` is strictly enforced. Cleartext `ws://` traffic is prohibited in release builds.
-
-- **Debug Builds**:
-  Defined in `app/src/debug/res/xml/network_security_config.xml`.
-  `cleartextTrafficPermitted="true"` is enabled exclusively for local Wi-Fi/LAN debugging during development.
+- **Cleartext Policy:** Release builds enforce `cleartextTrafficPermitted="false"` (`res/xml/network_security_config.xml`); debug builds allow local development `ws://` (`app/src/debug/res/xml/network_security_config.xml`).
+- **Storage Boundaries:**
+  - `AI_MCP` requests are always confined to the user-selected **Transfer Folder (SAF)**. `AndroidSmartFilesHandler` checks Zip-Slip paths, rejects encrypted ZIPs (`bit 0`), rejects Unix symlinks (`S_IFLNK`), caps extraction at `500` entries / `250 MiB`, and never silently overwrites or auto-deletes.
+  - `OWNER_MANUAL` interactions in the Android UI can additionally use `MANAGE_EXTERNAL_STORAGE` only if explicitly granted by the user.
+- **OS Execution Restrictions:**
+  - Android 10+ prevents background clipboard reads (only works when SNOW holds active foreground focus).
+  - Camera and `MediaProjection` screen sharing require explicit user/OS consent dialogs.
+  - Background app/URL opens fall back to tap-to-launch notifications (`ActionNotificationHelper`) instead of background activity takeovers.
+  - Foreground Services elevate process priority but remain subject to Deep Doze and OEM battery policies; `SnowWebSocketClient` and `RelayClient` rely on backoff reconnection rather than claiming permanent background uptime.
 
 ---
 
-## 5. Foreground Service Lifecycle
+## 4. Build, Test, Lint & Signed Release Commands
 
-- **Foreground Service Type**: `connectedDevice` (declared in `AndroidManifest.xml`).
-- **Notification**: Ongoing status notification on channel `snow_connection_channel`.
-- **User Control**: Includes a "Disconnect" action directly on the notification to cleanly terminate the background session.
-- **Heartbeat & Keepalive**:
-  - Heartbeat sent every 15 seconds.
-  - 45-second timeout window.
-  - Automatically recovers using exponential backoff (1s, 2s, 4s, 8s, 16s, max 30s + jitter).
+From `android/` in PowerShell:
 
----
-
-## 6. Build and Verification Commands
-
-From the `android/` directory:
-
-### Run JVM Unit Tests
 ```powershell
-.\gradlew.bat testDebugUnitTest
+# Run all JVM unit tests
+.\gradlew.bat testDebugUnitTest --max-workers=2 --console=plain
+
+# Run Android Lint + Build Debug APK
+.\gradlew.bat lintDebug assembleDebug --max-workers=2 --console=plain
+
+# Build release-signed APK (fail-closed if keystore config is missing)
+.\gradlew.bat assembleRelease --no-daemon --console=plain
 ```
 
-### Build Debug APK
-```powershell
-.\gradlew.bat assembleDebug
-```
-Output APK location:
-`android/app/build/outputs/apk/debug/app-debug.apk`
-
----
-
-## 7. Connecting to SNOW Desktop Core
-
-1. On the Windows host, start the SNOW Core server:
-   ```powershell
-   .\.venv\Scripts\python.exe -m snow.main
-   ```
-2. Note the LAN IPv4 address logged to stderr (e.g. `192.168.1.50`).
-3. Launch the SNOW Android app on a device on the same local network (or Android Emulator using `10.0.2.2`).
-4. Enter the desktop IP address and port `8765`, then tap **Connect**.
-5. Once connected, tap **Send Ping** to verify end-to-end request/response round-trip.
+**Fail-Closed Release Signing (`build.gradle.kts`):** `assembleRelease` requires either `android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) or environment variables (`SNOW_KEYSTORE_PATH`, `SNOW_KEYSTORE_PASSWORD`, `SNOW_KEYSTORE_ALIAS`, `SNOW_KEY_PASSWORD`). Verified release APKs are synced by `packaging/windows/build_release.py` to `packaging/output/SNOW-Mobile-7.1.0.apk`.

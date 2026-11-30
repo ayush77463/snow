@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Archive (Phase 22):** This specification documents the initial Phase 22 relay introduction (where relay defaulted to off). In **`v7.1.0`** (`master_snow`), transport details and E2E TLS 1.3 multi-peer relay multiplexing are documented in [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
 # SNOW Phase 22 Architecture & Remote Relay Specification
 
 ## 1. Overview & Scope
