@@ -1,13 +1,12 @@
-# SNOW — System Architecture (`v7.1.0`)
+# SNOW System Architecture
 
-> **Baseline:** `v7.1.0` on branch `master_snow` (`a657ad5`).
-> Historical milestone specifications remain archived under [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md), [docs/ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md), [docs/ARCHITECTURE_V4.md](docs/ARCHITECTURE_V4.md), and [docs/PHASE_22_ARCHITECTURE.md](docs/PHASE_22_ARCHITECTURE.md).
+> Applies to `v7.1.0` on branch `master_snow`. Older milestone snapshots are archived under [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md), [docs/ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md), [docs/ARCHITECTURE_V4.md](docs/ARCHITECTURE_V4.md), and [docs/PHASE_22_ARCHITECTURE.md](docs/PHASE_22_ARCHITECTURE.md).
 
 ---
 
 ## 1. System Overview
 
-SNOW separates **AI integration**, **capability policy enforcement**, **transport orchestration**, and **device-native execution** so neither the AI client nor any relay server can bypass device-level trust or authorization rules.
+SNOW separates AI integration, policy enforcement, transport orchestration, and platform handlers into distinct layers. AI hosts and relay servers never hold device decryption keys or bypass per-device access checks.
 
 ```text
 +------------------------------------------------------------------------------+
@@ -43,81 +42,141 @@ SNOW separates **AI integration**, **capability policy enforcement**, **transpor
 
 ## 2. Component & Port Map
 
-| Port / Channel | Component & Bind | Purpose & Hard Bounds |
+| Port / Channel | Component & Bind | Purpose & Limits |
 | :--- | :--- | :--- |
-| **`8765` (WSS)** | `src/snow/network/ws_server.py` (`0.0.0.0:8765`) | **SNOW Device Protocol v1** control channel (JSON envelopes, heartbeats `15s` / timeout `45s`, metadata-only **`<= 64 KiB`** frame limit, TLS 1.2+/1.3). |
-| **`8766` (HTTPS)** | `src/snow/transfer/http_server.py` (`0.0.0.0:8766`) | Out-of-band file transfer (`Range` resume, SHA-256 verified, up to **`16 GiB`** locally), one-time captures, screen frames (up to **`1.5 MiB`**), and local APK delivery (`/api/v1/app/apk`). |
-| **`8767` (TCP / WSS)** | Windows `src/snow/core/ipc.py` (`127.0.0.1:8767`)<br>Android `AndroidPeerHostManager` (`:8767`) | On Windows: loopback-only secret-authenticated (`~/.snow/ipc.secret`) IPC for `snow mcp`, Web UI, and `snow tray`. On Android Peer Host mode: TLS WSS server (`DEFAULT_HOST_PORT = 8767`) for Phone↔Phone / inbound peer control. |
-| **`8768` (UDP)** | `src/snow/core/network.py` / `DiscoveryManager.kt` | Local network discovery beacons advertising `SNW-XXXX-XXXX` (throttled `>= 1500 ms` intervals on Android). |
-| **`8769` (HTTP / HTTPS)** | Windows `src/snow/web/server.py` (`127.0.0.1:8769`)<br>Android `AndroidPeerMediaServer` (`:8769`) | On Windows: zero-CDN companion Web UI (`Home`, `Clipboard`, `Files & Apps`, `Devices`, `AI & Settings`) + CSRF/Host-header protection. On Android: TLS Peer Media server (`DEFAULT_MEDIA_PORT = 8769`, `1.5 MiB` screen frame cap) & USB ADB reverse media port. |
-| **`8770` (HTTP / WSS)** | `src/snow/relay/server.py` (`0.0.0.0:8770`) | Self-hostable Relay Hub (`/health`, `/v1/tunnel`, `/v1/hub/*`, `/v1/rendezvous/*`, `/v1/directory/resolve/*`, `/u/{snow_id}/*`). Max relay frame `25 MiB`, default `100 MiB/hr` quota, `2 MiB` HTTP MCP forward cap. |
-| **`8771` (HTTP)** | `src/snow/mcp/remote_gateway.py` (`127.0.0.1:8771`) | Windows Remote MCP Streamable HTTP Gateway (`/mcp`, `/u/<SNOW_ID>/mcp`, RFC 8414 OAuth 2.1 + PKCE `S256` + CIMD SSRF pinning). Optionally exposed via `snow expose` (`cloudflared` / `tailscale`) or Relay reverse proxy. |
+| `8765` (WSS) | `src/snow/network/ws_server.py` (`0.0.0.0:8765`) | SNOW Device Protocol v1 control channel (`<= 64 KiB` metadata-only frames, `15s` heartbeats, `45s` timeout, TLS 1.2+/1.3). |
+| `8766` (HTTPS) | `src/snow/transfer/http_server.py` (`0.0.0.0:8766`) | Chunked SHA-256 file transfers (`Range` resume, up to `16 GiB` locally), captures, screen frames (up to `1.5 MiB`), and `/api/v1/app/apk`. |
+| `8767` (TCP / WSS) | Windows `src/snow/core/ipc.py` (`127.0.0.1:8767`)<br>Android `AndroidPeerHostManager` (`:8767`) | On Windows: loopback IPC authenticated with `~/.snow/ipc.secret`. On Android Peer Host mode: TLS WSS server (`DEFAULT_HOST_PORT = 8767`) for Phone-to-Phone / peer control. |
+| `8768` (UDP) | `src/snow/core/network.py` / `DiscoveryManager.kt` | LAN discovery beacons advertising `SNW-XXXX-XXXX` (min `1500 ms` interval on Android). |
+| `8769` (HTTP / HTTPS) | Windows `src/snow/web/server.py` (`127.0.0.1:8769`)<br>Android `AndroidPeerMediaServer` (`:8769`) | On Windows: zero-CDN Web Dashboard (`Home`, `Clipboard`, `Files & Apps`, `Devices`, `AI & Settings`). On Android: TLS Peer Media server (`DEFAULT_MEDIA_PORT = 8769`, `1.5 MiB` screen frame cap) and USB ADB reverse media port. |
+| `8770` (HTTP / WSS) | `src/snow/relay/server.py` (`0.0.0.0:8770`) | Self-hosted Relay Hub (`/health`, `/v1/tunnel`, `/v1/hub/*`, `/v1/rendezvous/*`, `/v1/directory/resolve/*`, `/u/{snow_id}/*`). `25 MiB` max relay frame, `100 MiB/hr` default quota, `2 MiB` HTTP MCP forward cap. |
+| `8771` (HTTP) | `src/snow/mcp/remote_gateway.py` (`127.0.0.1:8771`) | Windows Remote MCP Streamable HTTP Gateway (`/mcp`, `/u/<SNOW_ID>/mcp`, OAuth 2.1 + PKCE `S256` + CIMD SSRF pinning). Exposed via `snow expose` (`cloudflared` / `tailscale`) or Relay reverse proxy. |
 
-> **MCP `stdio` Invariant:** When `snow mcp` (`src/snow/mcp/__main__.py`) runs, `stdout` is strictly reserved for JSON-RPC 2.0 protocol frames. All Python application logging goes exclusively to `sys.stderr` or log files.
-
----
-
-## 3. Transport Selection, Failover & Binary Framing
-
-1. **Priority Order:** Active connections follow strict local-first ordering:
-   `USB ADB (usb)` -> `Mobile Hotspot (hotspot)` -> `Wi-Fi LAN (wifi_lan)` -> `Remote Relay (remote_relay)`
-2. **Make-Before-Break & Transfer Pinning:**
-   - Candidate transports are probed without tearing down an active healthy session (`snow usb` forwards both control `8765` and media `8766`/`8769` over ADB reverse).
-   - Active file transfers pin their chosen transport (`SessionRouter` / `TransportOrchestrator`) until completion or explicit cancellation so a transient probe never splits a stream mid-file.
-3. **E2E Remote Relay Data Plane (`TlsMemoryBioTunnel`):**
-   - Devices connect to `/v1/tunnel` using short-lived Ed25519-signed hub session tokens (`/v1/hub/challenge` -> `/v1/hub/session`).
-   - Inside `/v1/tunnel`, peers negotiate an **end-to-end TLS 1.3** session directly in memory (`OpenSSL MemoryBIO` on Python, `SSLEngine` on Android), pinning each other's TLS certificate SHA-256 fingerprint. The deterministic server/client role rule (`local_id > remote_id`) prevents simultaneous-dial deadlocks across PC↔PC and Phone↔Phone pairs.
-   - Binary framing inside the encrypted tunnel keeps control frames responsive:
-     - `SNOW_FILE_CHUNK\0`: `64 KiB` chunks (`MAX_RELAY_CHUNK_BYTES`), `100 MiB` max relayed file (`MAX_RELAY_TRANSFER_BYTES`), verified end-to-end by SHA-256.
-     - `SNOW_MEDIA_JPG\0`: live screen frames capped at **`<= 512 KiB`**, **`<= 5 FPS`**, and **`<= 1280px`** long edge (while LAN/USB screen share runs `Data Saver` 720p/5 FPS, `Balanced` 1080p/12 FPS default, or `Smooth HD` 1080p/20 FPS under `1.5 MiB` frames).
+When `snow mcp` (`src/snow/mcp/__main__.py`) runs, `stdout` is strictly reserved for JSON-RPC 2.0 frames. All Python logs write to `sys.stderr` or log files.
 
 ---
 
-## 4. Security & Trust Model
+## 3. Device Protocol v1 Wire Format
 
-### 4.1 Identity & Certificate Pinning
-- Each endpoint generates a persistent **Ed25519 identity keypair** deriving a canonical `SNW-XXXX-XXXX` device ID (`src/snow/security/identity.py`, Android `DeviceKeyManager`) stored alongside SQLite Schema v9 (`~/.snow/snow_devices.db`) or Android Keystore AES-GCM encrypted storage.
-- Pairings belong to a network namespace (`SNW-NET-XXXXXXXX`). Cryptographic identity recovery (`SNW-REC-V1` or passphrase-encrypted backup) triggers `recovery_takeover`, rotating hub trust and wiping stale peer certs/OAuth tokens.
-- Direct WSS (`:8765`/`8767`), HTTPS (`:8766`/`8769`), and E2E relay tunnels verify **pinned SHA-256 X.509 certificate fingerprints**. TLS certificates persist across Wi-Fi/DHCP/hotspot IP changes so paired devices do not break trust (`ensure_tls_certificate(..., regenerate_if_ip_missing=False)`).
-- Android stores pairing tokens, hub secrets, and pinned fingerprints encrypted with hardware-backed **Android Keystore AES-GCM** (`KeyStoreManager.kt`, `TokenStorage.kt`)—never in plaintext and never via deprecated `EncryptedSharedPreferences`.
+Control traffic between Windows and Android (`src/snow/protocol/` and `android/app/src/main/java/org/snow/protocol/`) uses UTF-8 JSON envelopes validated against a shared schema:
 
-### 4.2 Authorization Layers
-1. **OAuth 2.1 + PKCE (`S256`):**
-   - Windows `RemoteMcpGateway` enforces PKCE `S256`, refresh token family rotation with reuse revocation, bounded rate limits, CIMD private-IP/SSRF blocking (`PinnedIPHTTPSConnection`), and scopes `snow:mcp`, `read`, `write`.
-   - Android `AndroidOAuthManager` enforces PKCE `S256` and granular scopes `snow:read`, `snow:write`, `snow:execute`, `snow:mesh`.
-2. **Caller Principal Isolation (`OWNER_MANUAL` vs `AI_MCP`):**
-   - Every operation binds an immutable `ExecutionContext` from the transport entrypoint; caller JSON cannot spoof `principal`, `trust_tier`, or `is_owner`.
-3. **5-Tier Per-Device Access Profiles (Fail-Closed):**
-   - Paired devices receive one of 5 explicit profiles enforced on **both inbound server handlers (`ws_server.py`, `AndroidPeerMediaServer`) and outbound routing (`router.py`)**:
-     `not_allowed` -> `clipboard_only` -> `files_only` -> `files_and_clipboard` -> `full_control`.
-   - Sensitive execution capabilities (`desktop.exec`) remain excluded from default paired grants unless explicitly enabled.
-4. **Owner Approval Gates (`ApprovalPolicyEngine` / `AndroidMcpResponder`):**
-   - Mutating or sensitive AI actions (e.g., terminal execution, `windows_file_write`, `windows_power_action`, `windows_lock_screen`, screen/camera capture, messaging, notification reply/dismiss, destructive workflow steps) issue a single-use approval token (`5-minute` / `300s` TTL) bound to canonical sorted-key JSON parameter hashes (`canonicalJsonString` on Android, parameter binding in `approval.py` on Windows).
-5. **Windows Terminal Policy (`src/snow/capabilities/windows/terminal.py`):**
-   - Four security tiers: `READ_ONLY`, `WORKSPACE_SCOPED`, `OWNER_CONFIRMED`, `RESTRICTED_BLOCKED`.
-   - Shared `SHELL_CHAIN_RE` (`r"([&|;<>`\r\n]|\$\()"`) blocks command chaining, redirection, backticks, newlines, and subshells from `READ_ONLY` classification or `echo`/`write-output` auto-allow.
-   - Outputs are capped at `128 KiB` per stream and `120s` max timeout (`30s` default); arbitrary background/no-policy remote shell execution is prohibited.
+```json
+{
+  "version": 1,
+  "type": "request | response | error | heartbeat | heartbeat_ack",
+  "id": "<uuid-v4>",
+  "timestamp": "<iso-8601-utc>",
+  "correlation_id": "<uuid-v4>",
+  "payload": {},
+  "error": {}
+}
+```
 
-### 4.3 Filesystem & Privacy Boundaries
-- **Windows File Sandbox (`files.py`, `smart_files.py`):** Scoped to configured/user roots (`Home`, `Desktop`, `Documents`, `Downloads`, plus narrow `~/.snow/transfers` delivery access), rejecting symlink/junction traversal, DOS reserved names, `.snow/`, `.key`/`.crt`/`.db`/`.sqlite*` files, and `Windows`/`System32`/`Program Files`. `snow_smart_files` never auto-deletes or silently overwrites; `unzip` blocks Zip-Slip, encrypted ZIP bit-0, Unix `S_IFLNK` symlinks, `> 500` entries, and `> 250 MiB` uncompressed output.
-- **Android Storage Boundary:** `OWNER_MANUAL` actions can access `MANAGE_EXTERNAL_STORAGE` when explicitly enabled by the device owner, whereas **`AI_MCP` is always strictly confined to the user-chosen Transfer Folder (SAF)** (`AndroidSmartFilesHandler` enforces the same 500-entry / 250 MiB / Zip-Slip / symlink / no-overwrite checks).
-- **Notifications (`SnowNotificationListenerService.kt`):** Disabled unless enabled by user; holds at most `50` notifications in memory only (zero disk persistence) and filters out banking, finance, OTP, 2FA/MFA, payment, wallet, password manager, and authenticator apps.
+### Field Rules
+- `version`: must be integer `1` (`PROTOCOL_VERSION = 1`).
+- `type`: must be one of `request`, `response`, `error`, `heartbeat`, `heartbeat_ack`.
+- `id`: canonical RFC 4122 UUIDv4 string (`id` and optional `correlation_id`).
+- `timestamp`: zero-offset UTC ISO-8601 string (e.g. ending in `Z` or `+00:00`); naive timestamps are rejected.
+- `correlation_id`: required on `response` and `heartbeat_ack`, optional on `error`, omitted otherwise.
+- `payload` / `error`: optional fields that are **never** serialized as `null` (Clean Serialization Invariant). `request` and `response` carry `payload`; `error` carries `{"code": "...", "message": "..."}` (`ErrorCode` tokens such as `INVALID_JSON`, `OVERSIZED_MESSAGE`, `UNSUPPORTED_ACTION`, `UNAUTHORIZED`, `INVALID_PIN`, `INTEGRITY_MISMATCH`).
+- Max frame size: `65,536` bytes (`64 KiB`). Responses correlate within a `30s` default request timeout.
+
+### Request and Response Example
+```json
+{
+  "version": 1,
+  "type": "request",
+  "id": "3b241101-e2bb-4255-8caf-4136c566a962",
+  "timestamp": "2026-11-30T10:00:00.000000Z",
+  "payload": {
+    "action": "ping",
+    "data": { "sender": "snow-client" }
+  }
+}
+```
+```json
+{
+  "version": 1,
+  "type": "response",
+  "id": "7a353683-9b93-4e4b-9706-e7a9b0c2a71d",
+  "correlation_id": "3b241101-e2bb-4255-8caf-4136c566a962",
+  "timestamp": "2026-11-30T10:00:00.005000Z",
+  "payload": { "status": "success", "action": "pong" }
+}
+```
 
 ---
 
-## 5. MCP & Workflow Architecture
+## 4. Transport Selection, Failover & Binary Framing
 
-- **Windows MCP Surface (`70` Tools):** Defined in `src/snow/mcp/registry.py` and `src/snow/mcp/tools.py` with `readOnlyHint`/`destructiveHint` annotations and compact JSON outputs. Local Windows tools execute in-process when Core is offline (`Local-First`), while cross-device tools auto-start/use Core via `:8767`.
-  - Resources: `snow://mesh/topology` on local `stdio`; `snow://mesh/topology`, `snow://clipboard/recent`, and `snow://workflows/catalog` on `RemoteMcpGateway` (`:8771`).
-- **Android Native MCP Surface (`65` Tools):** Implemented in `AndroidMcpResponder.kt` and exposed through the Render Relay reverse proxy (`/u/<PHONE_SNOW_ID>/mcp`), so phones serve standalone Android tools and forward to paired online mesh peers when a Windows PC is off. Exposes all 3 resources (`snow://mesh/topology`, `snow://clipboard/recent`, `snow://workflows/catalog`).
+1. Active connections follow a fixed priority hierarchy: `USB ADB` -> `Mobile Hotspot` -> `Wi-Fi LAN` -> `Remote Relay`.
+2. Make-Before-Break probing tests candidate links without dropping healthy sessions (`snow usb` maps control `8765` and media `8766`/`8769` over ADB reverse). Active file transfers pin their transport until completion or cancel.
+3. Inside `/v1/tunnel`, peers negotiate **end-to-end TLS 1.3** directly in memory (`TlsMemoryBioTunnel` via OpenSSL `MemoryBIO` on Python; `E2eRelayTunnel` via `SSLEngine` on Android) and verify pinned SHA-256 X.509 fingerprints. The role rule `local_id > remote_id` assigns server vs client deterministically so symmetric pairs do not deadlock.
+4. Relay binary framing uses two prefixes inside the TLS 1.3 tunnel so control messages stay unblocked:
+   - `SNOW_FILE_CHUNK\0`: `64 KiB` chunks (`100 MiB` max file size, SHA-256 verified end to end).
+   - `SNOW_MEDIA_JPG\0`: live screen frames capped at `<= 512 KiB`, `<= 5 FPS`, and `<= 1280px` long edge (local LAN/USB supports `Data Saver` 720p/5 FPS, `Balanced` 1080p/12 FPS default, and `Smooth HD` 1080p/20 FPS under `1.5 MiB` frames).
+
+---
+
+## 5. Windows Firewall Setup
+
+If direct LAN pairing or file transfer gets blocked by Windows Defender Firewall, add a scoped inbound rule for the project's Python 3.13 executable (or packaged `snow.exe`) on TCP ports `8765` and `8766` on `Private` networks:
+
+```powershell
+# Run in an elevated PowerShell window if LAN pairing/transfers are blocked
+$pythonPath = (Resolve-Path ".\.venv\Scripts\python.exe").Path
+
+New-NetFirewallRule -DisplayName "SNOW LAN Control & Transfer" `
+    -Direction Inbound -Protocol TCP -LocalPort 8765,8766 `
+    -Program $pythonPath -Action Allow `
+    -Profile Private `
+    -RemoteAddress LocalSubnet `
+    -Description "Allow inbound SNOW WSS (8765) and HTTPS transfer (8766) on Private networks"
+```
+
+Verify or remove the rule anytime:
+```powershell
+Get-NetFirewallRule -DisplayName "SNOW LAN Control & Transfer" | Format-List
+Remove-NetFirewallRule -DisplayName "SNOW LAN Control & Transfer"
+```
+Do not disable Windows Defender Firewall globally, and avoid switching untrusted Wi-Fi networks to `Private`. Note that phone hotspot adapters often register as `Public` on Windows; for hotspot testing, either use `snow usb` or temporarily allow your trusted hotspot rule rather than opening `Public` broadly.
+
+---
+
+## 6. Security & Trust Model
+
+### Identity & Certificate Pinning
+- Each device generates a permanent **Ed25519 identity keypair** deriving a `SNW-XXXX-XXXX` ID (`src/snow/security/identity.py`, Android `DeviceKeyManager`), grouped under `SNW-NET-XXXXXXXX` namespaces in SQLite Schema v9 (`~/.snow/snow_devices.db`).
+- Identity recovery (`SNW-REC-V1` or passphrase backup) runs `recovery_takeover` to rotate hub auth and clear stale peer trust/OAuth tokens.
+- Pinned SHA-256 TLS fingerprints are verified across WSS, HTTPS, and E2E Relay tunnels. `ensure_tls_certificate` keeps `regenerate_if_ip_missing=False` so DHCP or hotspot IP changes never invalidate pinned trust on paired phones.
+- Android encrypts pairing tokens, hub secrets, and certificate pins using hardware-backed **Android Keystore AES-GCM** (`KeyStoreManager.kt`, `TokenStorage.kt`), avoiding deprecated `EncryptedSharedPreferences`.
+
+### Authorization Layers
+1. **OAuth 2.1 + PKCE (`S256`):** Windows `RemoteMcpGateway` enforces PKCE `S256`, refresh token rotation with family revocation, rate limiting, CIMD SSRF IP pinning (`PinnedIPHTTPSConnection`), and scopes `snow:mcp`, `read`, `write`. Android `AndroidOAuthManager` enforces PKCE `S256` with scopes `snow:read`, `snow:write`, `snow:execute`, `snow:mesh`.
+2. **Principal Isolation (`OWNER_MANUAL` vs `AI_MCP`):** Every request gets an immutable `ExecutionContext` from its transport entrypoint; caller payloads cannot inject `principal`, `trust_tier`, or `is_owner`.
+3. **5-Tier Per-Device Access Profiles:** Paired peers default fail-closed and enforce one of `not_allowed`, `clipboard_only`, `files_only`, `files_and_clipboard`, or `full_control` on both inbound (`ws_server.py`, `AndroidPeerMediaServer`) and outbound (`router.py`) paths. `desktop.exec` stays excluded from default paired grants unless explicitly enabled.
+4. **Owner Approval Gates (`ApprovalPolicyEngine` / `AndroidMcpResponder`):** Mutating or sensitive AI actions (terminal commands, `windows_file_write`, `windows_power_action`, `windows_lock_screen`, captures, messaging, notification reply/dismiss, mutating workflow steps) generate single-use `5-minute` approvals bound to canonical parameters (using recursive key-sorted `canonicalJsonString` on Android).
+5. **Windows Terminal Policy (`terminal.py`):** Uses four tiers (`READ_ONLY`, `WORKSPACE_SCOPED`, `OWNER_CONFIRMED`, `RESTRICTED_BLOCKED`) plus `SHELL_CHAIN_RE` (`r"([&|;<>`\r\n]|\$\()"`) to block chaining, redirection, backticks, newlines, and subshells from read-only or `echo`/`write-output` auto-allow. Outputs cap at `128 KiB` per stream and `120s` max timeout (`30s` default). Arbitrary remote shell execution is prohibited.
+
+### Storage & Privacy Boundaries
+- **Windows File Sandbox (`files.py`, `smart_files.py`):** Restricts paths to authorized user roots (`Home`, `Desktop`, `Documents`, `Downloads`, plus narrow `~/.snow/transfers` access), blocking `.snow/`, keys/DB extensions, DOS device names, symlink/junction escapes, and Windows system folders. `snow_smart_files` never auto-deletes or silently overwrites; `unzip` blocks Zip-Slip, encrypted ZIPs (`bit 0`), Unix symlinks (`S_IFLNK`), `> 500` entries, and `> 250 MiB` uncompressed size.
+- **Android Storage Boundary:** `OWNER_MANUAL` actions in the Android UI can use `MANAGE_EXTERNAL_STORAGE` if granted, whereas `AI_MCP` calls are always confined to the user-chosen **Transfer Folder (SAF)** with the same Zip-Slip/symlink/size/no-overwrite checks.
+- **Notifications (`SnowNotificationListenerService.kt`):** Disabled unless enabled by the user, holds at most `50` items in memory only (no disk persistence), and excludes banking, finance, OTP, 2FA/MFA, payment, wallet, password manager, and authenticator apps.
+
+---
+
+## 7. MCP & Workflow Architecture
+
+- **Windows MCP Surface (70 Tools):** Defined in `src/snow/mcp/registry.py` and `src/snow/mcp/tools.py` with `readOnlyHint`/`destructiveHint` metadata and compact JSON responses. Local Windows tools run in-process when Core is offline (`Local-First`), while cross-device tools use `:8767`. Resources: `snow://mesh/topology` on local `stdio`; `snow://mesh/topology`, `snow://clipboard/recent`, and `snow://workflows/catalog` on `RemoteMcpGateway` (`:8771`).
+- **Android Native MCP (65 Tools):** `AndroidMcpResponder.kt` serves `/u/<PHONE_SNOW_ID>/mcp` via the Relay Hub, exposing all 3 read-only resources (`snow://mesh/topology`, `snow://clipboard/recent`, `snow://workflows/catalog`) and forwarding mesh calls to connected peers.
 - **Multi-Step Workflows (`workflows.py` & `AndroidWorkflowEngine.kt`):**
-  - Windows persists custom workflows in SQLite plus **7 presets** (`device_health_snapshot`, `capture_pc_to_phone`, `share_clipboard_and_notify`, `pc_screenshot`, `study_mode`, `find_and_send_file`, `capture_and_share`).
-  - Android persists workflows & up to `60` runs in app-private JSON plus **4 presets** (`android_health_snapshot`, `android_focus_mode`, `mesh_battery_check`, `share_clipboard_to_peer`).
-  - Both engines enforce non-recursive steps (`1–15` custom steps), zero-eval dotted reference resolution `${step_id.field}` (up to depth `6`, rejecting unclosed `${`), `dry_run`, optional `continue_on_error`, and `PENDING_APPROVAL` checkpoints.
+  - Windows saves custom workflows in SQLite alongside 7 built-in presets (`device_health_snapshot`, `capture_pc_to_phone`, `share_clipboard_and_notify`, `pc_screenshot`, `study_mode`, `find_and_send_file`, `capture_and_share`).
+  - Android saves custom workflows and up to 60 runs in app-private JSON alongside 4 presets (`android_health_snapshot`, `android_focus_mode`, `mesh_battery_check`, `share_clipboard_to_peer`).
+  - Both enforce non-recursive steps (`1–15` custom steps), zero-eval dotted templates `${step_id.field}` (max depth `6`, rejecting unclosed `${`), `dry_run`, `continue_on_error`, and `PENDING_APPROVAL` checkpoints.
 
 ---
 
-## 6. Packaging & Update Pipeline
+## 8. Packaging & Update Flow
 
 ```text
 android/gradlew assembleRelease --no-daemon
@@ -131,18 +190,17 @@ packaging/windows/build_release.py
   \-- Computes sizes + SHA-256 digests           --> packaging/output/update_manifest.json
 ```
 
-- `src/snow/updater.py` validates `update_manifest.json` SHA-256 checksums for Web UI hot-swaps (`~/.snow/web_override` with atomic rollback) and Windows installer updates (`verify_authenticode_or_pe`, falling back to PE signature + SHA-256 verification because `SNOW-Setup-7.1.0.exe` is currently unsigned).
-- Phones on the local network can pull the staged APK directly from `/api/v1/app/apk` (`:8766` HTTPS) or `/api/install/android-apk` / `/api/app/download-apk?token=...` (`:8769` Web Dashboard).
+`src/snow/updater.py` validates `update_manifest.json` SHA-256 digests for Web UI hot-swaps (`~/.snow/web_override` with atomic rollback) and Windows installer updates (`verify_authenticode_or_pe`, falling back to PE header + SHA-256 verification since `SNOW-Setup-7.1.0.exe` is currently unsigned). Phones can pull the APK over LAN via `/api/v1/app/apk` (`:8766` HTTPS) or `/api/install/android-apk` and `/api/app/download-apk?token=...` (`:8769` Dashboard).
 
 ---
 
-## 7. Frozen Architectural Decisions
+## 9. Tech Stack & Design Choices
 
-| Area | Non-Negotiable Decision (`v7.1.0`) |
+| Area | Choice |
 | :--- | :--- |
-| Windows Runtime | Python 3.13 (`asyncio`, headless Core, zero mandatory GUI; `snow-tray.exe` is an optional Win32 `ctypes` companion) |
+| Windows Runtime | Python 3.13 (`asyncio`, headless Core; `snow-tray.exe` is an optional Win32 `ctypes` companion) |
 | Android Client | Native Kotlin + Jetpack Compose (`minSdk 26`, `targetSdk 34`) |
-| Device Wire Contract | SNOW Device Protocol v1 over WSS (`:8765`/`:8767`, `<= 64 KiB` metadata frames), cleanly separate from MCP |
-| AI Interface | Official Python `mcp` SDK (`FastMCP` stdio with `stdout` exclusively for JSON-RPC) + Hardened `RemoteMcpGateway` / `AndroidMcpResponder` (OAuth 2.1 + PKCE `S256`) |
-| Persistence | Desktop standard-library `sqlite3` (Schema v9); Android Keystore AES-GCM + standard SharedPreferences/app-private files (no `EncryptedSharedPreferences`) |
-| Security Boundaries | Explicit app allowlists, scoped file access, no unrestricted remote shell, and payload-blind Relay Hub (`<= 100 MiB` transfers) |
+| Device Protocol | SNOW Device Protocol v1 over WSS (`:8765`/`:8767`, `<= 64 KiB` frames), separate from MCP |
+| AI Interface | Official Python `mcp` SDK (`FastMCP` stdio with `stdout` reserved for JSON-RPC) + hardened `RemoteMcpGateway` / `AndroidMcpResponder` (OAuth 2.1 + PKCE `S256`) |
+| Persistence | Desktop standard-library `sqlite3` (Schema v9); Android Keystore AES-GCM + SharedPreferences/app-private JSON (no `EncryptedSharedPreferences`) |
+| Execution Safety | Explicit app allowlists, scoped file access, no arbitrary remote shell, and payload-blind Relay Hub (`<= 100 MiB` file transfers) |
