@@ -43,6 +43,7 @@ class AndroidCapabilityDispatcher(
     var audioVolumeSetterOverride: ((streamName: String, levelPercent: Int) -> Map<String, Any?>)? = null
     var ringerModeSetterOverride: ((modeName: String) -> Map<String, Any?>)? = null
     var dndHandlerFactory: (() -> DndHandler)? = null
+    var clipboardBufferExecutor: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
     private val stagedClipboardRelayFiles = ConcurrentHashMap<String, Pair<File, String>>()
 
     fun registerStagedClipboardFile(transferId: String, file: File, sha256: String) {
@@ -93,8 +94,10 @@ class AndroidCapabilityDispatcher(
             "clipboard_pull", "clipboard_push", "android_clipboard_pull",
             "android_clipboard_push", "android_clipboard_get", "snow_android_clipboard_get",
             "android_clipboard_set", "snow_android_clipboard_set",
-            "clipboard_buffer_updated", "clipboard_buffer_list",
-            "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "clipboard_ack",
+            "clipboard_buffer_updated", "clipboard_buffer_list", "snow_clipboard_buffer_list",
+            "clipboard_buffer_add", "snow_clipboard_buffer_add",
+            "clipboard_buffer_apply", "snow_clipboard_buffer_apply",
+            "clipboard_search", "snow_clipboard_search", "clipboard_ack",
             "sync_clipboard", "snow_sync_clipboard"
         )
         val files = setOf(
@@ -108,12 +111,16 @@ class AndroidCapabilityDispatcher(
             "smart_files", "snow_smart_files",
             "transfer_file", "snow_transfer_file"
         )
+        val workflows = setOf(
+            "workflow_manage", "snow_workflow_manage",
+            "workflow_run", "snow_workflow_run"
+        )
         return when (norm) {
             "not_allowed" -> false
             "clipboard_only" -> action in (telemetry + clipboard)
             "files_only" -> action in (telemetry + files)
             "files_and_clipboard" -> action in (telemetry + clipboard + files)
-            "full_control" -> true
+            "full_control" -> action in workflows || true
             else -> false // Fail closed on unknown tier
         }
     }
@@ -653,6 +660,38 @@ class AndroidCapabilityDispatcher(
                 val active = org.snow.ui.SnowUiRepository.getInstance(context).screenShareState.value
                 Pair(mapOf("status" to "success", "state" to active.name), null)
             }
+            "clipboard_search", "snow_clipboard_search",
+            "clipboard_buffer_list", "snow_clipboard_buffer_list",
+            "clipboard_buffer_add", "snow_clipboard_buffer_add",
+            "clipboard_buffer_apply", "snow_clipboard_buffer_apply",
+            "sync_clipboard", "snow_sync_clipboard" -> {
+                val canonicalAction = action.removePrefix("snow_")
+                val exec = clipboardBufferExecutor ?: { act, params ->
+                    try {
+                        org.snow.ui.SnowUiRepository.getInstance(context)
+                            .executeLocalClipboardBufferAction(act, params)
+                    } catch (e: Exception) {
+                        null to "CLIPBOARD_BUFFER_UNAVAILABLE: ${e.message ?: "Clipboard buffer executor unavailable."}"
+                    }
+                }
+                val (res, errMsg) = exec.invoke(canonicalAction, data ?: emptyMap())
+                if (errMsg == null && res != null) {
+                    Pair(res, null)
+                } else {
+                    val errStatus = errMsg?.substringBefore(':')?.trim().orEmpty()
+                    val code = when (errStatus) {
+                        "NOT_FOUND", "FILE_NOT_FOUND" -> ErrorCode.FILE_NOT_FOUND
+                        "PERMISSION_DENIED", "UNAUTHORIZED" -> ErrorCode.UNAUTHORIZED
+                        "DEVICE_OFFLINE" -> ErrorCode.DEVICE_NOT_FOUND
+                        else -> ErrorCode.INVALID_PAYLOAD
+                    }
+                    Pair(null, SnowError(code = code, message = errMsg ?: "Clipboard buffer action '$canonicalAction' failed."))
+                }
+            }
+            "workflow_manage", "snow_workflow_manage",
+            "workflow_run", "snow_workflow_run" -> {
+                executeDispatchedWorkflow(action, data, serverHost, defaultTransferPort)
+            }
             "approval_event" -> {
                 val eventType = data?.get("event_type") as? String ?: ""
                 val appReq = data?.get("request") as? Map<*, *>
@@ -1114,6 +1153,77 @@ class AndroidCapabilityDispatcher(
                 }
             }
             else -> Pair(null, SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "INVALID_ARGUMENT: action must be status, set_volume, set_ringer_mode, set_dnd, or wake_alert."))
+        }
+    }
+
+    private suspend fun executeDispatchedWorkflow(
+        action: String,
+        data: Map<String, Any?>?,
+        serverHost: String,
+        defaultTransferPort: Int
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val params = (data ?: emptyMap()).toMutableMap()
+        val isRunAlias = action == "workflow_run" || action == "snow_workflow_run"
+        if (isRunAlias) {
+            if (params["params"] == null && params["arguments"] is Map<*, *>) {
+                params["params"] = params["arguments"]
+            }
+            params["action"] = "run"
+        }
+        val subAct = ((params["action"] as? String) ?: "list").trim().lowercase()
+        val resMap: Map<String, Any?> = when (subAct) {
+            "list" -> workflowEngine.listWorkflows()
+            "create" -> workflowEngine.createOrUpdateWorkflow(params, isUpdate = false)
+            "update" -> workflowEngine.createOrUpdateWorkflow(params, isUpdate = true)
+            "delete" -> workflowEngine.deleteWorkflow((params["workflow_id"] as? String).orEmpty())
+            "status" -> workflowEngine.getStatus(
+                runId = params["run_id"] as? String,
+                workflowId = params["workflow_id"] as? String,
+                limit = (params["limit"] as? Number)?.toInt() ?: 20
+            )
+            "cancel" -> workflowEngine.cancelRun((params["run_id"] as? String).orEmpty())
+            "run" -> {
+                val localDevId = try {
+                    org.snow.security.DeviceIdentity.getOrCreate(context).deviceId
+                } catch (_: Exception) {
+                    ""
+                }
+                workflowEngine.runWorkflow(
+                    params = params,
+                    approvalGate = { _, _, _, _, _ -> null },
+                    stepExecutor = { stepAction, stepParams, stepTarget ->
+                        val isLocalStep = stepTarget.isNullOrBlank() ||
+                            stepTarget.equals("local", ignoreCase = true) ||
+                            (localDevId.isNotBlank() && stepTarget.equals(localDevId, ignoreCase = true))
+                        if (!isLocalStep) {
+                            null to "REMOTE_TARGET_UNSUPPORTED: Peer-dispatched workflow step target '$stepTarget' is not local."
+                        } else {
+                            val (sRes, sErr) = dispatch(stepAction, stepParams, serverHost, defaultTransferPort)
+                            if (sErr != null) {
+                                null to "${sErr.code}: ${sErr.message}"
+                            } else {
+                                sRes to null
+                            }
+                        }
+                    }
+                )
+            }
+            else -> mapOf("status" to "INVALID_PAYLOAD", "error" to "Unsupported workflow_manage action '$subAct'.")
+        }
+
+        val statusStr = (resMap["status"] as? String) ?: "ERROR"
+        val isSuccess = resMap["success"] == true || statusStr.equals("success", ignoreCase = true)
+        return if (isSuccess) {
+            Pair(resMap, null)
+        } else {
+            val code = when (statusStr) {
+                "NOT_FOUND" -> ErrorCode.FILE_NOT_FOUND
+                "PERMISSION_DENIED", "PROTECTED_PRESET", "RECURSIVE_WORKFLOW_FORBIDDEN", "UNAUTHORIZED" -> ErrorCode.UNAUTHORIZED
+                "INVALID_PAYLOAD", "INVALID_STATE", "INVALID_TEMPLATE_REF", "ALREADY_EXISTS" -> ErrorCode.INVALID_PAYLOAD
+                else -> ErrorCode.INTERNAL_ERROR
+            }
+            val msg = (resMap["error"] ?: "Workflow '$subAct' failed.").toString()
+            Pair(null, SnowError(code = code, message = "$statusStr: $msg"))
         }
     }
 }

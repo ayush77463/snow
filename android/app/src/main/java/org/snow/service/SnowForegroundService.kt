@@ -218,6 +218,10 @@ class SnowForegroundService : Service() {
             transferClientProvider = { transferClient }
         ).apply {
             relayClientProvider = { relayClient }
+            clipboardBufferExecutor = { action, params ->
+                org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                    .executeLocalClipboardBufferAction(action, params)
+            }
             transferStatusReporter = { payload ->
                 val activeRelay = relayClient
                 val targetPeer = (payload["target_device_id"] as? String)?.trim()

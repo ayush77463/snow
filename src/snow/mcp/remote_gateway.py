@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GATEWAY_HOST: str = "127.0.0.1"
 DEFAULT_GATEWAY_PORT: int = 8771
+MAX_SESSIONS: int = 256
+SESSION_TTL_SECONDS: float = 86400.0
 SUPPORTED_MCP_PROTOCOL_VERSIONS: list[str] = [
     "2026-07-28",
     "2025-11-25",
@@ -124,6 +126,43 @@ def redact_sensitive_topology(data: Any) -> Any:
         return clean
     elif isinstance(data, list):
         return [redact_sensitive_topology(item) for item in data]
+    return data
+
+
+_RESOURCE_SECRET_EXACT_KEYS = frozenset({"pin", "token", "secret", "password"})
+_RESOURCE_SECRET_SUBSTRINGS = (
+    "ticket",
+    "secret",
+    "private_key",
+    "token_hash",
+    "auth_token",
+    "pairing_pin",
+    "password",
+    "credential",
+    "pairing_token",
+    "access_token",
+    "refresh_token",
+)
+_CLIPBOARD_RAW_KEYS = frozenset({"text_content", "raw_text", "clipboard_text", "image_path", "file_path"})
+
+
+def _redact_resource_payload(data: Any, strip_clipboard_raw: bool = False) -> Any:
+    """Recursively scrub secrets (preserving boolean 'pinned'/'is_pinned') for MCP resources."""
+    if isinstance(data, dict):
+        clean: dict[str, Any] = {}
+        for k, v in data.items():
+            k_lower = str(k).lower()
+            if k_lower in _RESOURCE_SECRET_EXACT_KEYS or any(s in k_lower for s in _RESOURCE_SECRET_SUBSTRINGS):
+                continue
+            if strip_clipboard_raw and k_lower in _CLIPBOARD_RAW_KEYS:
+                continue
+            if strip_clipboard_raw and k_lower == "items" and isinstance(v, list):
+                clean[k] = [_redact_resource_payload(item, strip_clipboard_raw=True) for item in v[:15]]
+            else:
+                clean[k] = _redact_resource_payload(v, strip_clipboard_raw=strip_clipboard_raw)
+        return clean
+    if isinstance(data, list):
+        return [_redact_resource_payload(item, strip_clipboard_raw=strip_clipboard_raw) for item in data]
     return data
 
 
@@ -1071,7 +1110,26 @@ class RemoteMcpGateway:
         params = rpc_req.get("params") or {}
 
         session_id = request.headers.get("Mcp-Session-Id") or secrets.token_hex(16)
-        session = self._active_sessions.setdefault(session_id, {"created_at": asyncio.get_event_loop().time()})
+        now_loop = asyncio.get_running_loop().time()
+        expired_sids = [
+            sid
+            for sid, sdata in self._active_sessions.items()
+            if (now_loop - float(sdata.get("last_seen", sdata.get("created_at", now_loop)))) > SESSION_TTL_SECONDS
+        ]
+        for sid in expired_sids:
+            self._active_sessions.pop(sid, None)
+        if session_id not in self._active_sessions:
+            while len(self._active_sessions) >= MAX_SESSIONS:
+                oldest_sid = min(
+                    self._active_sessions,
+                    key=lambda k: float(self._active_sessions[k].get("last_seen", self._active_sessions[k].get("created_at", 0.0))),
+                )
+                self._active_sessions.pop(oldest_sid, None)
+            session = {"created_at": now_loop, "last_seen": now_loop}
+            self._active_sessions[session_id] = session
+        else:
+            session = self._active_sessions[session_id]
+            session["last_seen"] = now_loop
 
         # Header protocol version check
         req_proto_header = request.headers.get("MCP-Protocol-Version")
@@ -1249,7 +1307,7 @@ class RemoteMcpGateway:
                             texts.append(str(item))
                     result_text = "\n".join(texts)
                 elif isinstance(tool_result, dict):
-                    result_text = json.dumps(tool_result, indent=2)
+                    result_text = json.dumps(tool_result, separators=(",", ":"))
                     is_error = not tool_result.get("success", True)
                 else:
                     result_text = str(tool_result)
@@ -1287,7 +1345,19 @@ class RemoteMcpGateway:
                             "name": "SNOW Mesh Topology",
                             "description": "Topology of participating devices, reachability, and capability authorization",
                             "mimeType": "application/json",
-                        }
+                        },
+                        {
+                            "uri": "snow://clipboard/recent",
+                            "name": "SNOW Recent Shared Clipboard",
+                            "description": "Read-only metadata of up to 15 recent shared clipboard ring buffer items (secret-redacted)",
+                            "mimeType": "application/json",
+                        },
+                        {
+                            "uri": "snow://workflows/catalog",
+                            "name": "SNOW Workflows Catalog",
+                            "description": "Read-only catalog of built-in preset workflows and user-created custom workflows (secret-redacted)",
+                            "mimeType": "application/json",
+                        },
                     ]
                 },
             }
@@ -1309,12 +1379,44 @@ class RemoteMcpGateway:
                             {
                                 "uri": "snow://mesh/topology",
                                 "mimeType": "application/json",
-                                "text": json.dumps(clean_topo, indent=2),
+                                "text": json.dumps(clean_topo, separators=(",", ":")),
                             }
                         ]
                     },
                 }
                 return web.json_response(resp, headers=resp_headers)
+            if uri == "snow://clipboard/recent":
+                clip_data = await self.bridge.clipboard_buffer_list(limit=15)
+                clean_clip = _redact_resource_payload(clip_data, strip_clipboard_raw=True)
+                return web.json_response({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": "snow://clipboard/recent",
+                                "mimeType": "application/json",
+                                "text": json.dumps(clean_clip, separators=(",", ":")),
+                            }
+                        ]
+                    },
+                }, headers=resp_headers)
+            if uri == "snow://workflows/catalog":
+                wf_data = await self.bridge.workflow_manage(action="list")
+                clean_wf = _redact_resource_payload(wf_data, strip_clipboard_raw=False)
+                return web.json_response({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": "snow://workflows/catalog",
+                                "mimeType": "application/json",
+                                "text": json.dumps(clean_wf, separators=(",", ":")),
+                            }
+                        ]
+                    },
+                }, headers=resp_headers)
             return web.json_response({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1335,6 +1437,8 @@ class RemoteMcpGateway:
 
         session_id = request.headers.get("Mcp-Session-Id") or secrets.token_hex(16)
         session = self._active_sessions.get(session_id, {})
+        if session_id in self._active_sessions:
+            session["last_seen"] = asyncio.get_running_loop().time()
         proto_ver = session.get("protocol_version", MCP_PROTOCOL_VERSION)
 
         req_proto_header = request.headers.get("MCP-Protocol-Version")

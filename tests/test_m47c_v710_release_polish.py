@@ -1312,5 +1312,731 @@ class TestV710WholeCodebaseAndUnifiedParityPass(unittest.TestCase):
             asyncio.run(_run())
 
 
+class TestTrack1OptimizationAndHardening(unittest.TestCase):
+    """Comprehensive tests for Track 1 bugfixes, security hardening, and runtime/MCP optimizations."""
+
+    def test_01_wss_android_file_send_route_and_policy_default_alignment(self) -> None:
+        from snow.capabilities.engine import CapabilityEngine, CapabilityResponse
+        from snow.core.config import CoreConfig
+        from snow.network.connection_manager import ClientConnection, ConnectionManager
+        from snow.network.ws_server import SnowWebSocketServer
+        from snow.protocol.models import SnowMessage
+        from snow.security.db import DatabaseManager, hash_token
+        from snow.security.identity import DeviceIdentity
+        from snow.security.policy import (
+            ACTION_TO_CAPABILITY,
+            CAPABILITY_DESKTOP_EXEC,
+            CAPABILITY_FILE_TRANSFER,
+            DEFAULT_PAIRED_CAPABILITIES,
+            PeerCapabilityPolicy,
+        )
+
+        for cap in (
+            "media_control",
+            "share_link",
+            "workflow_manage",
+            "android.notification.post",
+            "android.system.dnd",
+        ):
+            self.assertIn(cap, DEFAULT_PAIRED_CAPABILITIES)
+        self.assertNotIn(CAPABILITY_DESKTOP_EXEC, DEFAULT_PAIRED_CAPABILITIES)
+        self.assertEqual(ACTION_TO_CAPABILITY["android_file_send"], CAPABILITY_FILE_TRANSFER)
+        self.assertEqual(ACTION_TO_CAPABILITY["snow_android_file_send"], CAPABILITY_FILE_TRANSFER)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db = DatabaseManager(tmp / "ws_file_pull.db")
+            db.insert_paired_device("phone-1", "Pixel", hash_token("tok123"), trust_tier="peer", platform="android")
+            policy = PeerCapabilityPolicy(policy_file=tmp / "policy.json")
+            self.assertTrue(policy.is_authorized("phone-1", CAPABILITY_FILE_TRANSFER))
+            self.assertFalse(policy.is_authorized("phone-1", CAPABILITY_DESKTOP_EXEC))
+
+            import uuid
+            ident = DeviceIdentity(device_id=str(uuid.uuid4()), device_name="PC", created_at="2026-01-01T00:00:00Z")
+            ws_srv = SnowWebSocketServer(
+                config=CoreConfig(auth_required=True),
+                connection_manager=ConnectionManager(),
+                db_manager=db,
+                device_identity=ident,
+            )
+            ws_srv.capability_policy = policy
+            mock_engine = MagicMock(spec=CapabilityEngine)
+            mock_engine.execute = AsyncMock(
+                return_value=CapabilityResponse(
+                    success=True,
+                    status="SUCCESS",
+                    data={"transfer_id": "tx_1", "file_name": "report.pdf"},
+                )
+            )
+            ws_srv.capability_engine = mock_engine
+
+            sent_frames: list[dict] = []
+
+            class _FakeWs:
+                async def send(self, raw: str) -> None:
+                    sent_frames.append(json.loads(raw))
+
+            client = ClientConnection(
+                connection_id="c-1",
+                websocket=_FakeWs(),
+                remote_address="127.0.0.1:9000",
+                connected_at=0.0,
+                last_heartbeat_at=0.0,
+            )
+            sess = ws_srv.session_manager.create_session("phone-1", "c-1")
+
+            async def _exercise() -> None:
+                for act in ("android_file_send", "snow_android_file_send"):
+                    req = SnowMessage.create_request(act, {"file_path": "C:/safe/report.pdf"})
+                    await ws_srv._dispatch_authenticated_request(client, req, act, dict(req.payload["data"]), sess)
+                    last = sent_frames[-1]
+                    self.assertEqual(last["payload"]["status"], "success")
+                    self.assertEqual(last["payload"]["action"], "android_file_send")
+                    self.assertEqual(last["payload"]["data"]["transfer_id"], "tx_1")
+
+            asyncio.run(_exercise())
+
+    def test_02_http_screen_sender_mismatch_403_and_apk_sha256_cache(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from snow.core.config import CoreConfig
+        from snow.security.db import DatabaseManager, hash_token
+        from snow.transfer.http_server import SnowHttpTransferServer
+        from snow.transfer.manager import TransferManager
+        from snow.transfer.storage import TransferStorageManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db = DatabaseManager(tmp / "http_sec.db")
+            db.insert_paired_device("dev-a", "Phone A", hash_token("tok-a"))
+            db.insert_paired_device("dev-b", "Phone B", hash_token("tok-b"))
+            sm = TransferStorageManager(root_dir=tmp / "transfers")
+            srv = SnowHttpTransferServer(CoreConfig(auth_required=True), db, TransferManager(), sm)
+
+            apk_path = tmp / "SNOW-Mobile-7.1.0.apk"
+            apk_path.write_bytes(b"PK\x03\x04apk-v1")
+            srv._get_staged_apk_path = lambda: apk_path  # type: ignore[method-assign]
+
+            async def _run() -> None:
+                async with TestClient(TestServer(srv.app)) as cli:
+                    # Mismatched X-Snow-Sender-Id from authenticated device -> 403
+                    bad_resp = await cli.post(
+                        "/api/v1/screen/frame",
+                        data=b"\xff\xd8\xff\xe0FRAME",
+                        headers={
+                            "Authorization": "Bearer tok-a",
+                            "X-Snow-Device-Id": "dev-a",
+                            "X-Snow-Sender-Id": "dev-b",
+                            "Content-Type": "image/jpeg",
+                        },
+                    )
+                    self.assertEqual(bad_resp.status, 403)
+                    bad_json = await bad_resp.json()
+                    self.assertIn("sender_id mismatch", bad_json["error"])
+
+                    # Matching X-Snow-Sender-Id -> 200
+                    ok_resp = await cli.post(
+                        "/api/v1/screen/frame",
+                        data=b"\xff\xd8\xff\xe0FRAME",
+                        headers={
+                            "Authorization": "Bearer tok-a",
+                            "X-Snow-Device-Id": "dev-a",
+                            "X-Snow-Sender-Id": "dev-a",
+                            "Content-Type": "image/jpeg",
+                        },
+                    )
+                    self.assertEqual(ok_resp.status, 200)
+
+                    # APK SHA-256 cached across identical stat, recomputed via to_thread on miss/change
+                    orig_to_thread = asyncio.to_thread
+                    non_auth_thread_calls: list[Any] = []
+
+                    async def _spy_to_thread(fn, *args, **kwargs):
+                        if getattr(fn, "__name__", "") != "verify_device_token":
+                            non_auth_thread_calls.append(fn)
+                        return await orig_to_thread(fn, *args, **kwargs)
+
+                    with patch("asyncio.to_thread", side_effect=_spy_to_thread):
+                        r1 = await cli.get(
+                            "/api/v1/app/update-info",
+                            headers={"Authorization": "Bearer tok-a", "X-Snow-Device-Id": "dev-a"},
+                        )
+                        self.assertEqual(r1.status, 200)
+                        d1 = await r1.json()
+                        self.assertEqual(len(srv._apk_sha256_cache), 1)
+                        self.assertEqual(len(non_auth_thread_calls), 1)
+
+                        r2 = await cli.get(
+                            "/api/v1/app/update-info",
+                            headers={"Authorization": "Bearer tok-a", "X-Snow-Device-Id": "dev-a"},
+                        )
+                        self.assertEqual(r2.status, 200)
+                        d2 = await r2.json()
+                        self.assertEqual(d1["sha256"], d2["sha256"])
+                        self.assertEqual(len(non_auth_thread_calls), 1)
+
+                        # Changing APK bytes/size invalidates cache and recomputes off event loop
+                        apk_path.write_bytes(b"PK\x03\x04apk-v2-longer")
+                        r3 = await cli.get(
+                            "/api/v1/app/update-info",
+                            headers={"Authorization": "Bearer tok-a", "X-Snow-Device-Id": "dev-a"},
+                        )
+                        self.assertEqual(r3.status, 200)
+                        d3 = await r3.json()
+                        self.assertNotEqual(d3["sha256"], d1["sha256"])
+                        self.assertEqual(len(non_auth_thread_calls), 2)
+
+            asyncio.run(_run())
+
+    def test_03_relay_malformed_base64_forwarder_semaphore_and_sweep_prune(self) -> None:
+        import aiohttp
+        from aiohttp.test_utils import TestClient, TestServer
+        from snow.network.relay_client import RelayTunnelClient
+        from snow.relay.config import RelayConfig
+        from snow.relay.mcp_forwarder import RelayMcpForwarder
+        from snow.relay.server import SnowRelayServer
+
+        # 1. relay_client _read_loop ignores malformed base64 without dropping tunnel
+        rc = RelayTunnelClient(
+            relay_url="wss://localhost/v1/tunnel",
+            device_id="dev-a",
+            group_id="grp-1",
+            ticket="t",
+            cert_path=Path("nonexistent.pem"),
+            key_path=Path("nonexistent.key"),
+        )
+        handled: list[tuple[str, bytes]] = []
+
+        async def _capture_bytes(src: str, raw: bytes) -> None:
+            handled.append((src, raw))
+
+        rc._handle_incoming_relay_bytes = _capture_bytes  # type: ignore[method-assign]
+
+        class _FakeRelayWs:
+            def __init__(self, msgs: list[Any]) -> None:
+                self._msgs = msgs
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                for m in self._msgs:
+                    yield m
+
+        rc._ws = _FakeRelayWs([
+            types.SimpleNamespace(
+                type=aiohttp.WSMsgType.TEXT,
+                data=json.dumps({"type": "relay_frame", "source": "peer-1", "payload_b64": "!!!not-base64!!!"}),
+            ),
+            types.SimpleNamespace(
+                type=aiohttp.WSMsgType.TEXT,
+                data=json.dumps({"type": "relay_frame", "source": "peer-1", "payload_b64": "aGVsbG8="}),
+            ),
+        ])
+        asyncio.run(rc._read_loop())
+        self.assertEqual(handled, [("peer-1", b"hello")])
+
+        # 2. mcp_forwarder semaphore(16) and HTTP 400 on malformed body_b64
+        fwd = RelayMcpForwarder(relay_ws_url="ws://127.0.0.1:9999/v1/tunnel", snow_id="SNW-TEST-1")
+        self.assertIsInstance(fwd._forward_semaphore, asyncio.Semaphore)
+        self.assertEqual(fwd._forward_semaphore._value, 16)
+        ws_sent: list[dict] = []
+        fwd._ws = types.SimpleNamespace(closed=False, send_json=AsyncMock(side_effect=lambda p: ws_sent.append(p)))
+        fwd._session = MagicMock()
+        asyncio.run(fwd._forward_single_request({"request_id": "req-bad", "body_b64": "!!!invalid!!!"}))
+        self.assertEqual(len(ws_sent), 1)
+        self.assertEqual(ws_sent[0]["status"], 400)
+
+        # 3. relay/server.py: handle_mcp_reverse_proxy -> 502 on malformed response body_b64,
+        #    handle_tunnel_ws -> INVALID_FRAME on malformed relay_frame, _sweep_loop -> _prune_hub_stores_unlocked
+        relay_srv = SnowRelayServer(RelayConfig(shared_secret="test-secret"))
+        fake_route_ws = types.SimpleNamespace(closed=False, send_json=AsyncMock())
+
+        async def _test_relay() -> None:
+            # 3a. handle_mcp_reverse_proxy bad base64 -> 502
+            relay_srv._resolve_mcp_target_route = lambda req: (  # type: ignore[method-assign]
+                "SNW-TEST-1",
+                {"ws": fake_route_ws, "device_id": "dev-pc"},
+                "",
+                200,
+            )
+
+            async def _send_bad_resp(msg: dict) -> None:
+                rid = msg["request_id"]
+                _, fut = relay_srv._pending_http_forwards[rid]
+                fut.set_result({"status": 200, "headers": {}, "body_b64": "%%%bad%%%"})
+
+            fake_route_ws.send_json = AsyncMock(side_effect=_send_bad_resp)
+            app = relay_srv._build_app()
+            async with TestClient(TestServer(app)) as cli:
+                r502 = await cli.post("/mcp", data=b"{}")
+                self.assertEqual(r502.status, 502)
+
+            # 3b. handle_tunnel_ws bad base64 -> relay_error INVALID_FRAME
+            from snow.relay.auth import create_relay_ticket
+            ticket = create_relay_ticket("dev-ws-1", "grp-1", "test-secret")
+            async with TestClient(TestServer(app)) as cli:
+                async with cli.ws_connect("/v1/tunnel") as ws:
+                    await ws.send_json({
+                        "type": "hello",
+                        "device_id": "dev-ws-1",
+                        "group_id": "grp-1",
+                        "ticket": ticket,
+                    })
+                    reg_ack = await ws.receive_json()
+                    self.assertEqual(reg_ack["type"], "hello_ack")
+                    await ws.send_json({
+                        "type": "relay_frame",
+                        "target": "dev-ws-2",
+                        "payload_b64": "!!!bad-b64!!!",
+                    })
+                    err = await ws.receive_json()
+                    self.assertEqual(err["type"], "relay_error")
+                    self.assertEqual(err["error_code"], "INVALID_FRAME")
+
+            # 3c. _sweep_loop acquires _hub_lock and calls _prune_hub_stores_unlocked
+            relay_srv._is_running = True
+            prune_calls = 0
+            orig_prune = relay_srv._prune_hub_stores_unlocked
+
+            def _counted_prune(*args, **kwargs):
+                nonlocal prune_calls
+                prune_calls += 1
+                self.assertTrue(relay_srv._hub_lock.locked())
+                relay_srv._is_running = False
+                return orig_prune(*args, **kwargs)
+
+            relay_srv._prune_hub_stores_unlocked = _counted_prune  # type: ignore[method-assign]
+            relay_srv.registry.sweep_stale_sessions = lambda: []  # type: ignore[method-assign]
+            relay_srv.sweep_expired_leases = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            with patch("asyncio.sleep", new=AsyncMock(return_value=None)):
+                await relay_srv._sweep_loop()
+            self.assertEqual(prune_calls, 1)
+
+        asyncio.run(_test_relay())
+
+    def test_04_screen_stream_skip_redundant_relay_encode_and_core_pooling(self) -> None:
+        from snow.capabilities.windows.screen_stream import WindowsScreenStreamManager
+        from snow.core.server import SnowCoreServer
+
+        # High-res frame (>1280px) triggers second encode ONLY when relay targets exist or checker is None
+        w, h = 1920, 1080
+        raw_buf = bytes((10, 20, 30, 255)) * (w * h)
+        encode_calls: list[int] = []
+
+        def _fake_encode(raw, width, height, quality, max_long_edge, max_bytes):
+            encode_calls.append(max_long_edge)
+            return b"\xff\xd8\xff\xe0FAKEJPEG"
+
+        # Checker returns False -> skip second encode
+        mgr_no_relay = WindowsScreenStreamManager(
+            sender_device_id="pc-1",
+            raw_frame_provider=lambda: (raw_buf, w, h),
+            has_relay_targets_checker=lambda: False,
+        )
+        mgr_no_relay._encode_bgra_to_jpeg = _fake_encode  # type: ignore[method-assign]
+
+        # Checker is None -> preserve default behavior (second encode runs when max_long_edge > 1280)
+        mgr_default = WindowsScreenStreamManager(
+            sender_device_id="pc-1",
+            raw_frame_provider=lambda: (raw_buf, w, h),
+        )
+        mgr_default._encode_bgra_to_jpeg = _fake_encode  # type: ignore[method-assign]
+
+        async def _run() -> None:
+            await mgr_no_relay.start(target_device_ids=["phone-1"], initial_viewers=["phone-1"], spawn_loop=False)
+            r_no_relay = await mgr_no_relay.capture_and_publish_once()
+            self.assertTrue(r_no_relay["sent"])
+            self.assertEqual(len(encode_calls), 1)
+            self.assertNotIn("relay_jpeg_bytes", r_no_relay)
+
+            encode_calls.clear()
+            await mgr_default.start(target_device_ids=["phone-1"], initial_viewers=["phone-1"], spawn_loop=False)
+            r_def = await mgr_default.capture_and_publish_once()
+            self.assertTrue(r_def["sent"])
+            self.assertEqual(len(encode_calls), 2)
+            self.assertIn("relay_jpeg_bytes", r_def)
+
+            # SnowCoreServer in-flight guard, _ensure_screen_stream_manager wiring, & pooled HTTPS session cleanup
+            srv = SnowCoreServer.__new__(SnowCoreServer)
+            srv.config = types.SimpleNamespace(network_id=None)
+            srv.ws_server = types.SimpleNamespace(
+                db_manager=None,
+                device_identity=types.SimpleNamespace(device_id="pc-1", device_name="PC"),
+                session_manager=MagicMock(),
+                connection_manager=MagicMock(),
+            )
+            srv.http_transfer_server = None
+            srv.node_registry = None
+            srv.screen_stream_manager = None
+            srv.relay_enabled = True
+            srv.relay_client = types.SimpleNamespace(
+                _is_connected=True,
+                _tunnels={"phone-1": types.SimpleNamespace(handshake_done=True)},
+            )
+            srv._screen_push_in_flight = set()
+            srv._peer_https_session = None
+            srv.peer_clients = {}
+            srv._on_pc_screen_frame_ready = srv._on_pc_screen_frame_ready  # bound
+            srv._on_pc_screen_state_change = AsyncMock()
+
+            ensured = srv._ensure_screen_stream_manager()
+            ensured.target_device_ids = ["phone-1"]
+            # Active local WSS session -> no relay encode needed
+            srv.ws_server.session_manager.get_session_by_device.return_value = types.SimpleNamespace(connection_id="c1")
+            srv.ws_server.connection_manager.get.return_value = types.SimpleNamespace(is_active=True)
+            self.assertFalse(ensured.has_relay_targets_checker())
+            # No local WSS session + live relay tunnel -> relay encode needed
+            srv.ws_server.session_manager.get_session_by_device.return_value = None
+            self.assertTrue(ensured.has_relay_targets_checker())
+
+            srv.relay_enabled = False
+            srv.relay_client = None
+            srv.peer_clients = {"peer-pc": types.SimpleNamespace(is_connected=True)}
+
+            push_started = asyncio.Event()
+            release_push = asyncio.Event()
+            push_count = 0
+
+            async def _slow_push(tid, pc, meta, jpg):
+                nonlocal push_count
+                push_count += 1
+                push_started.set()
+                await release_push.wait()
+
+            srv._push_frame_to_peer_https = _slow_push  # type: ignore[method-assign]
+            await SnowCoreServer._on_pc_screen_frame_ready(srv, {"target_device_ids": ["peer-pc"], "frame_seq": 1}, b"jpg1")
+            await push_started.wait()
+            # Second frame while in-flight drops cleanly instead of stacking
+            await SnowCoreServer._on_pc_screen_frame_ready(srv, {"target_device_ids": ["peer-pc"], "frame_seq": 2}, b"jpg2")
+            release_push.set()
+            await asyncio.sleep(0.02)
+            self.assertEqual(push_count, 1)
+            self.assertNotIn("peer-pc", srv._screen_push_in_flight)
+
+            # Pooled session closes cleanly in _close_peer_https_session
+            fake_sess = types.SimpleNamespace(closed=False, close=AsyncMock())
+            srv._peer_https_session = fake_sess
+            await srv._close_peer_https_session()
+            fake_sess.close.assert_awaited_once()
+            self.assertIsNone(srv._peer_https_session)
+
+        asyncio.run(_run())
+
+    def test_05_parallel_fan_out_smart_files_and_clipboard_broadcast(self) -> None:
+        from snow.capabilities.engine import CapabilityEngine, CapabilityRequest
+        from snow.security.context import ExecutionContext, ExecutionPrincipal
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            (root / "report.txt").write_text("hello", encoding="utf-8")
+
+            p1 = types.SimpleNamespace(device_id="phone-1", platform="android", relationship="member")
+            p2 = types.SimpleNamespace(device_id="phone-2", platform="android", relationship="member")
+            reg = types.SimpleNamespace(
+                local_identity=types.SimpleNamespace(device_id="win-1", device_name="PC"),
+                list_nodes=lambda **kw: [p1, p2],
+            )
+            in_flight_calls = 0
+            max_concurrent = 0
+
+            async def _concurrent_route(action, target, data, ctx=None, timeout=5.0):
+                nonlocal in_flight_calls, max_concurrent
+                in_flight_calls += 1
+                max_concurrent = max(max_concurrent, in_flight_calls)
+                await asyncio.sleep(0.05)
+                in_flight_calls -= 1
+                if action == "android_file_search":
+                    return {"success": True, "status": "SUCCESS", "data": {"matches": [{"name": f"{target}.txt"}]}}
+                return {"success": True, "status": "SUCCESS", "data": {}}
+
+            router = types.SimpleNamespace(node_registry=reg, route_request=_concurrent_route)
+            engine = CapabilityEngine(allowed_roots=[root], node_registry=reg, session_router=router)
+            owner_ctx = ExecutionContext(principal=ExecutionPrincipal.OWNER_MANUAL, origin="test")
+
+            async def _run() -> None:
+                res_files = await engine.execute(
+                    CapabilityRequest("smart_files", {"action": "search_all_devices", "query": "report", "root_path": str(root)}),
+                    ctx=owner_ctx,
+                )
+                self.assertTrue(res_files.success)
+                self.assertEqual(max_concurrent, 2)
+                self.assertEqual([r["device_id"] for r in res_files.data["peer_results"]], ["phone-1", "phone-2"])
+
+                max_conc_search = max_concurrent
+                self.assertEqual(max_conc_search, 2)
+                res_bcast = await engine.execute(
+                    CapabilityRequest("clipboard_search", {"action": "broadcast", "text": "sync me"}),
+                    ctx=owner_ctx,
+                )
+                self.assertTrue(res_bcast.success)
+                self.assertEqual(res_bcast.data["sent_peers"], ["phone-1", "phone-2"])
+                self.assertEqual(max_concurrent, 2)
+
+            asyncio.run(_run())
+
+    def test_06_workflows_template_piping_and_continue_on_error_partial(self) -> None:
+        from snow.capabilities.engine import CapabilityRequest, CapabilityResponse
+        from snow.capabilities.workflows import WorkflowOrchestrator, _resolve_step_templates
+        from snow.security.db import DatabaseManager
+
+        # 1. Direct template resolver unit checks
+        outputs = {
+            "step_1": {"matches": [{"path": "C:/docs/a.txt", "size": 42}], "count": 1},
+            "find_step": {"matches": [{"path": "C:/docs/a.txt", "size": 42}], "count": 1},
+        }
+        resolved = _resolve_step_templates(
+            {
+                "exact_int": "${step_1.matches.0.size}",
+                "inline": "File=${find_step.matches.0.path} count=${step_1.count}",
+            },
+            outputs,
+        )
+        self.assertIs(type(resolved["exact_int"]), int)
+        self.assertEqual(resolved["exact_int"], 42)
+        self.assertEqual(resolved["inline"], "File=C:/docs/a.txt count=1")
+
+        # 2. Orchestrator: piping + continue_on_error -> PARTIAL status + INVALID_TEMPLATE_REF error
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(Path(tmpdir) / "wf_pipe.db")
+            seen_params: list[tuple[str, dict]] = []
+
+            class _FakeEngine:
+                db_manager = db
+                approval_engine = None
+                node_registry = None
+
+                async def execute(self, req: CapabilityRequest, ctx=None) -> CapabilityResponse:
+                    seen_params.append((req.action, dict(req.params)))
+                    if req.action == "windows_file_search":
+                        return CapabilityResponse(
+                            success=True,
+                            status="SUCCESS",
+                            data={"matches": [{"path": "C:/safe/doc.txt", "size": 128}]},
+                        )
+                    if req.action == "windows_notify":
+                        return CapabilityResponse(success=False, status="NOTIFY_FAIL", error="Toast failed")
+                    if req.action == "windows_file_read":
+                        return CapabilityResponse(success=True, status="SUCCESS", data={"content": "ok"})
+                    return CapabilityResponse(success=True, status="SUCCESS", data={})
+
+            orch = WorkflowOrchestrator(_FakeEngine())
+
+            async def _run() -> None:
+                c1 = await orch.manage_workflows(
+                    "create",
+                    {
+                        "workflow_id": "wf_pipe_partial",
+                        "name": "Pipe & Partial",
+                        "steps": [
+                            {"step_id": "find_step", "capability": "windows_file_search", "params": {"query": "doc"}},
+                            {
+                                "step_id": "notify_step",
+                                "capability": "windows_notify",
+                                "params": {"title": "Hi", "message": "Found ${find_step.matches.0.path}"},
+                                "continue_on_error": True,
+                            },
+                            {
+                                "step_id": "read_step",
+                                "capability": "windows_file_read",
+                                "params": {"file_path": "${step_1.matches.0.path}", "max_bytes": "${step_1.matches.0.size}"},
+                            },
+                        ],
+                    },
+                )
+                self.assertTrue(c1["success"], c1)
+                res = await orch.manage_workflows("run", {"workflow_id": "wf_pipe_partial"})
+                self.assertEqual(res["status"], "PARTIAL")
+                self.assertTrue(res["success"])
+                self.assertEqual([s["status"] for s in res["step_results"]], ["SUCCESS", "FAILED", "SUCCESS"])
+                self.assertEqual(seen_params[1][1]["message"], "Found C:/safe/doc.txt")
+                self.assertEqual(seen_params[2][1]["file_path"], "C:/safe/doc.txt")
+                self.assertEqual(seen_params[2][1]["max_bytes"], 128)
+
+                # Missing ref returns clean INVALID_TEMPLATE_REF
+                c2 = await orch.manage_workflows(
+                    "create",
+                    {
+                        "workflow_id": "wf_bad_ref",
+                        "name": "Bad Ref",
+                        "steps": [
+                            {"capability": "windows_file_read", "params": {"file_path": "${missing_step.matches.0.path}"}},
+                        ],
+                    },
+                )
+                self.assertTrue(c2["success"], c2)
+                bad_res = await orch.manage_workflows("run", {"workflow_id": "wf_bad_ref"})
+                self.assertFalse(bad_res["success"])
+                self.assertEqual(bad_res["status"], "INVALID_TEMPLATE_REF")
+
+            asyncio.run(_run())
+
+    def test_07_approval_contract_256_cap_remote_gateway_bounds_resources_and_compact_json(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from snow.mcp.bridge import SnowMcpBridge
+        from snow.mcp.registry import validate_registry
+        from snow.mcp.remote_gateway import MAX_SESSIONS, RemoteMcpGateway
+        from snow.mcp.tools import ALL_TOOL_NAMES, register_all_tools
+        from snow.security.approval import MAX_APPROVAL_REQUESTS, ApprovalPolicyEngine
+        from snow.security.context import ExecutionPrincipal
+        from snow.security.db import DatabaseManager
+
+        # 1. Registry 70/70 and compact JSON from tools
+        self.assertEqual(validate_registry(), (True, []))
+        self.assertEqual(len(ALL_TOOL_NAMES), 70)
+
+        captured_tools: dict[str, Any] = {}
+
+        class _CaptureServer:
+            def tool(self, name: str, description: str = "", **kwargs):
+                def _dec(fn):
+                    captured_tools[name] = fn
+                    return fn
+                return _dec
+
+            def resource(self, uri: str, description: str = ""):
+                return lambda fn: fn
+
+        fake_bridge = MagicMock(spec=SnowMcpBridge)
+        fake_bridge.windows_battery = AsyncMock(return_value={"success": True, "data": {"level": 85, "charging": True}})
+        register_all_tools(_CaptureServer(), fake_bridge)
+        self.assertEqual(len(captured_tools), 70)
+        compact_out = asyncio.run(captured_tools["snow_windows_battery"]())
+        self.assertNotIn("\n", compact_out)
+        self.assertNotIn(": ", compact_out)
+        self.assertEqual(json.loads(compact_out), {"level": 85, "charging": True})
+
+        # 2. ApprovalRequest contract & 256 cap
+        pol = ApprovalPolicyEngine()
+        first_req = pol.create_request(ExecutionPrincipal.AI_MCP, "windows_screenshot", "local", {})
+        d = first_req.to_dict()
+        self.assertEqual(d["request_id"], first_req.request_id)
+        self.assertEqual(d["approval_request_id"], first_req.request_id)
+        self.assertIn(f"approval_id='{first_req.request_id}'", d["next_action"])
+        self.assertIn("Do not auto-retry.", d["next_action"])
+
+        for i in range(MAX_APPROVAL_REQUESTS + 20):
+            pol.create_request(ExecutionPrincipal.AI_MCP, "windows_screenshot", "local", {"i": i})
+        self.assertLessEqual(len(pol._requests), MAX_APPROVAL_REQUESTS)
+        self.assertNotIn(first_req.request_id, pol._requests)
+
+        # 3. RemoteMcpGateway 256 session cap + 24h TTL + snow://clipboard/recent + snow://workflows/catalog + compact JSON
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(Path(tmpdir) / "gw.db")
+            bridge = MagicMock(spec=SnowMcpBridge)
+            bridge.capability_engine = MagicMock(db_manager=db)
+            bridge._get_secret = MagicMock(return_value="gw-secret")
+            bridge.windows_system_info = AsyncMock(return_value={"success": True, "data": {"os": "Windows"}})
+            bridge.clipboard_buffer_list = AsyncMock(
+                return_value={
+                    "success": True,
+                    "data": {
+                        "items": [
+                            {
+                                "item_id": f"cb_{i}",
+                                "preview_text": f"preview {i}",
+                                "pinned": (i == 0),
+                                "text_content": "SECRET_RAW_TEXT_SHOULD_BE_STRIPPED",
+                                "secret": "LEAK",
+                            }
+                            for i in range(20)
+                        ]
+                    },
+                }
+            )
+            bridge.workflow_manage = AsyncMock(
+                return_value={
+                    "success": True,
+                    "data": {
+                        "presets": [{"workflow_id": "device_health_snapshot", "name": "Health"}],
+                        "custom_workflows": [{"workflow_id": "wf_1", "name": "Custom", "auth_token": "SECRET"}],
+                    },
+                }
+            )
+            gw = RemoteMcpGateway(host="127.0.0.1", port=8771, bridge=bridge)
+            gw._verify_mcp_auth = lambda req: (True, "")  # type: ignore[method-assign]
+
+            async def _run_gw() -> None:
+                async with TestClient(TestServer(gw.app)) as cli:
+                    # Seed an expired session (> 24h) and 260 fresh sessions
+                    now_loop = asyncio.get_running_loop().time()
+                    gw._active_sessions["expired-sess"] = {
+                        "created_at": now_loop - 90000.0,
+                        "last_seen": now_loop - 90000.0,
+                    }
+                    for i in range(MAX_SESSIONS + 5):
+                        r = await cli.post(
+                            "/mcp",
+                            headers={"Mcp-Session-Id": f"sess-{i}"},
+                            json={"jsonrpc": "2.0", "id": f"p-{i}", "method": "ping", "params": {}},
+                        )
+                        self.assertEqual(r.status, 200)
+                    self.assertNotIn("expired-sess", gw._active_sessions)
+                    self.assertLessEqual(len(gw._active_sessions), MAX_SESSIONS)
+                    self.assertIn("last_seen", gw._active_sessions[f"sess-{MAX_SESSIONS + 4}"])
+
+                    # resources/list includes all 3 resources
+                    rl = await cli.post(
+                        "/mcp",
+                        json={"jsonrpc": "2.0", "id": "rl", "method": "resources/list", "params": {}},
+                    )
+                    rl_json = await rl.json()
+                    uris = {r["uri"] for r in rl_json["result"]["resources"]}
+                    self.assertEqual(
+                        uris,
+                        {"snow://mesh/topology", "snow://clipboard/recent", "snow://workflows/catalog"},
+                    )
+
+                    # resources/read snow://clipboard/recent caps at 15, redacts secrets/raw text, preserves pinned
+                    rc = await cli.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": "rc",
+                            "method": "resources/read",
+                            "params": {"uri": "snow://clipboard/recent"},
+                        },
+                    )
+                    rc_txt = (await rc.json())["result"]["contents"][0]["text"]
+                    self.assertNotIn("SECRET_RAW_TEXT_SHOULD_BE_STRIPPED", rc_txt)
+                    self.assertNotIn("LEAK", rc_txt)
+                    rc_obj = json.loads(rc_txt)
+                    self.assertEqual(len(rc_obj["data"]["items"]), 15)
+                    self.assertTrue(rc_obj["data"]["items"][0]["pinned"])
+
+                    # resources/read snow://workflows/catalog exposes presets & custom workflows, redacted
+                    rw = await cli.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": "rw",
+                            "method": "resources/read",
+                            "params": {"uri": "snow://workflows/catalog"},
+                        },
+                    )
+                    rw_txt = (await rw.json())["result"]["contents"][0]["text"]
+                    self.assertNotIn("auth_token", rw_txt)
+                    rw_obj = json.loads(rw_txt)
+                    self.assertEqual(rw_obj["data"]["presets"][0]["workflow_id"], "device_health_snapshot")
+                    self.assertEqual(rw_obj["data"]["custom_workflows"][0]["workflow_id"], "wf_1")
+
+                    # tools/call dict serialization produces compact JSON without indent newlines
+                    with patch.object(gw.fastmcp_server, "call_tool", new=AsyncMock(return_value={"success": True, "value": 42})):
+                        tc = await cli.post(
+                            "/mcp",
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": "tc-compact",
+                                "method": "tools/call",
+                                "params": {"name": "snow_windows_system_info", "arguments": {}},
+                            },
+                        )
+                        self.assertEqual(tc.status, 200)
+                        tc_txt = (await tc.json())["result"]["content"][0]["text"]
+                        self.assertNotIn("\n", tc_txt)
+                        self.assertEqual(tc_txt, '{"success":true,"value":42}')
+
+            asyncio.run(_run_gw())
+
+
 if __name__ == "__main__":
     unittest.main()

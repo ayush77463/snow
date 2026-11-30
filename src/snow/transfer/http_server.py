@@ -66,6 +66,7 @@ class SnowHttpTransferServer:
         self._site: Optional[web.TCPSite] = None
         self._bound_port: Optional[int] = None
         self._is_running = False
+        self._apk_sha256_cache: dict[tuple[str, int, int], str] = {}
 
         # Bound client upload size (default 16 GiB or configured max_transfer_size)
         max_upload_size = getattr(config, "max_transfer_size", 16 * 1024 * 1024 * 1024)
@@ -1029,7 +1030,17 @@ class SnowHttpTransferServer:
                 status=403,
             )
 
-        sender_id = request.headers.get("X-Snow-Sender-Id") or requester_id
+        raw_sender_id = request.headers.get("X-Snow-Sender-Id", "").strip()
+        if (
+            requester_id not in ("local_dashboard_proxy", "local_dashboard", "anonymous")
+            and raw_sender_id
+            and raw_sender_id != requester_id
+        ):
+            return web.json_response(
+                {"error": "Forbidden: sender_id mismatch"},
+                status=403,
+            )
+        sender_id = raw_sender_id or requester_id
 
         content_type = request.headers.get("Content-Type", "")
         if "image/jpeg" not in content_type.lower() and "image/jpg" not in content_type.lower():
@@ -1337,12 +1348,29 @@ class SnowHttpTransferServer:
         import hashlib
         import json as _json
         import re as _re
-        h = hashlib.sha256()
-        with open(apk_path, "rb") as f:
-            while chunk := f.read(65536):
-                h.update(chunk)
-        sha256 = h.hexdigest()
-        size_bytes = apk_path.stat().st_size
+
+        st = apk_path.stat()
+        cache_key = (str(apk_path), st.st_mtime_ns, st.st_size)
+        cache = getattr(self, "_apk_sha256_cache", None)
+        if cache is None:
+            cache = {}
+            self._apk_sha256_cache = cache
+
+        sha256 = cache.get(cache_key)
+        if not sha256:
+            def _compute_apk_sha256() -> str:
+                h = hashlib.sha256()
+                with open(apk_path, "rb") as f:
+                    while chunk := f.read(65536):
+                        h.update(chunk)
+                return h.hexdigest()
+
+            sha256 = await asyncio.to_thread(_compute_apk_sha256)
+            if len(cache) >= 16:
+                cache.clear()
+            cache[cache_key] = sha256
+
+        size_bytes = st.st_size
 
         def _infer_android_version_code(major: int, minor: int, patch: int) -> int:
             """Derive monotonically increasing Android versionCode without artificial ceilings."""

@@ -26,6 +26,12 @@ class AndroidWorkflowEngine(
         const val MIN_STEPS = 1
         const val MAX_STEPS = 15
         const val MAX_RUNS_KEPT = 60
+        const val MAX_TEMPLATE_DEPTH = 6
+
+        private val STEP_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private val TEMPLATE_EXPR_REGEX = Regex("^[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+){1,6}$")
+        private val FULL_TEMPLATE_REGEX = Regex("^\\$\\{([a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+){1,6})\\}$")
+        private val ANY_TEMPLATE_REGEX = Regex("\\$\\{([^}]*)\\}")
 
         private val RECURSIVE_ACTIONS = setOf(
             "workflow_manage", "snow_workflow_manage",
@@ -56,7 +62,9 @@ class AndroidWorkflowEngine(
     data class WorkflowStepDef(
         val action: String,
         val params: Map<String, Any?> = emptyMap(),
-        val targetDevice: String? = null
+        val targetDevice: String? = null,
+        val stepId: String = "",
+        val continueOnError: Boolean = false
     )
 
     data class WorkflowDef(
@@ -303,7 +311,7 @@ class AndroidWorkflowEngine(
             val obj = runsArr.optJSONObject(i) ?: continue
             if (obj.optString("run_id") == cleanRunId) {
                 val curStatus = obj.optString("status")
-                if (curStatus in setOf("COMPLETED", "FAILED", "CANCELLED")) {
+                if (curStatus in setOf("COMPLETED", "PARTIAL", "FAILED", "CANCELLED")) {
                     return mapOf(
                         "status" to "success",
                         "success" to true,
@@ -329,7 +337,7 @@ class AndroidWorkflowEngine(
 
     suspend fun runWorkflow(
         params: Map<String, Any?>,
-        approvalGate: (stepIndex: Int, stepAction: String, stepParams: Map<String, Any?>, targetDevice: String?) -> String?,
+        approvalGate: (wfId: String, stepIndex: Int, stepAction: String, stepParams: Map<String, Any?>, targetDevice: String?) -> String?,
         stepExecutor: suspend (stepAction: String, stepParams: Map<String, Any?>, targetDevice: String?) -> Pair<Map<String, Any?>?, String?>
     ): Map<String, Any?> {
         val requestedRunId = (params["run_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
@@ -380,8 +388,10 @@ class AndroidWorkflowEngine(
                 val merged = LinkedHashMap<String, Any?>(s.params).apply { putAll(paramOverrides) }
                 mapOf(
                     "step_index" to idx,
+                    "step_id" to s.stepId.ifBlank { "step_${idx + 1}" },
                     "action" to s.action,
                     "target_device" to (s.targetDevice ?: defaultTarget ?: "local"),
+                    "continue_on_error" to s.continueOnError,
                     "requires_approval" to isStepApprovalGated(s.action, merged)
                 )
             }
@@ -400,12 +410,37 @@ class AndroidWorkflowEngine(
         }
 
         val startedMs = clockMs()
+        val stepOutputs = LinkedHashMap<String, Any?>()
+        var lastClipText: String? = null
+        var succeededCount = 0
+        var failedCount = 0
+        for (pr in priorResults) {
+            if (pr["success"] == true) {
+                succeededCount++
+                val resData = pr["result"]
+                if (resData != null) {
+                    val pIdx = (pr["step_index"] as? Number)?.toInt()
+                    if (pIdx != null) {
+                        stepOutputs["step_${pIdx + 1}"] = resData
+                        wf.steps.getOrNull(pIdx)?.stepId?.takeIf { it.isNotBlank() }?.let { stepOutputs[it] = resData }
+                    }
+                    (pr["step_id"] as? String)?.takeIf { it.isNotBlank() }?.let { stepOutputs[it] = resData }
+                    if (resData is Map<*, *>) {
+                        val c = (resData["text"] as? String) ?: (resData["clipboard_text"] as? String)
+                        if (!c.isNullOrEmpty()) lastClipText = c
+                    }
+                }
+            } else if (pr["success"] == false) {
+                failedCount++
+            }
+        }
+
         saveRunLocked(
             runId = runId,
             workflowId = wf.workflowId,
             status = "RUNNING",
             totalSteps = wf.steps.size,
-            completedSteps = resumeFromIndex,
+            completedSteps = succeededCount,
             pausedStepIndex = -1,
             approvalRequestId = null,
             stepResults = priorResults,
@@ -413,7 +448,7 @@ class AndroidWorkflowEngine(
             errorMsg = null
         )
 
-        var lastClipText: String? = null
+        var lastErrorMsg: String? = null
         for (idx in resumeFromIndex until wf.steps.size) {
             if (cancelFlags.remove(runId) == true || isRunCancelledLocked(runId)) {
                 val cancelledMap = saveRunLocked(
@@ -421,7 +456,7 @@ class AndroidWorkflowEngine(
                     workflowId = wf.workflowId,
                     status = "CANCELLED",
                     totalSteps = wf.steps.size,
-                    completedSteps = idx,
+                    completedSteps = succeededCount,
                     pausedStepIndex = -1,
                     approvalRequestId = null,
                     stepResults = priorResults,
@@ -438,16 +473,71 @@ class AndroidWorkflowEngine(
             }
 
             val step = wf.steps[idx]
-            val mergedParams = LinkedHashMap<String, Any?>(step.params).apply {
+            val stepIdStr = step.stepId.ifBlank { "step_${idx + 1}" }
+            val rawMergedParams = LinkedHashMap<String, Any?>(step.params).apply {
                 putAll(paramOverrides)
                 if (remove("use_previous_clipboard") == true && !lastClipText.isNullOrEmpty() && !containsKey("text")) {
                     put("text", lastClipText)
                 }
             }
+            val (resolvedAny, templateErr) = resolveParamValue(rawMergedParams, stepOutputs, depth = 0)
+            if (templateErr != null) {
+                lastErrorMsg = templateErr
+                priorResults.add(
+                    mapOf(
+                        "step_index" to idx,
+                        "step_id" to stepIdStr,
+                        "action" to step.action,
+                        "success" to false,
+                        "status" to "INVALID_TEMPLATE_REF",
+                        "error" to templateErr
+                    )
+                )
+                failedCount++
+                if (step.continueOnError) {
+                    saveRunLocked(
+                        runId = runId,
+                        workflowId = wf.workflowId,
+                        status = "RUNNING",
+                        totalSteps = wf.steps.size,
+                        completedSteps = succeededCount,
+                        pausedStepIndex = -1,
+                        approvalRequestId = null,
+                        stepResults = priorResults,
+                        startedAtMs = startedMs,
+                        errorMsg = null
+                    )
+                    continue
+                }
+                val failedMap = saveRunLocked(
+                    runId = runId,
+                    workflowId = wf.workflowId,
+                    status = "FAILED",
+                    totalSteps = wf.steps.size,
+                    completedSteps = succeededCount,
+                    pausedStepIndex = idx,
+                    approvalRequestId = null,
+                    stepResults = priorResults,
+                    startedAtMs = startedMs,
+                    errorMsg = templateErr
+                )
+                return mapOf(
+                    "status" to "INVALID_TEMPLATE_REF",
+                    "success" to false,
+                    "error" to templateErr,
+                    "run_id" to runId,
+                    "workflow_id" to wf.workflowId,
+                    "failed_step_index" to idx,
+                    "failed_step_id" to stepIdStr,
+                    "run" to failedMap
+                )
+            }
+            @Suppress("UNCHECKED_CAST")
+            val mergedParams = (resolvedAny as? Map<String, Any?>) ?: rawMergedParams
             val effectiveTarget = step.targetDevice?.takeIf { it.isNotBlank() } ?: defaultTarget
 
             val pendingApprovalReqId = if (isStepApprovalGated(step.action, mergedParams)) {
-                approvalGate(idx, step.action, mergedParams, effectiveTarget)
+                approvalGate(wf.workflowId, idx, step.action, mergedParams, effectiveTarget)
             } else {
                 null
             }
@@ -457,7 +547,7 @@ class AndroidWorkflowEngine(
                     workflowId = wf.workflowId,
                     status = "PENDING_APPROVAL",
                     totalSteps = wf.steps.size,
-                    completedSteps = idx,
+                    completedSteps = succeededCount,
                     pausedStepIndex = idx,
                     approvalRequestId = pendingApprovalReqId,
                     stepResults = priorResults,
@@ -470,9 +560,12 @@ class AndroidWorkflowEngine(
                     "run_id" to runId,
                     "workflow_id" to wf.workflowId,
                     "paused_step_index" to idx,
+                    "paused_step_id" to stepIdStr,
                     "paused_action" to step.action,
+                    "request_id" to pendingApprovalReqId,
                     "approval_request_id" to pendingApprovalReqId,
-                    "completed_steps" to idx,
+                    "next_action" to "Ask the owner to approve request '$pendingApprovalReqId' in SNOW Web Dashboard or Android app, then retry this exact tool call with approval_id='$pendingApprovalReqId'. Do not auto-retry.",
+                    "completed_steps" to succeededCount,
                     "total_steps" to wf.steps.size,
                     "run" to pausedMap
                 )
@@ -482,20 +575,38 @@ class AndroidWorkflowEngine(
             val ok = errMsg == null && resMap != null && (resMap["status"] == "success" || resMap["success"] == true)
             if (!ok) {
                 val finalErr = errMsg ?: (resMap?.get("error")?.toString() ?: "Step '${step.action}' failed.")
+                lastErrorMsg = finalErr
                 priorResults.add(
                     mapOf(
                         "step_index" to idx,
+                        "step_id" to stepIdStr,
                         "action" to step.action,
                         "success" to false,
                         "error" to finalErr
                     )
                 )
+                failedCount++
+                if (step.continueOnError) {
+                    saveRunLocked(
+                        runId = runId,
+                        workflowId = wf.workflowId,
+                        status = "RUNNING",
+                        totalSteps = wf.steps.size,
+                        completedSteps = succeededCount,
+                        pausedStepIndex = -1,
+                        approvalRequestId = null,
+                        stepResults = priorResults,
+                        startedAtMs = startedMs,
+                        errorMsg = null
+                    )
+                    continue
+                }
                 val failedMap = saveRunLocked(
                     runId = runId,
                     workflowId = wf.workflowId,
                     status = "FAILED",
                     totalSteps = wf.steps.size,
-                    completedSteps = idx,
+                    completedSteps = succeededCount,
                     pausedStepIndex = idx,
                     approvalRequestId = null,
                     stepResults = priorResults,
@@ -509,10 +620,14 @@ class AndroidWorkflowEngine(
                     "run_id" to runId,
                     "workflow_id" to wf.workflowId,
                     "failed_step_index" to idx,
+                    "failed_step_id" to stepIdStr,
                     "run" to failedMap
                 )
             }
 
+            succeededCount++
+            stepOutputs[stepIdStr] = resMap
+            stepOutputs["step_${idx + 1}"] = resMap
             val maybeClip = (resMap?.get("text") as? String) ?: (resMap?.get("clipboard_text") as? String)
             if (!maybeClip.isNullOrEmpty()) {
                 lastClipText = maybeClip
@@ -520,6 +635,7 @@ class AndroidWorkflowEngine(
             priorResults.add(
                 mapOf(
                     "step_index" to idx,
+                    "step_id" to stepIdStr,
                     "action" to step.action,
                     "success" to true,
                     "result" to resMap
@@ -530,12 +646,64 @@ class AndroidWorkflowEngine(
                 workflowId = wf.workflowId,
                 status = "RUNNING",
                 totalSteps = wf.steps.size,
-                completedSteps = idx + 1,
+                completedSteps = succeededCount,
                 pausedStepIndex = -1,
                 approvalRequestId = null,
                 stepResults = priorResults,
                 startedAtMs = startedMs,
                 errorMsg = null
+            )
+        }
+
+        if (failedCount > 0 && succeededCount > 0) {
+            val partialMap = saveRunLocked(
+                runId = runId,
+                workflowId = wf.workflowId,
+                status = "PARTIAL",
+                totalSteps = wf.steps.size,
+                completedSteps = succeededCount,
+                pausedStepIndex = -1,
+                approvalRequestId = null,
+                stepResults = priorResults,
+                startedAtMs = startedMs,
+                errorMsg = "Workflow completed partially ($succeededCount succeeded, $failedCount failed)."
+            )
+            return mapOf(
+                "status" to "PARTIAL",
+                "success" to true,
+                "partial" to true,
+                "action" to "run",
+                "run_id" to runId,
+                "workflow_id" to wf.workflowId,
+                "completed_steps" to succeededCount,
+                "failed_steps" to failedCount,
+                "total_steps" to wf.steps.size,
+                "run" to partialMap,
+                "storage_mode" to "android_local"
+            )
+        }
+        if (failedCount > 0) {
+            val finalErr = lastErrorMsg ?: "All workflow steps failed."
+            val failedMap = saveRunLocked(
+                runId = runId,
+                workflowId = wf.workflowId,
+                status = "FAILED",
+                totalSteps = wf.steps.size,
+                completedSteps = 0,
+                pausedStepIndex = wf.steps.size - 1,
+                approvalRequestId = null,
+                stepResults = priorResults,
+                startedAtMs = startedMs,
+                errorMsg = finalErr
+            )
+            return mapOf(
+                "status" to "WORKFLOW_STEP_FAILED",
+                "success" to false,
+                "error" to finalErr,
+                "run_id" to runId,
+                "workflow_id" to wf.workflowId,
+                "failed_steps" to failedCount,
+                "run" to failedMap
             )
         }
 
@@ -564,6 +732,105 @@ class AndroidWorkflowEngine(
         )
     }
 
+    private fun resolveParamValue(
+        value: Any?,
+        stepOutputs: Map<String, Any?>,
+        depth: Int
+    ): Pair<Any?, String?> {
+        if (depth > MAX_TEMPLATE_DEPTH) {
+            return null to "Workflow parameter nesting exceeded maximum depth of $MAX_TEMPLATE_DEPTH."
+        }
+        return when (value) {
+            is String -> {
+                val fullMatch = FULL_TEMPLATE_REGEX.matchEntire(value)
+                if (fullMatch != null) {
+                    val expr = fullMatch.groupValues[1]
+                    val (ok, resolved) = resolveTemplatePath(expr, stepOutputs)
+                    if (!ok) {
+                        return null to "Unresolved workflow template reference '\${$expr}'."
+                    }
+                    return resolved to null
+                }
+                if (!value.contains("\${")) {
+                    return value to null
+                }
+                val sb = StringBuilder()
+                var cursor = 0
+                for (m in ANY_TEMPLATE_REGEX.findAll(value)) {
+                    sb.append(value, cursor, m.range.first)
+                    val inner = m.groupValues[1]
+                    if (!TEMPLATE_EXPR_REGEX.matches(inner)) {
+                        return null to "Invalid workflow template reference '\${$inner}'."
+                    }
+                    val (ok, resolved) = resolveTemplatePath(inner, stepOutputs)
+                    if (!ok) {
+                        return null to "Unresolved workflow template reference '\${$inner}'."
+                    }
+                    sb.append(resolved?.toString() ?: "")
+                    cursor = m.range.last + 1
+                }
+                sb.append(value, cursor, value.length)
+                sb.toString() to null
+            }
+            is Map<*, *> -> {
+                val out = LinkedHashMap<String, Any?>()
+                for ((k, v) in value) {
+                    val keyStr = k?.toString() ?: continue
+                    val (rv, err) = resolveParamValue(v, stepOutputs, depth + 1)
+                    if (err != null) return null to err
+                    out[keyStr] = rv
+                }
+                out to null
+            }
+            is List<*> -> {
+                val out = ArrayList<Any?>(value.size)
+                for (item in value) {
+                    val (rv, err) = resolveParamValue(item, stepOutputs, depth + 1)
+                    if (err != null) return null to err
+                    out.add(rv)
+                }
+                out to null
+            }
+            else -> value to null
+        }
+    }
+
+    private fun resolveTemplatePath(
+        expr: String,
+        stepOutputs: Map<String, Any?>
+    ): Pair<Boolean, Any?> {
+        val parts = expr.split('.')
+        if (parts.size !in 2..7) return false to null
+        val stepKey = parts[0]
+        if (!stepOutputs.containsKey(stepKey)) return false to null
+        var cur: Any? = stepOutputs[stepKey]
+        for (i in 1 until parts.size) {
+            val seg = parts[i]
+            cur = when (cur) {
+                is Map<*, *> -> {
+                    if (!cur.containsKey(seg)) return false to null
+                    cur[seg]
+                }
+                is List<*> -> {
+                    val idx = seg.toIntOrNull()
+                    if (idx == null || idx < 0 || idx >= cur.size) return false to null
+                    cur[idx]
+                }
+                is JSONObject -> {
+                    if (!cur.has(seg)) return false to null
+                    unwrapJson(cur.opt(seg))
+                }
+                is JSONArray -> {
+                    val idx = seg.toIntOrNull()
+                    if (idx == null || idx < 0 || idx >= cur.length()) return false to null
+                    unwrapJson(cur.opt(idx))
+                }
+                else -> return false to null
+            }
+        }
+        return true to cur
+    }
+
     private fun parseAndValidateSteps(rawSteps: Any?): Pair<List<WorkflowStepDef>?, Map<String, Any?>?> {
         val list = rawSteps as? List<*>
             ?: return null to mapOf("status" to "INVALID_PAYLOAD", "error" to "'steps' must be an array of $MIN_STEPS..$MAX_STEPS objects.")
@@ -574,9 +841,11 @@ class AndroidWorkflowEngine(
         for ((idx, item) in list.withIndex()) {
             val map = item as? Map<*, *>
                 ?: return null to mapOf("status" to "INVALID_PAYLOAD", "error" to "Step $idx must be an object.")
-            val act = ((map["action"] as? String) ?: (map["tool"] as? String))?.trim().orEmpty()
+            val act = ((map["action"] as? String)
+                ?: (map["tool"] as? String)
+                ?: (map["capability"] as? String))?.trim().orEmpty()
             if (act.isEmpty()) {
-                return null to mapOf("status" to "INVALID_PAYLOAD", "error" to "Step $idx is missing 'action'.")
+                return null to mapOf("status" to "INVALID_PAYLOAD", "error" to "Step $idx is missing 'action' (or 'capability').")
             }
             if (act.lowercase(Locale.ROOT) in RECURSIVE_ACTIONS) {
                 return null to mapOf(
@@ -584,8 +853,18 @@ class AndroidWorkflowEngine(
                     "error" to "Step $idx action '$act' cannot nest workflow execution."
                 )
             }
+            val rawStepId = (map["step_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "step_${idx + 1}"
+            if (!STEP_ID_REGEX.matches(rawStepId)) {
+                return null to mapOf(
+                    "status" to "INVALID_PAYLOAD",
+                    "error" to "Step $idx 'step_id' must match [a-zA-Z0-9_-]{1,64}."
+                )
+            }
+            val continueOnError = (map["continue_on_error"] as? Boolean) ?: false
             @Suppress("UNCHECKED_CAST")
-            val rawParams = (map["params"] as? Map<String, Any?>) ?: emptyMap()
+            val rawParams = (map["params"] as? Map<String, Any?>)
+                ?: (map["params_template"] as? Map<String, Any?>)
+                ?: emptyMap()
             val cleanParams = LinkedHashMap<String, Any?>()
             for ((k, v) in rawParams) {
                 if (k !in setOf("principal", "trust_tier", "execution_principal", "origin_device_id")) {
@@ -593,7 +872,15 @@ class AndroidWorkflowEngine(
                 }
             }
             val tgt = ((map["target_device"] as? String) ?: (map["device_id"] as? String))?.trim()?.takeIf { it.isNotEmpty() }
-            out.add(WorkflowStepDef(action = act, params = cleanParams, targetDevice = tgt))
+            out.add(
+                WorkflowStepDef(
+                    action = act,
+                    params = cleanParams,
+                    targetDevice = tgt,
+                    stepId = rawStepId,
+                    continueOnError = continueOnError
+                )
+            )
         }
         return out to null
     }
@@ -708,12 +995,24 @@ class AndroidWorkflowEngine(
             val steps = mutableListOf<WorkflowStepDef>()
             for (j in 0 until stepsArr.length()) {
                 val s = stepsArr.optJSONObject(j) ?: continue
-                val act = s.optString("action").trim()
+                val act = (s.optString("action").takeIf { it.isNotBlank() }
+                    ?: s.optString("tool").takeIf { it.isNotBlank() }
+                    ?: s.optString("capability")).trim()
                 if (act.isEmpty()) continue
                 val pObj = s.optJSONObject("params")
                 val pMap = if (pObj != null) jsonToMap(pObj) else emptyMap()
                 val tgt = s.optString("target_device", "").trim().takeIf { it.isNotEmpty() }
-                steps.add(WorkflowStepDef(action = act, params = pMap, targetDevice = tgt))
+                val stepId = s.optString("step_id", "").trim().takeIf { it.isNotEmpty() } ?: "step_${j + 1}"
+                val contOnErr = s.optBoolean("continue_on_error", false)
+                steps.add(
+                    WorkflowStepDef(
+                        action = act,
+                        params = pMap,
+                        targetDevice = tgt,
+                        stepId = stepId,
+                        continueOnError = contOnErr
+                    )
+                )
             }
             if (steps.isEmpty()) continue
             out.add(
@@ -733,12 +1032,14 @@ class AndroidWorkflowEngine(
 
     private fun workflowToJson(wf: WorkflowDef): JSONObject {
         val stepsArr = JSONArray()
-        for (s in wf.steps) {
+        for ((idx, s) in wf.steps.withIndex()) {
             stepsArr.put(
                 JSONObject()
+                    .put("step_id", s.stepId.ifBlank { "step_${idx + 1}" })
                     .put("action", s.action)
                     .put("params", mapToJson(s.params))
                     .put("target_device", s.targetDevice ?: JSONObject.NULL)
+                    .put("continue_on_error", s.continueOnError)
             )
         }
         return JSONObject()
@@ -755,8 +1056,14 @@ class AndroidWorkflowEngine(
         "workflow_id" to wf.workflowId,
         "name" to wf.name,
         "description" to wf.description,
-        "steps" to wf.steps.map { s ->
-            mapOf("action" to s.action, "params" to s.params, "target_device" to s.targetDevice)
+        "steps" to wf.steps.mapIndexed { idx, s ->
+            mapOf(
+                "step_id" to s.stepId.ifBlank { "step_${idx + 1}" },
+                "action" to s.action,
+                "params" to s.params,
+                "target_device" to s.targetDevice,
+                "continue_on_error" to s.continueOnError
+            )
         },
         "step_count" to wf.steps.size,
         "is_preset" to wf.isPreset,

@@ -472,8 +472,10 @@ class AndroidSmartFilesHandler(
             return mapOf("status" to "ZIP_LIMIT_EXCEEDED", "error" to "Archive exceeds maximum 250 MiB limit.")
         }
 
-        val destRoot = ensureParentDirs(root, destSegs)
-            ?: return mapOf("status" to "WRITE_FAILED", "error" to "Failed preparing destination directory.")
+        val existingDest = if (destSegs.isEmpty()) root else resolveNode(root, destSegs)
+        if (existingDest != null && !existingDest.isDirectory) {
+            return mapOf("status" to "WRITE_FAILED", "error" to "Destination '${destSegs.joinToString("/")}' is not a directory.")
+        }
 
         val tempDir = context.cacheDir?.takeIf { it.exists() || it.mkdirs() }
             ?: File(System.getProperty("java.io.tmpdir"))
@@ -497,12 +499,19 @@ class AndroidSmartFilesHandler(
                 }
             }
 
-            // 1. Inspect central directory for Unix symlink entries before extraction
-            detectZipSymlinkEntry(tempZip)?.let { symName ->
-                return mapOf(
-                    "status" to "SYMLINK_FORBIDDEN",
-                    "error" to "ZIP entry '$symName' is a symbolic link, which is blocked for security."
-                )
+            // 1. Inspect central directory for encrypted entries & Unix symlink entries BEFORE creating any SAF files
+            inspectZipCentralDirectory(tempZip)?.let { (errStatus, entryName) ->
+                return if (errStatus == "ENCRYPTED_ARCHIVE_UNSUPPORTED") {
+                    mapOf(
+                        "status" to "ENCRYPTED_ARCHIVE_UNSUPPORTED",
+                        "error" to "ZIP entry '$entryName' is encrypted; encrypted archives are unsupported."
+                    )
+                } else {
+                    mapOf(
+                        "status" to "SYMLINK_FORBIDDEN",
+                        "error" to "ZIP entry '$entryName' is a symbolic link, which is blocked for security."
+                    )
+                }
             }
 
             // 2. Validate every entry (Zip-Slip, 500-entry limit, declared sizes, target collision) BEFORE creating files
@@ -521,7 +530,7 @@ class AndroidSmartFilesHandler(
                             "error" to "Blocked unsafe ZIP entry path '${entry.name}'."
                         )
                     if (!entry.isDirectory) {
-                        val existing = resolveNode(destRoot, entrySegs)
+                        val existing = if (existingDest != null) resolveNode(existingDest, entrySegs) else null
                         if (existing != null) {
                             return mapOf(
                                 "status" to "FILE_EXISTS",
@@ -540,7 +549,9 @@ class AndroidSmartFilesHandler(
                 }
             }
 
-            // 3. Extract files with streaming 250 MiB uncompressed guard and cleanup on abort
+            // 3. Create destination root and extract files with streaming 250 MiB uncompressed guard and cleanup on abort
+            val destRoot = ensureParentDirs(root, destSegs)
+                ?: return mapOf("status" to "WRITE_FAILED", "error" to "Failed preparing destination directory.")
             val createdNodes = mutableListOf<AndroidFileHandler.SafNode>()
             val extractedPaths = mutableListOf<String>()
             var totalUncompressed = 0L
@@ -630,6 +641,11 @@ class AndroidSmartFilesHandler(
     }
 
     private fun detectZipSymlinkEntry(zipFile: File): String? {
+        val hit = inspectZipCentralDirectory(zipFile) ?: return null
+        return if (hit.first == "SYMLINK_FORBIDDEN") hit.second else null
+    }
+
+    private fun inspectZipCentralDirectory(zipFile: File): Pair<String, String>? {
         val len = zipFile.length()
         if (len < 22L) return null
         return try {
@@ -668,6 +684,7 @@ class AndroidSmartFilesHandler(
                     if (cd.getInt(0) != 0x02014B50) break
                     val versionMadeBy = cd.getShort(4).toInt() and 0xFFFF
                     val hostOs = (versionMadeBy ushr 8) and 0xFF
+                    val gpFlags = cd.getShort(8).toInt() and 0xFFFF
                     val nameLen = cd.getShort(28).toInt() and 0xFFFF
                     val extraLen = cd.getShort(30).toInt() and 0xFFFF
                     val commentLen = cd.getShort(32).toInt() and 0xFFFF
@@ -679,9 +696,13 @@ class AndroidSmartFilesHandler(
                     if (nameLen > nameBytes.size) raf.skipBytes(nameLen - nameBytes.size)
                     if (extraLen + commentLen > 0) raf.skipBytes(extraLen + commentLen)
 
+                    val entryName = String(nameBytes, Charsets.UTF_8)
+                    if ((gpFlags and 0x1) != 0) {
+                        return@use "ENCRYPTED_ARCHIVE_UNSUPPORTED" to entryName
+                    }
                     val isUnix = hostOs == 3 || hostOs == 19
                     if (isUnix && (unixMode and 0xF000) == 0xA000) {
-                        return@use String(nameBytes, Charsets.UTF_8)
+                        return@use "SYMLINK_FORBIDDEN" to entryName
                     }
                 }
                 null

@@ -81,6 +81,7 @@ class WindowsScreenStreamManager:
         on_frame_ready: Optional[Callable[[dict[str, Any], bytes], Awaitable[None]]] = None,
         on_state_change: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
         raw_frame_provider: Optional[Callable[[], Optional[tuple[bytes, int, int]]]] = None,
+        has_relay_targets_checker: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.sender_device_id = sender_device_id
         self.sender_name = sender_name
@@ -90,6 +91,7 @@ class WindowsScreenStreamManager:
         self.on_frame_ready = on_frame_ready
         self.on_state_change = on_state_change
         self.raw_frame_provider = raw_frame_provider
+        self.has_relay_targets_checker = has_relay_targets_checker
 
         self.state: str = "IDLE"
         self.session_id: Optional[str] = None
@@ -583,7 +585,15 @@ class WindowsScreenStreamManager:
             return None
 
         relay_jpeg_bytes: Optional[bytes] = None
-        if len(jpeg_bytes) <= RELAY_MAX_SCREEN_FRAME_BYTES and max(width, height) <= RELAY_MAX_LONG_EDGE:
+        needs_relay_encode = True
+        if self.has_relay_targets_checker is not None:
+            try:
+                needs_relay_encode = bool(self.has_relay_targets_checker())
+            except Exception:
+                needs_relay_encode = True
+        if not needs_relay_encode:
+            relay_jpeg_bytes = b""
+        elif len(jpeg_bytes) <= RELAY_MAX_SCREEN_FRAME_BYTES and max(width, height) <= RELAY_MAX_LONG_EDGE:
             relay_jpeg_bytes = jpeg_bytes
         else:
             relay_jpeg_bytes = await asyncio.to_thread(

@@ -63,7 +63,7 @@ CLIPBOARD_BUFFER_CAPABILITIES: dict[str, CapabilityMetadata] = {
         destructive_hint=False,
         requires_approval=False,
         os_classification="cross_platform",
-        description="List the 15 most recent items in the SNOW shared clipboard ring buffer.",
+        description="List metadata of up to 15 most recent items in the SNOW shared clipboard ring buffer (fast unfiltered snapshot; use snow_clipboard_search to filter by query/type, pin/unpin, or broadcast).",
     ),
     "snow_clipboard_buffer_add": CapabilityMetadata(
         name="snow_clipboard_buffer_add",
@@ -474,7 +474,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=False,
         os_classification="cross_platform",
-        description="Safely share a validated HTTP/HTTPS URL or text note with the target device.",
+        description="Safely share a validated HTTP/HTTPS URL or plain text note with Windows or Android (prefer this for text notes or notification-tap link sharing; use snow_web_open to open a URL directly in a browser).",
     ),
     CapabilityMetadata(
         name="snow_activity_history",
@@ -524,7 +524,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=True,
         os_classification="cross_platform",
-        description="Execute an authorized declarative multi-step workflow with bounded step execution and approval checks.",
+        description="Execute a built-in declarative workflow preset synchronously in one shot (use snow_workflow_manage for custom workflows, dry-run, status/cancel, or checkpointed resume).",
     ),
     CapabilityMetadata(
         name="snow_clipboard_buffer_list",
@@ -534,7 +534,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=False,
         os_classification="cross_platform",
-        description="List the 15 most recent items in the SNOW shared clipboard ring buffer.",
+        description="List metadata of up to 15 most recent items in the SNOW shared clipboard ring buffer (fast unfiltered snapshot; use snow_clipboard_search to filter by query/type, pin/unpin, or broadcast).",
     ),
     CapabilityMetadata(
         name="snow_clipboard_buffer_add",
@@ -627,7 +627,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=False,
         os_classification="cross_platform",
-        description="Safely open an HTTP/HTTPS URL in the browser on Windows or connected Android device.",
+        description="Safely open a validated HTTP/HTTPS URL directly in the browser on Windows or connected Android device (prefer this to open web pages; use snow_share_link for plain text notes).",
     ),
     CapabilityMetadata(
         name="snow_windows_list_windows",
@@ -826,7 +826,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=False,
         os_classification="android",
-        description="Open a validated http:// or https:// URL directly on the connected Android phone (blocks dangerous schemes).",
+        description="Validate and open an http:// or https:// URL directly on the connected Android phone (Android-specific shorthand; prefer snow_web_open for cross-platform URL opening; blocks file://, intent://, and javascript: schemes).",
     ),
     CapabilityMetadata(
         name="snow_windows_power_action",
@@ -859,7 +859,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=False,
         os_classification="cross_platform",
-        description="Create, list, update, delete, dry-run, execute with SQLite checkpoints, inspect, or cancel multi-step SNOW workflows.",
+        description="Create, list, update, delete, dry-run, execute with SQLite checkpoints, inspect, or cancel custom and preset SNOW workflows (use snow_workflow_run for quick one-shot preset execution).",
     ),
     CapabilityMetadata(
         name="snow_smart_files",
@@ -879,7 +879,7 @@ _INITIAL_CAPABILITIES: list[CapabilityMetadata] = [
         destructive_hint=False,
         requires_approval=False,
         os_classification="cross_platform",
-        description="Search the shared clipboard ring buffer, pin/unpin entries, or perform an owner-approved echo-suppressed mesh clipboard broadcast.",
+        description="Search the shared clipboard ring buffer by query/type/pinned filter, pin/unpin entries, or run an owner-approved mesh clipboard broadcast (use snow_clipboard_buffer_list for an unfiltered recent-15 snapshot).",
     ),
     # -------------------------------------------------------------------------
     # V7.1.0 Standalone Android Notification & Device Controls Parity (69..70)

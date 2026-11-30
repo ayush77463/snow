@@ -236,19 +236,13 @@ class TestStage5CWssCapabilityParity(unittest.IsolatedAsyncioTestCase):
             frame = self.peer_ws.last_json()
             self.assertEqual(frame["error"]["code"], ErrorCode.UNAUTHORIZED)
 
-        # Peer is denied media_control & share_link by default (not in DEFAULT_PAIRED_CAPABILITIES)
+        # desktop_exec remains strictly denied by default for paired peers
         await self.server._handle_request(
-            self.peer_client, SnowMessage.create_request("media_control", {"action": "play_pause"})
+            self.peer_client, SnowMessage.create_request("desktop_exec", {"command": "echo hi"})
         )
         self.assertEqual(self.peer_ws.last_json()["error"]["code"], ErrorCode.UNAUTHORIZED)
 
-        await self.server._handle_request(
-            self.peer_client, SnowMessage.create_request("share_link", {"url": "https://example.com"})
-        )
-        self.assertEqual(self.peer_ws.last_json()["error"]["code"], ErrorCode.UNAUTHORIZED)
-
-        # Explicitly grant peer device media_control & share_link -> succeeds
-        self.policy.device_overrides[self.peer_id] = {"media_control", "share_link"}
+        # media_control & share_link are allowed by default for paired peers (in DEFAULT_PAIRED_CAPABILITIES)
         await self.server._handle_request(
             self.peer_client, SnowMessage.create_request("media_control", {"action": "volume_set", "value": 60})
         )
@@ -263,6 +257,19 @@ class TestStage5CWssCapabilityParity(unittest.IsolatedAsyncioTestCase):
             mock_open.assert_called_once_with("https://example.org/docs")
             res_share = self.peer_ws.last_json()
             self.assertEqual(res_share["payload"]["status"], "success")
+
+        # Explicitly revoking media_control & share_link denies the peer cleanly
+        self.policy.revoke_capability(self.peer_id, "media_control")
+        self.policy.revoke_capability(self.peer_id, "share_link")
+        await self.server._handle_request(
+            self.peer_client, SnowMessage.create_request("media_control", {"action": "play_pause"})
+        )
+        self.assertEqual(self.peer_ws.last_json()["error"]["code"], ErrorCode.UNAUTHORIZED)
+
+        await self.server._handle_request(
+            self.peer_client, SnowMessage.create_request("share_link", {"url": "https://example.com"})
+        )
+        self.assertEqual(self.peer_ws.last_json()["error"]["code"], ErrorCode.UNAUTHORIZED)
 
     async def test_pause_mode_blocks_peer_allows_owner(self) -> None:
         self.core_server.is_paused = True

@@ -411,11 +411,12 @@ class CapabilityEngine:
                         "Approval required for '%s' [request_id=%s, risk=%s]",
                         action, app_req.request_id, risk_level
                     )
+                    req_dict = app_req.to_dict()
                     return CapabilityResponse(
                         success=False,
                         status="APPROVAL_REQUIRED",
-                        data=app_req.to_dict(),
-                        error="Action requires human owner approval.",
+                        data=req_dict,
+                        error=req_dict.get("next_action") or "Action requires human owner approval.",
                     )
 
         # 6. Route to capability implementations
@@ -2488,7 +2489,7 @@ class CapabilityEngine:
             params=params,
             ctx=ctx,
         )
-        is_ok = bool(res.get("success", False)) or res.get("status") in ("DRY_RUN",)
+        is_ok = bool(res.get("success", False)) or res.get("status") in ("DRY_RUN", "PARTIAL")
         status = str(res.get("status") or ("SUCCESS" if is_ok else "ERROR"))
         return CapabilityResponse(
             success=is_ok,
@@ -2542,6 +2543,7 @@ class CapabilityEngine:
                 target_filter = str(params.get("device_id") or "").strip()
                 include_peers = bool(params.get("include_peers", True)) and target_filter.lower() not in ("windows", "pc", local_id.lower())
                 reg = self.node_registry or (getattr(self.session_router, "node_registry", None) if self.session_router else None)
+                peer_nodes = []
                 if include_peers and reg and self.session_router and hasattr(reg, "list_nodes"):
                     for node in reg.list_nodes(filter_connected=True):
                         if node.device_id == local_id:
@@ -2554,39 +2556,51 @@ class CapabilityEngine:
                         if rel != "member":
                             continue
                         searched_devices.append(node.device_id)
-                        try:
-                            p_resp = await self.session_router.route_request(
-                                action="android_file_search",
-                                target=node.device_id,
-                                data={"query": query, "limit": limit},
-                                ctx=ctx,
-                                timeout=5.0,
-                            )
-                            p_ok = bool(p_resp.get("success", False))
-                            p_data = p_resp.get("data") if isinstance(p_resp.get("data"), dict) else {}
-                            found_list = p_data.get("matches") or p_data.get("files") or []
-                            for fm in found_list:
-                                if isinstance(fm, dict):
-                                    peer_matches.append({**fm, "device_id": node.device_id, "platform": "android"})
-                            peer_results.append(
-                                {
-                                    "device_id": node.device_id,
-                                    "success": p_ok,
-                                    "status": p_resp.get("status", "SUCCESS" if p_ok else "ERROR"),
-                                    "match_count": len(found_list),
-                                    "error": p_resp.get("error"),
-                                }
-                            )
-                        except Exception as peer_exc:
+                        peer_nodes.append(node)
+
+                if peer_nodes:
+                    async def _search_peer(node_id: str) -> dict[str, Any]:
+                        return await self.session_router.route_request(
+                            action="android_file_search",
+                            target=node_id,
+                            data={"query": query, "limit": limit},
+                            ctx=ctx,
+                            timeout=5.0,
+                        )
+
+                    raw_peer_resps = await asyncio.gather(
+                        *(_search_peer(n.device_id) for n in peer_nodes),
+                        return_exceptions=True,
+                    )
+                    for node, p_resp in zip(peer_nodes, raw_peer_resps):
+                        if isinstance(p_resp, asyncio.CancelledError):
+                            raise p_resp
+                        if isinstance(p_resp, BaseException):
                             peer_results.append(
                                 {
                                     "device_id": node.device_id,
                                     "success": False,
                                     "status": "PEER_SEARCH_FAILED",
                                     "match_count": 0,
-                                    "error": str(peer_exc),
+                                    "error": str(p_resp),
                                 }
                             )
+                            continue
+                        p_ok = bool(p_resp.get("success", False))
+                        p_data = p_resp.get("data") if isinstance(p_resp.get("data"), dict) else {}
+                        found_list = p_data.get("matches") or p_data.get("files") or []
+                        for fm in found_list:
+                            if isinstance(fm, dict):
+                                peer_matches.append({**fm, "device_id": node.device_id, "platform": "android"})
+                        peer_results.append(
+                            {
+                                "device_id": node.device_id,
+                                "success": p_ok,
+                                "status": p_resp.get("status", "SUCCESS" if p_ok else "ERROR"),
+                                "match_count": len(found_list),
+                                "error": p_resp.get("error"),
+                            }
+                        )
 
                 combined = win_matches + peer_matches
                 return CapabilityResponse(
@@ -2855,32 +2869,46 @@ class CapabilityEngine:
             sent_peers: list[str] = []
             peer_errors: dict[str, str] = {}
             reg = self.node_registry or (getattr(self.session_router, "node_registry", None) if self.session_router else None)
+            peer_targets: list[tuple[Any, str]] = []
             if reg and self.session_router and hasattr(reg, "list_nodes"):
                 for node in reg.list_nodes(filter_connected=True):
                     if node.device_id in (local_id, origin_id):
                         continue
                     plat = str(getattr(node, "platform", "android") or "android").lower()
                     peer_action = "desktop_clipboard_set" if plat == "windows" else "clipboard_push"
-                    try:
-                        r_res = await self.session_router.route_request(
-                            action=peer_action,
-                            target=node.device_id,
-                            data={
-                                "type": "text",
-                                "text": text_val,
-                                "content": text_val,
-                                "origin_device_id": origin_id,
-                                "event_id": item_meta.get("event_id") or item_meta.get("item_id", ""),
-                            },
-                            ctx=ctx,
-                            timeout=5.0,
-                        )
-                        if r_res.get("success"):
-                            sent_peers.append(node.device_id)
-                        else:
-                            peer_errors[node.device_id] = str(r_res.get("error") or r_res.get("status") or "ERROR")
-                    except Exception as r_exc:
-                        peer_errors[node.device_id] = str(r_exc)
+                    peer_targets.append((node, peer_action))
+
+            if peer_targets:
+                base_payload = {
+                    "type": "text",
+                    "text": text_val,
+                    "content": text_val,
+                    "origin_device_id": origin_id,
+                    "event_id": item_meta.get("event_id") or item_meta.get("item_id", ""),
+                }
+
+                async def _broadcast_peer(node_id: str, action_name: str) -> dict[str, Any]:
+                    return await self.session_router.route_request(
+                        action=action_name,
+                        target=node_id,
+                        data=dict(base_payload),
+                        ctx=ctx,
+                        timeout=5.0,
+                    )
+
+                raw_broadcasts = await asyncio.gather(
+                    *(_broadcast_peer(n.device_id, act) for n, act in peer_targets),
+                    return_exceptions=True,
+                )
+                for (node, _), r_res in zip(peer_targets, raw_broadcasts):
+                    if isinstance(r_res, asyncio.CancelledError):
+                        raise r_res
+                    if isinstance(r_res, BaseException):
+                        peer_errors[node.device_id] = str(r_res)
+                    elif r_res.get("success"):
+                        sent_peers.append(node.device_id)
+                    else:
+                        peer_errors[node.device_id] = str(r_res.get("error") or r_res.get("status") or "ERROR")
 
             return CapabilityResponse(
                 success=True,

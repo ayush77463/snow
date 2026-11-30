@@ -339,10 +339,74 @@ _DISALLOWED_CUSTOM_STEP_CAPABILITIES = frozenset({
     "snow_workflow_manage",
 })
 _WORKFLOW_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$")
+_TEMPLATE_SEGMENT_BODY = r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+){1,6}"
+_TEMPLATE_EXACT_RE = re.compile(rf"^\$\{{({_TEMPLATE_SEGMENT_BODY})\}}$")
+_TEMPLATE_INLINE_RE = re.compile(rf"\$\{{({_TEMPLATE_SEGMENT_BODY})\}}")
+_TEMPLATE_ANY_RE = re.compile(r"\$\{([^}]*)\}")
+_TEMPLATE_VALID_PATH_RE = re.compile(rf"^{_TEMPLATE_SEGMENT_BODY}$")
+_MAX_TEMPLATE_DEPTH = 6
+
+
+class TemplateRefError(ValueError):
+    """Raised when a workflow parameter contains an invalid or missing template reference."""
+
+
+def _lookup_template_path(ref_path: str, step_outputs: dict[str, Any]) -> Any:
+    """Resolve a dotted step output reference without any code or attribute evaluation."""
+    parts = ref_path.split(".")
+    step_key = parts[0]
+    if not isinstance(step_outputs, dict) or step_key not in step_outputs:
+        raise TemplateRefError(f"Referenced workflow step '{step_key}' has no completed output.")
+    cur: Any = step_outputs[step_key]
+    for seg in parts[1:]:
+        if isinstance(cur, dict):
+            if seg not in cur:
+                raise TemplateRefError(f"Missing field '{seg}' in template reference '{ref_path}'.")
+            cur = cur[seg]
+        elif isinstance(cur, (list, tuple)):
+            if not seg.isdigit():
+                raise TemplateRefError(f"List index '{seg}' must be non-negative integer in '{ref_path}'.")
+            idx_num = int(seg)
+            if idx_num < 0 or idx_num >= len(cur):
+                raise TemplateRefError(f"Index {idx_num} out of range in template reference '{ref_path}'.")
+            cur = cur[idx_num]
+        else:
+            raise TemplateRefError(f"Cannot traverse field '{seg}' on non-container in '{ref_path}'.")
+    return cur
+
+
+def _resolve_step_templates(obj: Any, step_outputs: dict[str, Any], _depth: int = 0) -> Any:
+    """Safely resolve `${step_id.field.subfield}` templates (zero eval, bounded depth)."""
+    if _depth > _MAX_TEMPLATE_DEPTH:
+        raise TemplateRefError(f"Template recursion depth exceeded maximum ({_MAX_TEMPLATE_DEPTH}).")
+    if isinstance(obj, str):
+        exact = _TEMPLATE_EXACT_RE.match(obj)
+        if exact:
+            return _lookup_template_path(exact.group(1), step_outputs)
+        if "${" in obj:
+            for m in _TEMPLATE_ANY_RE.finditer(obj):
+                if not _TEMPLATE_VALID_PATH_RE.match(m.group(1)):
+                    raise TemplateRefError(f"Malformed template reference '${{{m.group(1)}}}' in '{obj}'.")
+            if "${" in _TEMPLATE_ANY_RE.sub("", obj):
+                raise TemplateRefError(f"Unclosed template reference in '{obj}'.")
+            return _TEMPLATE_INLINE_RE.sub(
+                lambda m: str(_lookup_template_path(m.group(1), step_outputs)),
+                obj,
+            )
+        return obj
+    if isinstance(obj, dict):
+        return {k: _resolve_step_templates(v, step_outputs, _depth + 1) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_resolve_step_templates(item, step_outputs, _depth + 1) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_resolve_step_templates(item, step_outputs, _depth + 1) for item in obj)
+    return obj
 
 
 class WorkflowOrchestrator:
     """Declarative workflow execution engine delegating all actions to CapabilityEngine."""
+
+    _resolve_step_templates = staticmethod(_resolve_step_templates)
 
     def __init__(self, capability_engine: Any) -> None:
         self.capability_engine = capability_engine
@@ -468,12 +532,13 @@ class WorkflowOrchestrator:
                 if approval_engine.is_catastrophic(norm_cap, clean_params):
                     raise ValueError(f"Step {idx} ('{norm_cap}') contains permanently blocked catastrophic parameters.")
 
-            step_id = str(raw.get("step_id") or f"step_{idx + 1}").strip()
+            step_id = str(raw.get("step_id") or f"step_{idx + 1}").strip() or f"step_{idx + 1}"
             step_name = str(raw.get("name") or raw_cap).strip()
             step_desc = str(raw.get("description") or "").strip()
             target_dev = raw.get("target_device")
             if target_dev is not None:
                 target_dev = str(target_dev).strip() or None
+            continue_on_error = bool(raw.get("continue_on_error", False))
             normalized.append(
                 {
                     "step_id": step_id,
@@ -482,6 +547,7 @@ class WorkflowOrchestrator:
                     "description": step_desc,
                     "params": clean_params,
                     "target_device": target_dev,
+                    "continue_on_error": continue_on_error,
                 }
             )
         return normalized
@@ -656,6 +722,7 @@ class WorkflowOrchestrator:
                         "description": s.description,
                         "params": dict(s.params_template),
                         "target_device": s.target_device,
+                        "continue_on_error": False,
                     }
                     for s in preset.steps
                 ]
@@ -710,6 +777,10 @@ class WorkflowOrchestrator:
 
             start_idx = 0
             step_results: list[dict[str, Any]] = []
+            final_output: dict[str, Any] = {}
+            step_outputs: dict[str, Any] = {}
+            succeeded_count = 0
+            failed_count = 0
             if resumed_row:
                 if resumed_row.get("status") != "PENDING_APPROVAL":
                     return {
@@ -722,13 +793,31 @@ class WorkflowOrchestrator:
                     prior.pop()
                 step_results = prior
                 start_idx = max(0, len(step_results))
+                prior_out = resumed_row.get("final_output")
+                if isinstance(prior_out, dict):
+                    for k, v in prior_out.items():
+                        if k != "approval_request":
+                            final_output[k] = v
+                            step_outputs[k] = v
+                for sr in step_results:
+                    st_sr = sr.get("status")
+                    if st_sr == "SUCCESS":
+                        succeeded_count += 1
+                        sr_data = sr.get("data")
+                        if sr_data is not None:
+                            if sr.get("step_id"):
+                                step_outputs[str(sr["step_id"])] = sr_data
+                            if sr.get("order"):
+                                step_outputs[f"step_{sr['order']}"] = sr_data
+                    elif st_sr == "FAILED":
+                        failed_count += 1
                 if db and hasattr(db, "update_workflow_run"):
                     db.update_workflow_run(
                         run_id=run_id,
                         status="RUNNING",
                         current_step_index=start_idx,
                         step_results=step_results,
-                        final_output={},
+                        final_output=final_output,
                     )
             elif db and hasattr(db, "create_workflow_run"):
                 db.create_workflow_run(
@@ -743,7 +832,6 @@ class WorkflowOrchestrator:
             self._cancel_flags[run_id] = False
             caller_approval_id = p.get("approval_id")
             override_params = p.get("params") if isinstance(p.get("params"), dict) else {}
-            final_output: dict[str, Any] = {}
             overall_status = "COMPLETED"
             overall_error: Optional[str] = None
             pending_approval_payload: Optional[dict[str, Any]] = None
@@ -781,6 +869,47 @@ class WorkflowOrchestrator:
                         if actual_android:
                             target_dev = actual_android
                             step_params["device_id"] = actual_android
+
+                    try:
+                        step_params = _resolve_step_templates(step_params, step_outputs)
+                    except TemplateRefError as tref_err:
+                        failed_count += 1
+                        err_msg = f"INVALID_TEMPLATE_REF: {tref_err}"
+                        step_results.append(
+                            {
+                                "step_id": step["step_id"],
+                                "order": idx + 1,
+                                "capability": step["capability"],
+                                "name": step["name"],
+                                "status": "FAILED",
+                                "error_code": "INVALID_TEMPLATE_REF",
+                                "duration_seconds": 0.0,
+                                "error": err_msg,
+                            }
+                        )
+                        overall_error = f"Step '{step['name']}' template resolution failed: {err_msg}"
+                        if step.get("continue_on_error"):
+                            if db and hasattr(db, "update_workflow_run"):
+                                db.update_workflow_run(
+                                    run_id=run_id,
+                                    status="RUNNING",
+                                    current_step_index=idx + 1,
+                                    step_results=step_results,
+                                    final_output=final_output,
+                                )
+                            continue
+                        overall_status = "INVALID_TEMPLATE_REF"
+                        if db and hasattr(db, "update_workflow_run"):
+                            db.update_workflow_run(
+                                run_id=run_id,
+                                status="FAILED",
+                                current_step_index=idx + 1,
+                                step_results=step_results,
+                                final_output=final_output,
+                                error=overall_error,
+                                finished_timestamp=current_utc_timestamp(),
+                            )
+                        break
 
                     req = CapabilityRequest(
                         action=step["capability"],
@@ -822,6 +951,8 @@ class WorkflowOrchestrator:
                         break
 
                     if not resp.success:
+                        failed_count += 1
+                        err_msg = resp.error or f"Capability '{step['capability']}' failed ({resp.status})."
                         step_results.append(
                             {
                                 "step_id": step["step_id"],
@@ -830,11 +961,21 @@ class WorkflowOrchestrator:
                                 "name": step["name"],
                                 "status": "FAILED",
                                 "duration_seconds": dur,
-                                "error": resp.error or f"Capability '{step['capability']}' failed ({resp.status}).",
+                                "error": err_msg,
                             }
                         )
-                        overall_status = "FAILED"
                         overall_error = f"Step '{step['name']}' failed: {resp.error or resp.status}"
+                        if step.get("continue_on_error"):
+                            if db and hasattr(db, "update_workflow_run"):
+                                db.update_workflow_run(
+                                    run_id=run_id,
+                                    status="RUNNING",
+                                    current_step_index=idx + 1,
+                                    step_results=step_results,
+                                    final_output=final_output,
+                                )
+                            continue
+                        overall_status = "FAILED"
                         if db and hasattr(db, "update_workflow_run"):
                             db.update_workflow_run(
                                 run_id=run_id,
@@ -847,8 +988,11 @@ class WorkflowOrchestrator:
                             )
                         break
 
+                    succeeded_count += 1
                     clean_step_data = redact_sensitive_data(resp.data if isinstance(resp.data, dict) else {"result": resp.data})
                     final_output[step["step_id"]] = clean_step_data
+                    step_outputs[step["step_id"]] = clean_step_data
+                    step_outputs[f"step_{idx + 1}"] = clean_step_data
                     step_results.append(
                         {
                             "step_id": step["step_id"],
@@ -869,6 +1013,13 @@ class WorkflowOrchestrator:
                             final_output=final_output,
                         )
 
+                if overall_status == "COMPLETED" and failed_count > 0:
+                    if succeeded_count > 0:
+                        overall_status = "PARTIAL"
+                    else:
+                        overall_status = "FAILED"
+                        overall_error = overall_error or "All workflow steps failed."
+
                 if overall_status == "COMPLETED":
                     if db and hasattr(db, "update_workflow_run"):
                         db.update_workflow_run(
@@ -877,6 +1028,28 @@ class WorkflowOrchestrator:
                             current_step_index=len(raw_step_list),
                             step_results=step_results,
                             final_output=final_output,
+                            finished_timestamp=current_utc_timestamp(),
+                        )
+                elif overall_status == "PARTIAL":
+                    if db and hasattr(db, "update_workflow_run"):
+                        db.update_workflow_run(
+                            run_id=run_id,
+                            status="PARTIAL",
+                            current_step_index=len(step_results),
+                            step_results=step_results,
+                            final_output=final_output,
+                            error=overall_error,
+                            finished_timestamp=current_utc_timestamp(),
+                        )
+                elif overall_status == "FAILED":
+                    if db and hasattr(db, "update_workflow_run"):
+                        db.update_workflow_run(
+                            run_id=run_id,
+                            status="FAILED",
+                            current_step_index=len(step_results),
+                            step_results=step_results,
+                            final_output=final_output,
+                            error=overall_error,
                             finished_timestamp=current_utc_timestamp(),
                         )
                 elif overall_status == "CANCELLED":
@@ -894,7 +1067,7 @@ class WorkflowOrchestrator:
                 self._cancel_flags.pop(run_id, None)
 
             out: dict[str, Any] = {
-                "success": overall_status == "COMPLETED",
+                "success": overall_status in ("COMPLETED", "PARTIAL"),
                 "status": overall_status,
                 "action": "run",
                 "run_id": run_id,
@@ -910,6 +1083,8 @@ class WorkflowOrchestrator:
                 out["approval_request"] = pending_approval_payload
                 if pending_approval_payload.get("request_id"):
                     out["approval_request_id"] = pending_approval_payload["request_id"]
+                if pending_approval_payload.get("next_action"):
+                    out["next_action"] = pending_approval_payload["next_action"]
             return out
 
         return {

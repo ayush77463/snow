@@ -75,6 +75,7 @@ open class FileTransferClient(
         const val TAG = "FileTransferClient"
         const val CHUNK_SIZE = 64 * 1024 // 64 KiB bounded streaming chunks
         const val DEFAULT_MAX_RELAY_TRANSFER_BYTES = 100L * 1024L * 1024L // 100 MiB relay cap
+        const val MAX_SCREEN_FRAME_BYTES = 1_572_864 // 1.5 MiB local 1080p frame cap
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -643,34 +644,52 @@ open class FileTransferClient(
         fileName: String,
         fileSize: Long,
         onProgress: ((TransferProgress) -> Unit)? = null
+    ): TransferResult = uploadUriStream(
+        serverHost = serverHost,
+        transferPort = transferPort,
+        fileName = fileName,
+        fileSize = fileSize,
+        streamOpener = { context.contentResolver.openInputStream(uri) },
+        onProgress = onProgress
+    )
+
+    internal suspend fun uploadUriStream(
+        serverHost: String,
+        transferPort: Int,
+        fileName: String,
+        fileSize: Long,
+        streamOpener: () -> InputStream?,
+        onProgress: ((TransferProgress) -> Unit)? = null
     ): TransferResult = withContext(Dispatchers.IO) {
-        val (initialRoute, initialBadge) = resolveSocketRouteAndBadge(serverHost)
+        var activeHost = serverHost
+        var activePort = transferPort
+        val (initialRoute, initialBadge) = resolveSocketRouteAndBadge(activeHost)
         checkRelayQuotaPreflight(initialRoute, fileSize)?.let { quotaMsg ->
             return@withContext TransferResult.Error(null, quotaMsg, 413)
         }
-        val sha256 = context.contentResolver.openInputStream(uri)?.use { computeSha256(it) }
+        val sha256 = streamOpener()?.use { computeSha256(it) }
             ?: return@withContext TransferResult.Error(null, "Unable to read URI stream for digest.")
 
         // Duplicate check
-        val dupResult = checkDuplicate(serverHost, transferPort, fileName, sha256)
+        val dupResult = checkDuplicate(activeHost, activePort, fileName, sha256)
         if (dupResult.alreadyExists) {
             return@withContext TransferResult.Duplicate(fileName, sha256)
         }
 
         // Init transfer
-        val init = initTransfer(serverHost, transferPort, fileName, fileSize, sha256, "UPLOAD")
+        val init = initTransfer(activeHost, activePort, fileName, fileSize, sha256, "UPLOAD")
             ?: return@withContext TransferResult.Error(null, "Failed to initialize upload session.")
         val transferId = init.first
         var resumeOffset = init.second
 
         activeTransferIds.add(transferId)
         cancelledIds.remove(transferId)
-        onTransferSessionStarted?.invoke(transferId, fileName, "UPLOAD", serverHost)
+        onTransferSessionStarted?.invoke(transferId, fileName, "UPLOAD", activeHost)
 
-        val peerKey = targetDeviceIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: serverHost
-        transportOrchestrator?.pinTransfer(transferId, peerKey, initialRoute, serverHost, transferPort)
-        val baseUrl = getBaseUrl(serverHost, transferPort)
-        val uploadUrl = "$baseUrl/api/v1/transfers/upload/$transferId"
+        var activeRoute = initialRoute
+        var activeBadge = initialBadge
+        val peerKey = targetDeviceIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: activeHost
+        transportOrchestrator?.pinTransfer(transferId, peerKey, activeRoute, activeHost, activePort)
         var lastError: TransferResult.Error? = null
 
         try {
@@ -684,18 +703,33 @@ open class FileTransferClient(
                 if (isCancelledFor(transferId)) {
                     return@withContext TransferResult.Error(transferId, "Transfer cancelled")
                 }
-                queryUploadResumeOffset(serverHost, transferPort, transferId)?.let { serverOffset ->
+                fallbackTargetProvider?.invoke(activeHost, activeRoute)?.let { (fbHost, fbPort) ->
+                    if (fbHost.isNotBlank() && (fbHost != activeHost || fbPort != activePort)) {
+                        activeHost = fbHost
+                        activePort = fbPort
+                        val updatedRoute = resolveSocketRouteAndBadge(activeHost)
+                        activeRoute = updatedRoute.first
+                        activeBadge = updatedRoute.second
+                        transportOrchestrator?.pinTransfer(transferId, peerKey, activeRoute, activeHost, activePort)
+                    }
+                }
+                checkRelayQuotaPreflight(activeRoute, fileSize)?.let { quotaMsg ->
+                    return@withContext TransferResult.Error(transferId, quotaMsg, 413)
+                }
+                queryUploadResumeOffset(activeHost, activePort, transferId)?.let { serverOffset ->
                     resumeOffset = serverOffset.coerceIn(0L, fileSize)
                 }
             }
 
+            val baseUrl = getBaseUrl(activeHost, activePort)
+            val uploadUrl = "$baseUrl/api/v1/transfers/upload/$transferId"
             val attemptOffset = resumeOffset.coerceIn(0L, fileSize)
             val requestBody = object : RequestBody() {
                 override fun contentType() = OCTET_STREAM
                 override fun contentLength() = fileSize - attemptOffset
 
                 override fun writeTo(sink: BufferedSink) {
-                    val rawStream = context.contentResolver.openInputStream(uri)
+                    val rawStream = streamOpener()
                         ?: throw IOException("Unable to open SAF URI stream for $fileName")
                     rawStream.use { input ->
                         if (attemptOffset > 0L) {
@@ -718,8 +752,8 @@ open class FileTransferClient(
                                     bytesTransferred = totalWritten,
                                     totalBytes = fileSize,
                                     percent = percent,
-                                    transportRoute = initialRoute.wireName,
-                                    routeBadge = initialBadge
+                                    transportRoute = activeRoute.wireName,
+                                    routeBadge = activeBadge
                                 )
                             )
                         }
@@ -727,7 +761,7 @@ open class FileTransferClient(
                 }
             }
 
-            val token = getAuthToken(serverHost) ?: ""
+            val token = getAuthToken(activeHost) ?: ""
             val reqBuilder = Request.Builder()
                 .url(uploadUrl)
                 .addHeader("Authorization", "Bearer $token")
@@ -735,13 +769,14 @@ open class FileTransferClient(
                 .addHeader("X-Snow-Filename", fileName)
                 .addHeader("X-Snow-Filesize", fileSize.toString())
                 .addHeader("X-Snow-SHA256", sha256)
+                .addHeader("X-Snow-Transport-Hint", activeRoute.wireName)
 
             if (attemptOffset > 0L && fileSize > attemptOffset) {
                 reqBuilder.addHeader("Content-Range", "bytes $attemptOffset-${fileSize - 1}/$fileSize")
             }
 
             val request = reqBuilder.post(requestBody).build()
-            val call = clientForHost(serverHost).newCall(request)
+            val call = clientForHost(activeHost).newCall(request)
             activeCall.set(call)
             activeCallsById[transferId] = call
 
@@ -753,7 +788,7 @@ open class FileTransferClient(
                         val verifiedHash = json.optString("sha256", sha256)
                         val respRoute = json.optString("transport", "").takeIf { it.isNotBlank() }
                         val respBadge = json.optString("transport_badge", "").takeIf { it.isNotBlank() }
-                        val finalRoute = resolveSocketRouteAndBadge(serverHost, respRoute, respBadge)
+                        val finalRoute = resolveSocketRouteAndBadge(activeHost, respRoute, respBadge)
                         TransferResult.Success(
                             transferId = transferId,
                             sha256 = verifiedHash,
@@ -1180,7 +1215,7 @@ open class FileTransferClient(
             clientForHost(serverHost).newCall(req).execute().use { resp ->
                 if (resp.code != 200) return@withContext null
                 val bytes = resp.body?.bytes() ?: return@withContext null
-                if (bytes.isEmpty() || bytes.size > 524288) return@withContext null
+                if (bytes.isEmpty() || bytes.size > MAX_SCREEN_FRAME_BYTES) return@withContext null
                 ScreenFrameResult(
                     bytes = bytes,
                     sessionId = resp.header("X-Snow-Session-Id") ?: "",

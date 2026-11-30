@@ -24,6 +24,7 @@ from snow.security.context import ExecutionContext, ExecutionPrincipal
 logger = logging.getLogger(__name__)
 
 DEFAULT_APPROVAL_TTL_SECONDS: float = 300.0  # 5 minutes
+MAX_APPROVAL_REQUESTS: int = 256
 
 
 class ApprovalStatus(str, Enum):
@@ -72,6 +73,7 @@ class ApprovalRequest:
         """Convert approval request to structured dictionary format."""
         return {
             "request_id": self.request_id,
+            "approval_request_id": self.request_id,
             "principal": self.principal,
             "action": self.action,
             "target_device": self.target_device,
@@ -85,6 +87,10 @@ class ApprovalRequest:
             "consumed": self.consumed,
             "approved_by": self.approved_by,
             "sanitized_params": self.sanitized_params or {},
+            "next_action": (
+                f"Ask the owner to approve request '{self.request_id}' in SNOW Web Dashboard or Android app, "
+                f"then retry this exact tool call with approval_id='{self.request_id}'. Do not auto-retry."
+            ),
         }
 
 
@@ -325,6 +331,22 @@ class ApprovalPolicyEngine:
                 preview[k] = v
         return preview
 
+    def _prune_requests(self, now: Optional[float] = None) -> None:
+        """Prune expired, consumed, or denied requests and bound store to MAX_APPROVAL_REQUESTS."""
+        t = now if now is not None else time.monotonic()
+        stale_ids = [
+            rid
+            for rid, req in self._requests.items()
+            if req.consumed
+            or req.is_expired(t)
+            or req.status in (ApprovalStatus.EXPIRED, ApprovalStatus.DENIED)
+        ]
+        for rid in stale_ids:
+            self._requests.pop(rid, None)
+        while len(self._requests) >= MAX_APPROVAL_REQUESTS:
+            oldest = next(iter(self._requests))
+            self._requests.pop(oldest, None)
+
     def create_request(
         self,
         principal: str | ExecutionPrincipal,
@@ -337,6 +359,7 @@ class ApprovalPolicyEngine:
     ) -> ApprovalRequest:
         """Create and register a cryptographically bound pending approval request."""
         now = time.monotonic()
+        self._prune_requests(now)
         req_id = secrets.token_hex(16)
         p_str = principal.value if isinstance(principal, ExecutionPrincipal) else str(principal)
         target = (target_device or "local").strip()

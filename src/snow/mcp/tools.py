@@ -59,7 +59,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "CORE_OFFLINE"),
                 "error": result.get("error", "SNOW Desktop Core is unreachable."),
                 "hint": "Ensure 'snow daemon start' or 'python -m snow' is running.",
-            }, indent=2)
+            }, separators=(",", ":"))
 
         data = result.get("data", {})
         return json.dumps({
@@ -79,7 +79,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "active_sessions": data.get("active_sessions_count", 0),
             },
             "devices": data.get("devices", []),
-        }, indent=2)
+        }, separators=(",", ":"))
 
     @server.tool(
         name="snow_list_devices",
@@ -96,7 +96,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "CORE_OFFLINE"),
                 "error": result.get("error", "SNOW Desktop Core is unreachable."),
-            }, indent=2)
+            }, separators=(",", ":"))
 
         data = result.get("data", {})
         devices = data.get("devices", [])
@@ -104,7 +104,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             "success": True,
             "count": len(devices),
             "devices": devices,
-        }, indent=2)
+        }, separators=(",", ":"))
 
     # =========================================================================
     # 2. Windows Tools (Standalone Local Execution)
@@ -122,8 +122,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed retrieving battery telemetry."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_system_info",
@@ -137,8 +137,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed retrieving system telemetry."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_processes",
@@ -152,8 +152,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed retrieving processes."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_launch_app",
@@ -170,8 +170,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed launching application '{app_name}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_file_read",
@@ -185,8 +185,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed reading file '{file_path}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_file_write",
@@ -204,8 +204,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed writing file '{file_path}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_file_list",
@@ -219,8 +219,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed listing directory '{directory_path}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_file_search",
@@ -236,8 +236,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed searching for '{query}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_terminal_exec",
@@ -259,8 +259,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Command execution failed."),
                 "details": result.get("data", {}),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_clipboard_get",
@@ -277,8 +277,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed reading Windows clipboard."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_clipboard_set",
@@ -292,8 +292,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed setting Windows clipboard."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     # =========================================================================
     # 3. Cross-Device Synchronization Tools
@@ -321,7 +321,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             source_device=source_device,
             target_device=target_device,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     # =========================================================================
     # 4. Android Tools (Cross-Device via Core IPC)
@@ -339,8 +339,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed querying Android battery telemetry."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_android_ring",
@@ -354,8 +354,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed triggering ringtone on Android phone."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_android_clipboard_push",
@@ -369,8 +369,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed pushing text to Android clipboard."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_android_launch_app",
@@ -384,8 +384,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed launching application '{package_name}' on Android."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_android_list_apps",
@@ -399,8 +399,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed listing applications on Android phone."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_android_file_send",
@@ -410,12 +410,15 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         """Send a file to the paired Android device via Core."""
         result = await bridge.android_file_send(file_path=source_path, device_id=device_id, approval_id=approval_id)
         if not result.get("success", False):
-            return json.dumps({
+            err_payload: dict[str, Any] = {
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed sending file '{source_path}' to Android phone."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }
+            if result.get("data") is not None:
+                err_payload["data"] = result.get("data")
+            return json.dumps(err_payload, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_android_file_receive",
@@ -429,8 +432,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed receiving file '{remote_file_name}' from Android phone."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}), indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
         name="snow_transfer_file",
@@ -458,12 +461,15 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             approval_id=approval_id,
         )
         if not result.get("success", False):
-            return json.dumps({
+            err_payload: dict[str, Any] = {
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "File transfer operation failed."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }
+            if result.get("data") is not None:
+                err_payload["data"] = result.get("data")
+            return json.dumps(err_payload, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_mesh_connect_peer",
@@ -489,8 +495,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Peer connection to {host}:{port} failed."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_send_message",
@@ -516,12 +522,15 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             approval_id=approval_id,
         )
         if not result.get("success", False):
-            return json.dumps({
+            err_payload: dict[str, Any] = {
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed preparing message for '{recipient}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }
+            if result.get("data") is not None:
+                err_payload["data"] = result.get("data")
+            return json.dumps(err_payload, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     # =========================================================================
     # 5. Phase 21 P1 Capabilities
@@ -542,8 +551,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed retrieving Android SAF file list."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_notifications_list",
@@ -560,8 +569,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed retrieving notifications."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_notification_dismiss",
@@ -575,8 +584,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed dismissing notification '{key}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_media_control",
@@ -595,13 +604,14 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed dispatching media control '{action}'."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_share_link",
         description=(
-            "Safely share a validated HTTP/HTTPS URL or text note with the target device. "
+            "Safely share a validated HTTP/HTTPS URL or plain text note with Windows or Android "
+            "(prefer this for text notes or notification-tap link sharing; use snow_web_open to open a URL directly in a browser). "
             "Unsafe schemes (javascript:, file:, intent:) are rejected."
         ),
     )
@@ -615,8 +625,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed sharing link or text."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_activity_history",
@@ -634,8 +644,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed querying activity history."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     # =========================================================================
     # 7. Capture & Workflow Tools (Phase 24)
@@ -654,8 +664,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed capturing Windows screen."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_screenshot",
@@ -670,8 +680,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed capturing Android screen."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_camera_capture",
@@ -686,12 +696,15 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed capturing Android camera photograph."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_workflow_run",
-        description="Execute an authorized declarative multi-step workflow with bounded step execution and approval checks.",
+        description=(
+            "Execute a built-in declarative workflow preset synchronously in one shot "
+            "(use snow_workflow_manage for custom workflows, dry-run, status/cancel, or checkpointed resume)."
+        ),
     )
     async def snow_workflow_run(
         workflow_id: str,
@@ -710,8 +723,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", f"Failed running workflow '{workflow_id}'."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     # =========================================================================
     # Phase 26B: Shared Clipboard Buffer Tools
@@ -719,7 +732,10 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
 
     @server.tool(
         name="snow_clipboard_buffer_list",
-        description="List metadata of up to 15 most recent items in the SNOW shared clipboard ring buffer.",
+        description=(
+            "List metadata of up to 15 most recent items in the SNOW shared clipboard ring buffer "
+            "(fast unfiltered snapshot; use snow_clipboard_search to filter by query/type, pin/unpin, or broadcast)."
+        ),
     )
     async def snow_clipboard_buffer_list(limit: int = 15) -> str:
         """List metadata for items in the shared clipboard buffer."""
@@ -729,8 +745,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed listing clipboard buffer items."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_clipboard_buffer_add",
@@ -753,8 +769,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed adding item to clipboard buffer."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_clipboard_buffer_apply",
@@ -777,8 +793,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed applying clipboard buffer item."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_mesh_topology",
@@ -789,7 +805,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         from snow.security.context import ExecutionContext, ExecutionPrincipal
         ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="fastmcp_stdio")
         result = await bridge.snow_mesh_topology(ctx=ctx)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_mesh_health_summary",
@@ -800,7 +816,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         from snow.security.context import ExecutionContext, ExecutionPrincipal
         ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="fastmcp_stdio")
         result = await bridge.snow_mesh_health_summary(ctx=ctx)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_active_window",
@@ -809,7 +825,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_windows_active_window() -> str:
         """Return currently focused foreground window title and process metadata."""
         result = await bridge.windows_active_window()
-        return json.dumps(result.get("data") if isinstance(result.get("data"), dict) else result, indent=2)
+        return json.dumps(result.get("data") if isinstance(result.get("data"), dict) else result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_notify",
@@ -823,8 +839,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "success": False,
                 "status": result.get("status", "NOTIFICATION_FAILED"),
                 "error": result.get("error", "Failed displaying Windows notification."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_lock_screen",
@@ -839,8 +855,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed locking Windows workstation."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     # =========================================================================
     # V5.2.0 Stage 6A Additions (43..48)
@@ -866,12 +882,15 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed opening YouTube."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_web_open",
-        description="Safely open an HTTP or HTTPS URL in the browser on Windows or Android.",
+        description=(
+            "Safely open a validated HTTP or HTTPS URL directly in the browser on Windows or Android "
+            "(prefer this to open web pages; use snow_share_link for plain text notes)."
+        ),
     )
     async def snow_web_open(
         url: str,
@@ -886,8 +905,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed opening web URL."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_list_windows",
@@ -908,8 +927,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed listing Windows windows."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_focus_window",
@@ -932,8 +951,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed focusing Windows window."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_system_volume_set",
@@ -956,8 +975,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed setting system volume."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_federation_peers",
@@ -972,8 +991,8 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed querying federation peers."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     # =========================================================================
     # V5.2.0 Stage 6B Additions (49..54 -> 54 Total Tools)
@@ -1001,7 +1020,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             target_device=target_device,
             approval_id=approval_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_notification_reply",
@@ -1020,7 +1039,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             target_device=target_device,
             approval_id=approval_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_hotkey",
@@ -1032,7 +1051,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_windows_hotkey(shortcut: str, approval_id: str = "") -> str:
         """Trigger an allowlisted Windows shortcut chord."""
         result = await bridge.windows_hotkey(shortcut=shortcut, approval_id=approval_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_brightness_set",
@@ -1041,7 +1060,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_windows_brightness_set(level: int) -> str:
         """Adjust Windows display brightness percentage (0-100)."""
         result = await bridge.windows_brightness_set(level=level)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_dnd_toggle",
@@ -1052,7 +1071,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_android_dnd_toggle(enabled: bool, target_device: str = "") -> str:
         """Toggle Android Do Not Disturb mode."""
         result = await bridge.android_dnd_toggle(enabled=enabled, target_device=target_device)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_cross_network_execute",
@@ -1078,7 +1097,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             grant_token=grant_token,
             approval_id=approval_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     # =========================================================================
     # M4.4 Stage 5 Additions (55..60 -> 60 Total Tools)
@@ -1091,7 +1110,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_android_file_read(path: str, device_id: str = "") -> str:
         """Read UTF-8 file text inside the configured SAF folder on a connected Android device."""
         result = await bridge.android_file_read(path=path, device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_file_write",
@@ -1115,7 +1134,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             approval_id=approval_id,
             device_id=device_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_file_search",
@@ -1136,7 +1155,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             max_depth=max_depth,
             device_id=device_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_device_info",
@@ -1145,7 +1164,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_android_device_info(device_id: str = "") -> str:
         """Query read-only Android device and transport info."""
         result = await bridge.android_device_info(device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_audio_status",
@@ -1154,7 +1173,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_android_audio_status(device_id: str = "") -> str:
         """Query read-only Android audio and DND state."""
         result = await bridge.android_audio_status(device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_clipboard_get",
@@ -1163,7 +1182,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_android_clipboard_get(device_id: str = "") -> str:
         """Read current Android clipboard text subject to foreground lifecycle enforcement."""
         result = await bridge.android_clipboard_get(device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     # =========================================================================
     # M4.7C V7.1.0 Additions (61..64 -> 64 Total Tools)
@@ -1179,7 +1198,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_device_storage_summary(device_id: str = "") -> str:
         """Read cross-device storage capacity summary."""
         result = await bridge.device_storage_summary(device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_network_info",
@@ -1191,19 +1210,19 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_windows_network_info(device_id: str = "") -> str:
         """Read secret-redacted Windows network diagnostics."""
         result = await bridge.windows_network_info(device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_open_url",
         description=(
-            "Validate and open an http:// or https:// URL on the connected Android phone "
-            "(strictly blocks file://, intent://, and javascript: schemes)."
+            "Validate and open an http:// or https:// URL directly on the connected Android phone "
+            "(Android-specific shorthand; prefer snow_web_open for cross-platform URL opening; strictly blocks file://, intent://, and javascript: schemes)."
         ),
     )
     async def snow_android_open_url(url: str, device_id: str = "") -> str:
         """Open a safe HTTP/HTTPS URL on a connected Android phone."""
         result = await bridge.android_open_url(url=url, device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_windows_power_action",
@@ -1225,7 +1244,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             approval_id=approval_id,
             device_id=device_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     # =========================================================================
     # V7.1.0 Closure Pass Composite Productivity Tools (65..68 -> 68 Total Tools)
@@ -1241,13 +1260,13 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     async def snow_connection_diagnostics(device_id: str = "") -> str:
         """Read secret-redacted multi-transport connection diagnostics."""
         result = await bridge.connection_diagnostics(device_id=device_id)
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_workflow_manage",
         description=(
-            "Manage multi-step SNOW workflows: action='create|list|update|delete|run|status|cancel'. "
-            "Supports up to 15 validated steps, SQLite checkpoints, dry_run previews, and pausing on PENDING_APPROVAL."
+            "Create, list, update, delete, dry-run, execute with SQLite checkpoints, inspect, or cancel custom and preset SNOW workflows: "
+            "action='create|list|update|delete|run|status|cancel' (use snow_workflow_run for quick one-shot preset execution)."
         ),
     )
     async def snow_workflow_manage(
@@ -1277,7 +1296,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             params=params,
             limit=limit,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_smart_files",
@@ -1321,13 +1340,13 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             max_depth=max_depth,
             approval_id=approval_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_clipboard_search",
         description=(
-            "Search the shared clipboard ring buffer, pin/unpin entries, or broadcast text across the mesh "
-            "(action='search|pin|unpin|broadcast'; broadcast requires owner approval with origin echo suppression)."
+            "Search the shared clipboard ring buffer by query/type/pinned filter, pin/unpin entries, or broadcast text across the mesh "
+            "(action='search|pin|unpin|broadcast'; use snow_clipboard_buffer_list for an unfiltered recent-15 snapshot)."
         ),
     )
     async def snow_clipboard_search(
@@ -1355,7 +1374,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             approval_id=approval_id,
             device_id=device_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     # =========================================================================
     # V7.1.0 Standalone Android Notification & Device Controls Parity (69..70)
@@ -1380,7 +1399,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             url=url,
             device_id=device_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
     @server.tool(
         name="snow_android_device_controls",
@@ -1410,7 +1429,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
             approval_id=approval_id,
             device_id=device_id,
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
 
 
 def register_clipboard_buffer_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
@@ -1429,7 +1448,10 @@ def register_clipboard_buffer_tools(server: FastMCP, bridge: SnowMcpBridge) -> N
 
     @server.tool(
         name="snow_clipboard_buffer_list",
-        description="List metadata of up to 15 most recent items in the SNOW shared clipboard ring buffer.",
+        description=(
+            "List metadata of up to 15 most recent items in the SNOW shared clipboard ring buffer "
+            "(fast unfiltered snapshot; use snow_clipboard_search to filter by query/type, pin/unpin, or broadcast)."
+        ),
     )
     async def snow_clipboard_buffer_list(limit: int = 15) -> str:
         result = await bridge.clipboard_buffer_list(limit=limit)
@@ -1438,8 +1460,8 @@ def register_clipboard_buffer_tools(server: FastMCP, bridge: SnowMcpBridge) -> N
                 "success": False,
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed listing clipboard buffer items."),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_clipboard_buffer_add",
@@ -1461,8 +1483,8 @@ def register_clipboard_buffer_tools(server: FastMCP, bridge: SnowMcpBridge) -> N
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed adding item to clipboard buffer."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(
         name="snow_clipboard_buffer_apply",
@@ -1484,5 +1506,5 @@ def register_clipboard_buffer_tools(server: FastMCP, bridge: SnowMcpBridge) -> N
                 "status": result.get("status", "ERROR"),
                 "error": result.get("error", "Failed applying clipboard buffer item."),
                 "data": result.get("data"),
-            }, indent=2)
-        return json.dumps(result.get("data", {}) or result, indent=2)
+            }, separators=(",", ":"))
+        return json.dumps(result.get("data", {}) or result, separators=(",", ":"))

@@ -54,6 +54,12 @@ DEFAULT_PAIRED_CAPABILITIES: set[str] = {
     "desktop.file.list",
     "desktop.apps.launch",
     "desktop.file.transfer",
+    # Default safe cross-device convenience & workflow capabilities
+    "media_control",
+    "share_link",
+    "workflow_manage",
+    "android.notification.post",
+    "android.system.dnd",
 }
 
 # Mapping from incoming protocol actions to capability identifiers
@@ -106,6 +112,8 @@ ACTION_TO_CAPABILITY: dict[str, str] = {
     "file_list_transfers": CAPABILITY_FILE_TRANSFER,
     "file_transfer_status": CAPABILITY_FILE_TRANSFER,
     "file_transfer_cancel": CAPABILITY_FILE_TRANSFER,
+    "android_file_send": CAPABILITY_FILE_TRANSFER,
+    "snow_android_file_send": CAPABILITY_FILE_TRANSFER,
     "mesh_list_peers": CAPABILITY_MESH_LIST_PEERS,
     "peer_relay_request": CAPABILITY_PEER_RELAY,
     "media_control": "media_control",

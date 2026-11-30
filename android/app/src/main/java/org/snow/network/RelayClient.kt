@@ -536,18 +536,38 @@ class RelayClient @JvmOverloads constructor(
         }
     }
 
+    private fun clearAllPeerTunnelsAndPending(reason: String) {
+        for (peerKey in peerTunnels.keys.toList()) {
+            peerTunnels.remove(peerKey)?.let { entry ->
+                entry.established = false
+                completeTunnelWaiters(entry, false)
+            }
+        }
+        for (corrId in pendingRequests.keys.toList()) {
+            val cb = pendingRequests.remove(corrId) ?: continue
+            try {
+                cb.invoke(
+                    SnowMessage.createError(
+                        code = ErrorCode.INTERNAL_ERROR,
+                        message = reason,
+                        correlationId = corrId
+                    )
+                )
+            } catch (_: Exception) {}
+        }
+        updateTunnelFlows()
+        _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
+    }
+
     fun disconnect() {
         shouldReconnect = false
         reconnectJob?.cancel()
         cancelHeartbeat()
-        _tunnelEstablished.value = false
-        _establishedPeers.value = emptySet()
-        _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
         try {
             webSocket?.close(1000, "Normal disconnect")
         } catch (_: Exception) {}
         webSocket = null
-        peerTunnels.clear()
+        clearAllPeerTunnelsAndPending("Relay disconnected")
         cleanupAllIncomingTransfers()
     }
 
@@ -1043,11 +1063,8 @@ class RelayClient @JvmOverloads constructor(
             lastErrorMessage = msg
             SafeLog.w(TAG, "Relay WebSocket failure: $msg")
             cancelHeartbeat()
-            peerTunnels.clear()
+            clearAllPeerTunnelsAndPending(msg)
             cleanupAllIncomingTransfers()
-            _establishedPeers.value = emptySet()
-            _tunnelEstablished.value = false
-            _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
             onTunnelFailed?.invoke(msg)
             scheduleReconnect(refreshAuthFirst = false)
         }
@@ -1062,11 +1079,9 @@ class RelayClient @JvmOverloads constructor(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             SafeLog.i(TAG, "Relay WebSocket closed: code=$code, reason=$reason")
             cancelHeartbeat()
-            peerTunnels.clear()
+            val closeMsg = reason.ifBlank { "Relay WebSocket closed (code=$code)" }
+            clearAllPeerTunnelsAndPending(closeMsg)
             cleanupAllIncomingTransfers()
-            _establishedPeers.value = emptySet()
-            _tunnelEstablished.value = false
-            _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
             if (code != 1000) {
                 val msg = reason.ifBlank { "Relay WebSocket closed unexpectedly (code=$code)" }
                 lastErrorMessage = msg

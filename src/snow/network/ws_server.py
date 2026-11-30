@@ -971,6 +971,8 @@ class SnowWebSocketServer:
                 "snow_clipboard_search",
                 "workflow_manage",
                 "snow_workflow_manage",
+                "android_file_send",
+                "snow_android_file_send",
             ):
                 canonical = action[5:] if action.startswith("snow_") else action
                 await self._send_engine_wss_result(client, message, canonical, data, ctx, session)

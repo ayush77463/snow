@@ -1843,7 +1843,15 @@ class SnowRelayServer:
 
         status_code = int(resp_payload.get("status", 200))
         resp_body_b64 = resp_payload.get("body_b64") or ""
-        resp_body = base64.b64decode(resp_body_b64) if resp_body_b64 else b""
+        try:
+            if not isinstance(resp_body_b64, str):
+                raise ValueError("body_b64 must be a string")
+            resp_body = base64.b64decode(resp_body_b64, validate=True) if resp_body_b64 else b""
+        except Exception:
+            return web.json_response(
+                {"error": "Invalid base64 response payload from desktop gateway."},
+                status=502,
+            )
         skip_resp_headers = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}
         resp_headers = {
             str(k): str(v)
@@ -2398,7 +2406,17 @@ class SnowRelayServer:
                             })
                             continue
                         payload_b64 = data.get("payload_b64", "")
-                        payload_bytes = base64.b64decode(payload_b64)
+                        try:
+                            if not isinstance(payload_b64, str):
+                                raise ValueError("payload_b64 must be a string")
+                            payload_bytes = base64.b64decode(payload_b64, validate=True)
+                        except Exception:
+                            await ws.send_json({
+                                "type": "relay_error",
+                                "error_code": "INVALID_FRAME",
+                                "message": "Malformed base64 payload_b64 in relay_frame.",
+                            })
+                            continue
 
                         frame_size = len(payload_bytes)
                         # Size limit check
@@ -2540,6 +2558,8 @@ class SnowRelayServer:
                         except Exception:
                             pass
                 await self.sweep_expired_leases()
+                async with self._hub_lock:
+                    self._prune_hub_stores_unlocked()
         except asyncio.CancelledError:
             pass
 

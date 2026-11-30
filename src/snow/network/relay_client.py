@@ -674,7 +674,17 @@ class RelayTunnelClient:
                     if mtype == "relay_frame":
                         source_id = data.get("source")
                         payload_b64 = data.get("payload_b64", "")
-                        raw_bytes = base64.b64decode(payload_b64)
+                        try:
+                            if not isinstance(payload_b64, str):
+                                raise ValueError("payload_b64 must be a string")
+                            raw_bytes = base64.b64decode(payload_b64, validate=True)
+                        except Exception as exc:
+                            logger.warning(
+                                "Ignoring malformed base64 relay_frame from [%s]: %s",
+                                source_id,
+                                exc,
+                            )
+                            continue
                         await self._handle_incoming_relay_bytes(source_id, raw_bytes)
 
                     elif mtype == "relay_error":

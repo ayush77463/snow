@@ -189,6 +189,8 @@ class SnowCoreServer:
         self.relay_ticket: str = getattr(self.config, "relay_ticket", "")
         self.session_router.relay_enabled = self.relay_enabled
         self.screen_stream_manager: Optional[Any] = None
+        self._peer_https_session: Optional[Any] = None
+        self._screen_push_in_flight: set[str] = set()
         self._relay_autostart_task: Optional[asyncio.Task[Any]] = None
         self._relay_connecting: bool = False
         self._relay_last_error: Optional[str] = None
@@ -284,6 +286,38 @@ class SnowCoreServer:
                     return False
             return node is not None
 
+        def _has_relay_targets() -> bool:
+            if not getattr(self, "relay_enabled", False):
+                return False
+            rc = getattr(self, "relay_client", None)
+            if rc is None or not getattr(rc, "_is_connected", False):
+                return False
+            mgr = getattr(self, "screen_stream_manager", None)
+            targets = list(getattr(mgr, "target_device_ids", []) or []) if mgr is not None else []
+            if not targets:
+                return False
+            ws_srv = getattr(self, "ws_server", None)
+            local_sessions = getattr(ws_srv, "session_manager", None) if ws_srv else None
+            conn_mgr = getattr(ws_srv, "connection_manager", None) if ws_srv else None
+            tunnels = getattr(rc, "_tunnels", {}) or {}
+            peer_clients = getattr(self, "peer_clients", {}) or {}
+            for tid in targets:
+                peer_client = peer_clients.get(tid)
+                if peer_client is not None and getattr(peer_client, "is_connected", False):
+                    continue
+                has_local_wss = False
+                if local_sessions and conn_mgr:
+                    sess = local_sessions.get_session_by_device(tid)
+                    if sess and getattr(sess, "connection_id", None):
+                        conn = conn_mgr.get(sess.connection_id)
+                        has_local_wss = bool(conn and getattr(conn, "is_active", False))
+                if has_local_wss:
+                    continue
+                tun = tunnels.get(tid)
+                if tun is not None and getattr(tun, "handshake_done", False):
+                    return True
+            return False
+
         self.screen_stream_manager = WindowsScreenStreamManager(
             sender_device_id=local_id,
             sender_name=local_name,
@@ -292,6 +326,7 @@ class SnowCoreServer:
             permission_checker=_is_full_control,
             on_frame_ready=self._on_pc_screen_frame_ready,
             on_state_change=self._on_pc_screen_state_change,
+            has_relay_targets_checker=_has_relay_targets,
         )
         if getattr(self, "ws_server", None):
             self.ws_server.screen_stream_manager = self.screen_stream_manager
@@ -965,6 +1000,10 @@ class SnowCoreServer:
         clean_meta = {k: v for k, v in meta.items() if k != "relay_jpeg_bytes"}
         if not hasattr(self, "_last_relay_screen_sent_at"):
             self._last_relay_screen_sent_at: dict[str, float] = {}
+        in_flight = getattr(self, "_screen_push_in_flight", None)
+        if in_flight is None:
+            in_flight = set()
+            self._screen_push_in_flight = in_flight
         local_sessions = getattr(self.ws_server, "session_manager", None) if getattr(self, "ws_server", None) else None
         for tid in targets:
             # Verify Full Control permission remains intact on every delivery cycle
@@ -974,7 +1013,25 @@ class SnowCoreServer:
             # If peer PC connected via outbound SnowPeerClient, push over its HTTPS transfer server
             peer_client = getattr(self, "peer_clients", {}).get(tid)
             if peer_client is not None and getattr(peer_client, "is_connected", False):
-                asyncio.create_task(self._push_frame_to_peer_https(tid, peer_client, clean_meta, jpeg_bytes))
+                if tid in in_flight:
+                    continue
+                in_flight.add(tid)
+
+                async def _push_with_guard(
+                    _tid: str = tid,
+                    _pc: Any = peer_client,
+                    _meta: dict[str, Any] = clean_meta,
+                    _jpeg: bytes = jpeg_bytes,
+                ) -> None:
+                    try:
+                        await self._push_frame_to_peer_https(_tid, _pc, _meta, _jpeg)
+                    finally:
+                        in_flight.discard(_tid)
+
+                try:
+                    asyncio.create_task(_push_with_guard())
+                except Exception:
+                    in_flight.discard(tid)
                 continue
             # If target has no local inbound WSS connection and E2E Relay tunnel is active, push over E2E Relay media plane
             has_local_wss = False
@@ -1035,11 +1092,25 @@ class SnowCoreServer:
                 "X-Snow-Target-Device-Ids": target_id,
                 "Content-Type": "image/jpeg",
             }
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as session:
-                async with session.post(url, data=jpeg_bytes, headers=headers, ssl=ssl_ctx):
-                    pass
+            session = getattr(self, "_peer_https_session", None)
+            if session is None or getattr(session, "closed", False):
+                session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0))
+                self._peer_https_session = session
+            async with session.post(url, data=jpeg_bytes, headers=headers, ssl=ssl_ctx):
+                pass
         except Exception as exc:
             logger.debug("Peer HTTPS frame push error to [%s]: %s", target_id, exc)
+
+    async def _close_peer_https_session(self) -> None:
+        """Close the pooled peer HTTPS ClientSession if open."""
+        session = getattr(self, "_peer_https_session", None)
+        if session is not None:
+            self._peer_https_session = None
+            if not getattr(session, "closed", False):
+                try:
+                    await session.close()
+                except Exception:
+                    pass
 
     async def _handle_incoming_relay_media_frame(
         self, source_id: str, meta: dict[str, Any], jpeg_bytes: bytes
@@ -3123,6 +3194,8 @@ class SnowCoreServer:
                 except Exception:
                     pass
             self.peer_clients.clear()
+        if hasattr(self, "_close_peer_https_session"):
+            await self._close_peer_https_session()
 
         # 4. Cancel relay supervisor before disconnecting relay client
         had_relay_task = bool(getattr(self, "_relay_autostart_task", None) and not self._relay_autostart_task.done())
@@ -3219,6 +3292,7 @@ class SnowCoreServer:
         """
         if not self._is_running:
             self._shutdown_event.set()
+            await self._close_peer_https_session()
             await self._cancel_relay_supervisor_task()
             if getattr(self, "relay_client", None):
                 try:
@@ -3288,7 +3362,7 @@ class SnowCoreServer:
             await self.http_transfer_server.stop()
             self.http_transfer_server = None
 
-        # Close all active peer clients
+        # Close all active peer clients and pooled HTTPS session
         if hasattr(self, "peer_clients"):
             for p_id, p_client in list(self.peer_clients.items()):
                 try:
@@ -3296,6 +3370,7 @@ class SnowCoreServer:
                 except Exception:
                     pass
             self.peer_clients.clear()
+        await self._close_peer_https_session()
 
         # Disconnect relay client
         if getattr(self, "relay_client", None):

@@ -80,6 +80,7 @@ class RelayMcpForwarder:
         self._heartbeat_task: Optional[asyncio.Task[None]] = None
         self._reconnect_task: Optional[asyncio.Task[None]] = None
         self._start_lock: Optional[asyncio.Lock] = None
+        self._forward_semaphore = asyncio.Semaphore(16)
         self._running = False
         self._manual_stopped = False
         self.is_connected = False
@@ -447,6 +448,14 @@ class RelayMcpForwarder:
             self._schedule_reconnect_unlocked()
 
     async def _forward_single_request(self, payload: dict[str, Any]) -> None:
+        sem = getattr(self, "_forward_semaphore", None)
+        if sem is None:
+            sem = asyncio.Semaphore(16)
+            self._forward_semaphore = sem
+        async with sem:
+            await self._forward_single_request_impl(payload)
+
+    async def _forward_single_request_impl(self, payload: dict[str, Any]) -> None:
         req_id = payload.get("request_id")
         if not req_id or self._ws is None or self._ws.closed or self._session is None:
             return
@@ -464,7 +473,22 @@ class RelayMcpForwarder:
             if str(k).lower() not in _HOP_BY_HOP_HEADERS and str(k).lower() != "host"
         }
         body_b64 = payload.get("body_b64") or ""
-        req_body = base64.b64decode(body_b64) if body_b64 else None
+        try:
+            if not isinstance(body_b64, str):
+                raise ValueError("body_b64 must be a string")
+            req_body = base64.b64decode(body_b64, validate=True) if body_b64 else None
+        except Exception:
+            if self._ws and not self._ws.closed:
+                await self._ws.send_json({
+                    "type": "mcp_http_response",
+                    "request_id": req_id,
+                    "status": 400,
+                    "headers": {"Content-Type": "application/json"},
+                    "body_b64": base64.b64encode(
+                        b'{"error":"Invalid base64 body_b64 in mcp_http_request."}'
+                    ).decode("ascii"),
+                })
+            return
 
         try:
             async with self._session.request(

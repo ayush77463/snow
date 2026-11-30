@@ -7010,12 +7010,20 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     originDeviceId = identity.deviceId
                 )
                 storeLocalClipboardDto(dto, effectiveText)
+                val selfSnowId = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
                 val targetFilter = if (targetDev != null &&
                     !targetDev.equals(identity.deviceId, ignoreCase = true) &&
-                    !targetDev.equals(getPermanentDeviceKeyIdentity().snowId, ignoreCase = true)
+                    (selfSnowId.isBlank() || !targetDev.equals(selfSnowId, ignoreCase = true))
                 ) {
                     val peers = collectAllBroadcastClipboardTargets()
-                    val matched = peers.firstOrNull { it.deviceId.equals(targetDev, ignoreCase = true) }
+                    val resolvedTargetId = _savedDevices.value.firstOrNull {
+                        it.deviceId.equals(targetDev, ignoreCase = true) ||
+                            (!it.snowId.isNullOrBlank() && it.snowId.equals(targetDev, ignoreCase = true))
+                    }?.deviceId
+                    val matched = peers.firstOrNull { peer ->
+                        peer.deviceId.equals(targetDev, ignoreCase = true) ||
+                            (resolvedTargetId != null && peer.deviceId.equals(resolvedTargetId, ignoreCase = true))
+                    }
                     if (matched == null) {
                         return null to "DEVICE_OFFLINE: Target device '$targetDev' is not currently connected for clipboard sync."
                     }

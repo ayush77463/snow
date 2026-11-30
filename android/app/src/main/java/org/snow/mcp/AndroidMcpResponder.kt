@@ -2,6 +2,9 @@ package org.snow.mcp
 
 import android.os.Environment
 import android.os.StatFs
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -99,6 +102,8 @@ class AndroidMcpResponder(
         )
 
         const val TOPOLOGY_RESOURCE_URI = "snow://mesh/topology"
+        const val CLIPBOARD_RECENT_RESOURCE_URI = "snow://clipboard/recent"
+        const val WORKFLOWS_CATALOG_RESOURCE_URI = "snow://workflows/catalog"
 
         private val BLOCKED_CROSS_NETWORK_FIELDS = setOf(
             "token", "auth_token", "hub_token", "bootstrap_token", "refresh_token", "access_token",
@@ -376,13 +381,28 @@ class AndroidMcpResponder(
             "resources/list" -> {
                 val resList = JSONObject().put(
                     "resources",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("uri", TOPOLOGY_RESOURCE_URI)
-                            .put("name", "SNOW Mesh Topology")
-                            .put("description", "Live read-only view of this device and reachable same-network SNOW peers (redacted).")
-                            .put("mimeType", "application/json")
-                    )
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("uri", TOPOLOGY_RESOURCE_URI)
+                                .put("name", "SNOW Mesh Topology")
+                                .put("description", "Live read-only view of this device and reachable same-network SNOW peers (redacted).")
+                                .put("mimeType", "application/json")
+                        )
+                        .put(
+                            JSONObject()
+                                .put("uri", CLIPBOARD_RECENT_RESOURCE_URI)
+                                .put("name", "SNOW Recent Clipboard Buffer")
+                                .put("description", "Up to 15 recent metadata-only entries from the SNOW shared clipboard ring buffer (raw text omitted).")
+                                .put("mimeType", "application/json")
+                        )
+                        .put(
+                            JSONObject()
+                                .put("uri", WORKFLOWS_CATALOG_RESOURCE_URI)
+                                .put("name", "SNOW Workflows Catalog")
+                                .put("description", "Available preset and custom declarative multi-step workflows (secret-redacted).")
+                                .put("mimeType", "application/json")
+                        )
                 )
                 jsonRpcResultResponse(rpcId, resList) to incomingSessionId
             }
@@ -468,19 +488,92 @@ class AndroidMcpResponder(
         return JSONObject().put("tools", arr)
     }
 
-    private fun handleResourcesRead(rpcId: Any?, params: JSONObject): McpHttpResponse {
+    private suspend fun handleResourcesRead(rpcId: Any?, params: JSONObject): McpHttpResponse {
         val uri = params.optString("uri", "").trim()
-        if (uri != TOPOLOGY_RESOURCE_URI) {
-            return jsonRpcErrorResponse(200, rpcId ?: JSONObject.NULL, -32602, "Unknown resource URI: $uri")
+        val payloadObj: JSONObject = when (uri) {
+            TOPOLOGY_RESOURCE_URI -> buildRedactedTopologyJson()
+            CLIPBOARD_RECENT_RESOURCE_URI -> buildClipboardRecentResourceJson()
+            WORKFLOWS_CATALOG_RESOURCE_URI -> buildWorkflowsCatalogResourceJson()
+            else -> return jsonRpcErrorResponse(200, rpcId ?: JSONObject.NULL, -32602, "Unknown resource URI: $uri")
         }
-        val topology = buildRedactedTopologyJson()
         val contentArr = JSONArray().put(
             JSONObject()
-                .put("uri", TOPOLOGY_RESOURCE_URI)
+                .put("uri", uri)
                 .put("mimeType", "application/json")
-                .put("text", topology.toString(2))
+                .put("text", payloadObj.toString())
         )
         return jsonRpcResultResponse(rpcId, JSONObject().put("contents", contentArr))
+    }
+
+    private suspend fun buildClipboardRecentResourceJson(): JSONObject {
+        val cbHandler = localClipboardBufferHandler
+        if (cbHandler == null) {
+            return mapToJsonObject(
+                mapOf(
+                    "status" to "success",
+                    "metadata_only" to true,
+                    "count" to 0,
+                    "items" to emptyList<Any>(),
+                    "storage_mode" to "unavailable"
+                )
+            )
+        }
+        val (cbRes, _) = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+            cbHandler.invoke("clipboard_buffer_list", mapOf("limit" to 15))
+        } ?: (null to "timeout")
+        val rawItems = (cbRes?.get("items") as? List<*>) ?: emptyList<Any?>()
+        val metaKeys = listOf(
+            "item_id", "type", "source_device", "size_bytes", "timestamp",
+            "is_pinned", "event_id", "seq", "origin_device_id", "sha256", "mime_type"
+        )
+        val metadataItems = rawItems.take(15).mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            LinkedHashMap<String, Any?>().apply {
+                for (key in metaKeys) {
+                    if (m.containsKey(key)) put(key, m[key])
+                }
+            }
+        }
+        return mapToJsonObject(
+            mapOf(
+                "status" to "success",
+                "metadata_only" to true,
+                "count" to metadataItems.size,
+                "items" to metadataItems,
+                "device_id" to (cbRes?.get("device_id") ?: localDeviceIdProvider())
+            )
+        )
+    }
+
+    private fun buildWorkflowsCatalogResourceJson(): JSONObject {
+        val catalog = localCapabilityDispatcher.workflowEngine.listWorkflows()
+        @Suppress("UNCHECKED_CAST")
+        val redacted = redactResourceSecrets(catalog) as? Map<String, Any?> ?: emptyMap()
+        return mapToJsonObject(redacted)
+    }
+
+    private fun redactResourceSecrets(value: Any?): Any? = when (value) {
+        is Map<*, *> -> {
+            val out = LinkedHashMap<String, Any?>()
+            for ((k, v) in value) {
+                val keyStr = k?.toString() ?: continue
+                val low = keyStr.lowercase(Locale.ROOT)
+                if (low in BLOCKED_CROSS_NETWORK_FIELDS ||
+                    low.contains("password") ||
+                    low.contains("secret") ||
+                    low.contains("token") ||
+                    low.contains("api_key") ||
+                    low.contains("private_key")
+                ) {
+                    out[keyStr] = "[REDACTED]"
+                } else {
+                    out[keyStr] = redactResourceSecrets(v)
+                }
+            }
+            out
+        }
+        is List<*> -> value.map { redactResourceSecrets(it) }
+        else -> value
     }
 
     private suspend fun handleToolsCall(
@@ -839,7 +932,11 @@ class AndroidMcpResponder(
                 rpcId = rpcId,
                 status = "APPROVAL_REQUIRED",
                 error = "Action '${spec.name}' requires explicit owner approval.",
-                extraData = mapOf("approval_request_id" to reqId)
+                extraData = mapOf(
+                    "request_id" to reqId,
+                    "approval_request_id" to reqId,
+                    "next_action" to "Ask the owner to approve request '$reqId' in SNOW Web Dashboard or Android app, then retry this exact tool call with approval_id='$reqId'. Do not auto-retry."
+                )
             )
         }
 
@@ -1270,12 +1367,20 @@ class AndroidMcpResponder(
         val includePeers = (argsMap["include_peers"] as? Boolean) ?: true
         val forwarder = peerActionForwarder
         if (includePeers && forwarder != null) {
-            for (peer in peerDirectoryProvider().filter { it.isOnline && !it.isFederated }) {
+            val targetPeers = peerDirectoryProvider().filter { it.isOnline && !it.isFederated }
+            val fanOutResults = coroutineScope {
+                targetPeers.map { peer ->
+                    async {
+                        val peerAction = if (peer.deviceType.equals("windows", ignoreCase = true)) "windows_file_search" else "android_file_search"
+                        val (pResp, pErr) = withTimeoutOrNull(6_000L) {
+                            forwarder.invoke(peer.deviceId, peerAction, mapOf("query" to query, "limit" to limit, "max_results" to limit), authRes.clientId!!)
+                        } ?: (null to "timeout")
+                        Triple(peer, pResp, pErr)
+                    }
+                }.awaitAll()
+            }
+            for ((peer, pResp, pErr) in fanOutResults) {
                 searchedDevices.put(peer.deviceId)
-                val peerAction = if (peer.deviceType.equals("windows", ignoreCase = true)) "windows_file_search" else "android_file_search"
-                val (pResp, pErr) = withTimeoutOrNull(6_000L) {
-                    forwarder.invoke(peer.deviceId, peerAction, mapOf("query" to query, "limit" to limit, "max_results" to limit), authRes.clientId!!)
-                } ?: (null to "timeout")
                 val dataMap = (pResp?.get("data") as? Map<*, *>) ?: pResp
                 val found = (dataMap?.get("matches") as? List<*>) ?: (dataMap?.get("files") as? List<*>) ?: emptyList<Any?>()
                 for (item in found) {
@@ -1616,8 +1721,11 @@ class AndroidMcpResponder(
                 var consumedApprovalForThisCall = false
                 engine.runWorkflow(
                     params = argsMap,
-                    approvalGate = { _, stepAction, _, stepTarget ->
+                    approvalGate = { wfId, stepIndex, stepAction, stepParams, stepTarget ->
                         val now = clockMs()
+                        val stepParamsHash = AndroidOAuthManager.sha256Hex(
+                            "$wfId:$stepIndex:$stepAction:${JSONObject(stepParams)}"
+                        )
                         val validSupplied = if (suppliedApproval.isNotEmpty() && !consumedApprovalForThisCall) {
                             val rec = approvals[suppliedApproval]
                             if (rec != null) {
@@ -1625,7 +1733,8 @@ class AndroidMcpResponder(
                                     val ok = rec.approved && !rec.rejected && !rec.consumed &&
                                         now <= rec.expiresAtMs &&
                                         rec.clientId == authRes.clientId &&
-                                        rec.action == "workflow_step"
+                                        rec.action == "workflow_step" &&
+                                        rec.paramsHash == stepParamsHash
                                     if (ok) {
                                         rec.consumed = true
                                         consumedApprovalForThisCall = true
@@ -1651,8 +1760,12 @@ class AndroidMcpResponder(
                                 targetDeviceId = stepTarget ?: localSnow,
                                 riskLevel = "HIGH",
                                 reason = "${authRes.clientName ?: "AI Client"} requested workflow step '$stepAction'.",
-                                paramsHash = "",
-                                sanitizedSummary = mapOf("step_action" to stepAction, "workflow_id" to (argsMap["workflow_id"] ?: "")),
+                                paramsHash = stepParamsHash,
+                                sanitizedSummary = mapOf(
+                                    "step_action" to stepAction,
+                                    "step_index" to stepIndex,
+                                    "workflow_id" to wfId
+                                ),
                                 createdAtMs = now,
                                 expiresAtMs = now + APPROVAL_TTL_MS
                             )
@@ -1723,8 +1836,9 @@ class AndroidMcpResponder(
             return jsonObjectToMap(buildRedactedMeshHealthJson()) + mapOf("success" to true) to null
         }
         val cbHandler = localClipboardBufferHandler
-        if (cbHandler != null && normAction in setOf("clipboard_buffer_list", "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "sync_clipboard", "snow_sync_clipboard")) {
-            return cbHandler.invoke(normAction, stepParams)
+        val canonicalCbAction = normAction.removePrefix("snow_")
+        if (cbHandler != null && canonicalCbAction in setOf("clipboard_buffer_list", "clipboard_buffer_add", "clipboard_buffer_apply", "clipboard_search", "sync_clipboard")) {
+            return cbHandler.invoke(canonicalCbAction, stepParams)
         }
         if (!localCapabilityDispatcher.isActionAllowedByProfile(normAction)) {
             return null to "PERMISSION_DENIED: '$normAction' blocked by profile '${localCapabilityDispatcher.activePermissionProfile}'."
@@ -1905,11 +2019,11 @@ class AndroidMcpResponder(
                 schema(JSONObject().put("approval_id", approvalProp).put("device_id", targetProp))),
             ToolSpec("snow_media_control", "media_control", "Control media playback and volume across Windows or connected Android device.", "snow:write", false, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("action", strProp("play_pause|next|previous|volume_up|volume_down|mute|volume_set")).put("target", strProp("windows|android")).put("value", intProp("Optional volume 0..100")).put("device_id", targetProp), listOf("action"))),
-            ToolSpec("snow_web_open", "share_link", "Safely open an HTTP/HTTPS URL on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
+            ToolSpec("snow_web_open", "share_link", "Open a validated http:// or https:// URL in the browser on Windows or Android (for text notes or sharing notes across devices, use snow_share_link; for Android-only direct URL open, use snow_android_open_url).", "snow:write", false, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("url", strProp("Validated http:// or https:// URL")).put("target", strProp("windows|android")).put("device_id", targetProp), listOf("url"))),
             ToolSpec("snow_youtube_play", "share_link", "Open a validated YouTube video/URL or search query on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("query", strProp("YouTube search query")).put("url", strProp("Direct YouTube HTTPS URL")).put("target", strProp("windows|android")).put("device_id", targetProp))),
-            ToolSpec("snow_clipboard_buffer_list", "clipboard_buffer_list", "List recent items in the SNOW shared clipboard ring buffer.", "snow:read", true, false, false, "LOW", "cross_platform",
+            ToolSpec("snow_clipboard_buffer_list", "clipboard_buffer_list", "List recent items chronologically from the SNOW shared clipboard ring buffer (to search/filter by query/pinned or pin/broadcast, use snow_clipboard_search).", "snow:read", true, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("limit", intProp("Max items (default 15)")).put("device_id", targetProp))),
             ToolSpec("snow_clipboard_buffer_add", "clipboard_buffer_add", "Add a text entry to the SNOW shared clipboard ring buffer (requires owner approval).", "snow:write", false, false, true, "MEDIUM", "cross_platform",
                 schema(JSONObject().put("text", strProp("UTF-8 clipboard text")).put("is_pinned", boolProp("Pin entry")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("text"))),
@@ -1922,14 +2036,14 @@ class AndroidMcpResponder(
                 schema(JSONObject().put("device_id", targetProp))),
             ToolSpec("snow_windows_network_info", "windows_network_info", "Inspect active Windows LAN IPv4 addresses, hotspot/Wi-Fi/USB link status, and Render Hub reachability (secret-redacted).", "snow:read", true, false, false, "LOW", "windows",
                 schema(JSONObject().put("device_id", targetProp))),
-            ToolSpec("snow_android_open_url", "share_link", "Open a validated http:// or https:// URL on Android (blocks file://, intent://, javascript:).", "snow:write", false, false, false, "LOW", "android",
+            ToolSpec("snow_android_open_url", "share_link", "Open a validated http:// or https:// URL strictly on Android (blocks file://, intent://, javascript:; to target Windows or switch platforms, use snow_web_open).", "snow:write", false, false, false, "LOW", "android",
                 schema(JSONObject().put("url", strProp("Validated http:// or https:// URL")).put("device_id", targetProp), listOf("url"))),
             ToolSpec("snow_windows_power_action", "windows_power_action", "Execute an owner-approved Windows power action (sleep, hibernate, restart, shutdown).", "snow:execute", false, true, true, "CRITICAL", "windows",
                 schema(JSONObject().put("action", strProp("sleep|hibernate|restart|shutdown")).put("delay_seconds", intProp("Delay seconds (0..300)")).put("approval_id", approvalProp).put("device_id", targetProp), listOf("action"))),
             // 4 Closure Pass Composite Productivity Tools (65..68)
             ToolSpec("snow_connection_diagnostics", "connection_diagnostics", "Inspect redacted local, USB ADB, LAN, Render Hub relay, and peer diagnostics with recommendations.", "snow:read", true, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("device_id", targetProp))),
-            ToolSpec("snow_workflow_manage", "workflow_manage", "Create, list, update, delete, dry-run, execute, inspect status, or cancel multi-step workflows.", "snow:read", false, false, false, "MEDIUM", "cross_platform",
+            ToolSpec("snow_workflow_manage", "workflow_manage", "Create, list, update, delete, inspect status, or cancel multi-step workflows (to simply execute or dry-run an existing workflow, prefer snow_workflow_run).", "snow:read", false, false, false, "MEDIUM", "cross_platform",
                 schema(
                     JSONObject()
                         .put("action", strProp("create|list|update|delete|run|status|cancel"))
@@ -1964,7 +2078,7 @@ class AndroidMcpResponder(
                         .put("device_id", targetProp),
                     listOf("action")
                 )),
-            ToolSpec("snow_clipboard_search", "clipboard_search", "Search shared clipboard buffer items, pin/unpin entries, or run an owner-approved echo-suppressed mesh broadcast.", "snow:read", false, false, false, "MEDIUM", "cross_platform",
+            ToolSpec("snow_clipboard_search", "clipboard_search", "Filter/search clipboard buffer entries by query/pinned/type, pin/unpin items, or run an owner-approved mesh broadcast (for plain recent list, use snow_clipboard_buffer_list).", "snow:read", false, false, false, "MEDIUM", "cross_platform",
                 schema(
                     JSONObject()
                         .put("action", strProp("search|pin|unpin|broadcast"))
@@ -1984,7 +2098,7 @@ class AndroidMcpResponder(
                 schema(JSONObject())),
             ToolSpec("snow_mesh_topology", "mesh_topology", "Inspect reachable SNOW network topology, transports, and principal-scoped capabilities.", "snow:read", true, false, false, "LOW", "mesh",
                 schema(JSONObject())),
-            ToolSpec("snow_share_link", "share_link", "Safely share or open an HTTP/HTTPS URL or text note on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
+            ToolSpec("snow_share_link", "share_link", "Share a validated HTTP/HTTPS URL or text note across Windows or Android (to open a webpage directly in a browser, prefer snow_web_open or snow_android_open_url).", "snow:write", false, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("url", strProp("HTTP/HTTPS URL")).put("text", strProp("Text note")).put("target", strProp("windows|android (default local)")).put("device_id", targetProp))),
             ToolSpec("snow_system_volume_set", "system_volume_set", "Set master media/system volume level (0..100) on Windows or Android.", "snow:write", false, false, false, "LOW", "cross_platform",
                 schema(JSONObject().put("level", intProp("Volume level 0..100")).put("target", strProp("windows|android (default local)")).put("device_id", targetProp), listOf("level"))),
@@ -1992,7 +2106,7 @@ class AndroidMcpResponder(
                 schema(JSONObject().put("text", strProp("Optional UTF-8 clipboard text")).put("direction", strProp("laptop_to_phone|phone_to_laptop|broadcast|auto")).put("device_id", targetProp).put("source_device", strProp("Optional source device_id")).put("target_device", strProp("Optional target device_id")).put("is_pinned", boolProp("Pin item in clipboard buffer")))),
             ToolSpec("snow_transfer_file", "transfer_file", "Transfer a file between local Android Transfer Folder (SAF) and a paired peer device (requires owner approval).", "snow:write", false, false, true, "HIGH", "cross_platform",
                 schema(JSONObject().put("source_path", strProp("Relative file path")).put("path", strProp("Alias for source_path")).put("destination_path", strProp("Optional destination path")).put("direction", strProp("send|receive|to_device|from_device")).put("target_device", strProp("Target device_id or SNW-XXXX-XXXX")).put("source_device", strProp("Source device_id or SNW-XXXX-XXXX")).put("device_id", targetProp).put("approval_id", approvalProp))),
-            ToolSpec("snow_workflow_run", "workflow_run", "Execute or dry-run an authorized declarative multi-step workflow.", "snow:execute", false, false, false, "MEDIUM", "cross_platform",
+            ToolSpec("snow_workflow_run", "workflow_run", "Execute, dry-run, or resume an existing preset or custom multi-step workflow (to create, edit, list, check status, or cancel workflows, use snow_workflow_manage).", "snow:execute", false, false, false, "MEDIUM", "cross_platform",
                 schema(JSONObject().put("workflow_id", strProp("Preset or custom workflow_id")).put("arguments", objProp("Parameter overrides")).put("params", objProp("Parameter overrides")).put("dry_run", boolProp("Validate plan without executing steps")).put("run_id", strProp("Paused run_id to resume")).put("approval_id", approvalProp).put("target_device", strProp("Optional default step target device_id")).put("device_id", targetProp))),
             ToolSpec("snow_android_notify", "android_notify", "Display a local notification banner on the Android device (with optional validated https/http tap URL).", "snow:write", false, false, false, "LOW", "android",
                 schema(JSONObject().put("title", strProp("Notification title")).put("message", strProp("Notification message body")).put("url", strProp("Optional http:// or https:// URL")).put("silent", boolProp("Post silently without sound")).put("device_id", targetProp), listOf("title", "message"))),
@@ -2063,7 +2177,7 @@ class AndroidMcpResponder(
     private fun toolSuccessResult(rpcId: Any?, obj: JSONObject): McpHttpResponse {
         val res = JSONObject()
             .put("isError", false)
-            .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", obj.toString(2))))
+            .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", obj.toString())))
         return jsonRpcResultResponse(rpcId, res)
     }
 
@@ -2082,9 +2196,23 @@ class AndroidMcpResponder(
                 bodyObj.put(k, wrapJsonValue(v))
             }
         }
+        if (status == "APPROVAL_REQUIRED" || status == "PENDING_APPROVAL") {
+            val apprId = bodyObj.optString("approval_request_id").takeIf { it.isNotBlank() }
+                ?: bodyObj.optString("request_id").takeIf { it.isNotBlank() }
+            if (apprId != null) {
+                if (!bodyObj.has("request_id")) bodyObj.put("request_id", apprId)
+                if (!bodyObj.has("approval_request_id")) bodyObj.put("approval_request_id", apprId)
+                if (!bodyObj.has("next_action")) {
+                    bodyObj.put(
+                        "next_action",
+                        "Ask the owner to approve request '$apprId' in SNOW Web Dashboard or Android app, then retry this exact tool call with approval_id='$apprId'. Do not auto-retry."
+                    )
+                }
+            }
+        }
         val res = JSONObject()
             .put("isError", true)
-            .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", bodyObj.toString(2))))
+            .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", bodyObj.toString())))
         return jsonRpcResultResponse(rpcId, res)
     }
 

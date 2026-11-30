@@ -146,6 +146,10 @@ class LiveScreenStreamHandler(
     private var frameLoopJob: Job? = null
     private val handlerScope = CoroutineScope(Dispatchers.IO)
     private val reusableBaos = ByteArrayOutputStream(128 * 1024)
+    private var reusableHashBuf: ByteArray? = null
+    private val reusableSha256: java.security.MessageDigest by lazy {
+        java.security.MessageDigest.getInstance("SHA-256")
+    }
     private val targetChannels = ConcurrentHashMap<String, Channel<TargetFrameEnvelope>>()
     private val targetWorkerJobs = ConcurrentHashMap<String, Job>()
 
@@ -370,13 +374,20 @@ class LiveScreenStreamHandler(
         }
     }
 
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) {
-            sb.append(String.format("%02x", b))
+    private fun sha256Hex(bytes: ByteArray, length: Int = bytes.size): String {
+        val digest = synchronized(reusableSha256) {
+            reusableSha256.reset()
+            reusableSha256.update(bytes, 0, length)
+            reusableSha256.digest()
         }
-        return sb.toString()
+        val chars = CharArray(digest.size * 2)
+        val hex = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = hex[v ushr 4]
+            chars[i * 2 + 1] = hex[v and 0x0F]
+        }
+        return String(chars)
     }
 
     internal fun prepareRelayJpegBytes(frameBytes: ByteArray): ByteArray? {
@@ -775,10 +786,12 @@ class LiveScreenStreamHandler(
             val rowPadding = rowStride - pixelStride * width
 
             val dup = buffer.duplicate()
-            val rawBytes = ByteArray(dup.remaining())
-            dup.get(rawBytes)
+            val remaining = dup.remaining()
+            val hashBuf = reusableHashBuf?.takeIf { it.size == remaining }
+                ?: ByteArray(remaining).also { reusableHashBuf = it }
+            dup.get(hashBuf, 0, remaining)
             val dims = Pair(width, height)
-            val hash = sha256Hex(rawBytes)
+            val hash = sha256Hex(hashBuf, remaining)
             if (!wasPausedZeroViewers && lastDims == dims && hash == lastFrameSha256) {
                 val skips = _stats.value.deduplicatedSkips + 1L
                 _stats.value = _stats.value.copy(deduplicatedSkips = skips)
@@ -891,6 +904,9 @@ class LiveScreenStreamHandler(
                 try {
                     proj.stop()
                 } catch (_: Exception) {}
+            }
+            if (isExplicitStop) {
+                reusableHashBuf = null
             }
             activeMediaProjection = null
         } catch (e: Exception) {

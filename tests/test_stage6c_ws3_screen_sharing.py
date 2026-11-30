@@ -159,7 +159,7 @@ class TestStage6CWS3MultiSenderAndPermissionBoundaries(AioHTTPTestCase):
             data=b"\xff\xd8\xff\xe0SENDER_A_FRAME\xff\xd9",
             headers={
                 "Content-Type": "image/jpeg",
-                "X-Snow-Device-Id": "phone-fc",
+                "X-Snow-Device-Id": "sender-a",
                 "X-Snow-Sender-Id": "sender-a",
                 "X-Snow-Sender-Name": "Office PC",
                 "X-Snow-Sender-Platform": "windows",
@@ -215,7 +215,7 @@ class TestStage6CWS3MultiSenderAndPermissionBoundaries(AioHTTPTestCase):
             "POST",
             "/api/v1/screen/stop",
             json={"device_id": "sender-a"},
-            headers={"X-Snow-Device-Id": "phone-fc"},
+            headers={"X-Snow-Device-Id": "sender-a"},
         )
         fa_after = await self.client.request("GET", "/api/v1/screen/frame?sender_id=sender-a", headers={"X-Snow-Device-Id": "phone-fc"})
         fb_after = await self.client.request("GET", "/api/v1/screen/frame?sender_id=sender-b", headers={"X-Snow-Device-Id": "phone-fc"})

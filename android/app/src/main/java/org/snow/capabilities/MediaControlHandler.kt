@@ -20,6 +20,7 @@ class MediaControlHandler(private val context: Context) {
     }
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    internal var keyDispatcherOverride: ((keyCode: Int, actionName: String) -> Map<String, Any?>)? = null
 
     fun handleMediaControl(action: String?, value: Number? = null): Map<String, Any?> {
         if (action.isNullOrBlank()) {
@@ -62,6 +63,19 @@ class MediaControlHandler(private val context: Context) {
             null
         }
 
+        val keyCode = when (canonical) {
+            "play_pause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+            "next", "next_track" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous", "prev", "prev_track" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> null
+        }
+        if (keyCode != null) {
+            keyDispatcherOverride?.let { return it.invoke(keyCode, canonical) }
+        }
+
         val am = audioManager
         if (am == null) {
             return mapOf(
@@ -70,11 +84,11 @@ class MediaControlHandler(private val context: Context) {
             )
         }
 
+        if (keyCode != null) {
+            return dispatchKeyEvent(keyCode, canonical)
+        }
+
         return when (canonical) {
-            "play_pause", "play", "pause" -> dispatchKeyEvent(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, canonical)
-            "stop" -> dispatchKeyEvent(KeyEvent.KEYCODE_MEDIA_STOP, canonical)
-            "next", "next_track" -> dispatchKeyEvent(KeyEvent.KEYCODE_MEDIA_NEXT, canonical)
-            "previous", "prev", "prev_track" -> dispatchKeyEvent(KeyEvent.KEYCODE_MEDIA_PREVIOUS, canonical)
             "volume_up", "vol_up" -> {
                 try {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
