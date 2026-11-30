@@ -71,10 +71,27 @@ class PairingFlow(
 
     private val isSubmitting = AtomicBoolean(false)
     private var lastSubmitTimeMs: Long = 0L
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
     internal var localNetworkIdProvider: (() -> String?)? = null
     internal var localSnowIdProvider: (() -> String?)? = null
     internal var localPeerHostFingerprintProvider: (() -> String?)? = null
     internal var localTransferPortProvider: (() -> Int)? = null
+
+    private fun acquireSubmissionLock(): Boolean {
+        val now = clockMs()
+        synchronized(isSubmitting) {
+            if (isSubmitting.get()) {
+                if (now - lastSubmitTimeMs > 5000L) {
+                    isSubmitting.set(false)
+                } else {
+                    return false
+                }
+            }
+            isSubmitting.set(true)
+            lastSubmitTimeMs = now
+            return true
+        }
+    }
 
     private fun normalizeSha256Hex(raw: String?): String? {
         val clean = raw?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase() ?: return null
@@ -146,16 +163,9 @@ class PairingFlow(
         }
 
         // Prevent duplicate concurrent submissions, with 5s timeout reset for stalled requests
-        val now = System.currentTimeMillis()
-        if (isSubmitting.get()) {
-            if (now - lastSubmitTimeMs > 5000L) {
-                isSubmitting.set(false)
-            } else {
-                return false
-            }
+        if (!acquireSubmissionLock()) {
+            return false
         }
-        isSubmitting.set(true)
-        lastSubmitTimeMs = now
 
         _state.value = PairingState.InProgress
         onStateChanged?.invoke(PairingState.InProgress)
@@ -218,10 +228,9 @@ class PairingFlow(
             onStateChanged?.invoke(lostState)
             return false
         }
-        if (!isSubmitting.compareAndSet(false, true)) {
+        if (!acquireSubmissionLock()) {
             return false
         }
-        lastSubmitTimeMs = System.currentTimeMillis()
         _state.value = PairingState.InProgress
         onStateChanged?.invoke(PairingState.InProgress)
 
@@ -323,7 +332,7 @@ class PairingFlow(
             return false
         }
 
-        if (!isSubmitting.compareAndSet(false, true)) {
+        if (!acquireSubmissionLock()) {
             return false
         }
 

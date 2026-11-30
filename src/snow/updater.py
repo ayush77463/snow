@@ -343,8 +343,9 @@ def verify_authenticode_or_pe(installer_path: Path) -> bool:
         try:
             from snow.core.subprocess_util import get_no_window_subprocess_kwargs
 
+            escaped = str(installer_path).replace("'", "''")
             ps_cmd = (
-                f"(Get-AuthenticodeSignature -LiteralPath '{installer_path}').Status.ToString()"
+                f"(Get-AuthenticodeSignature -LiteralPath '{escaped}').Status.ToString()"
             )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],

@@ -572,7 +572,10 @@ class AndroidWorkflowEngine(
             }
 
             val (resMap, errMsg) = stepExecutor(step.action, mergedParams, effectiveTarget)
-            val ok = errMsg == null && resMap != null && (resMap["status"] == "success" || resMap["success"] == true)
+            val ok = errMsg == null && resMap != null && (
+                (resMap["status"] as? String).equals("success", ignoreCase = true) ||
+                    resMap["success"] == true
+                )
             if (!ok) {
                 val finalErr = errMsg ?: (resMap?.get("error")?.toString() ?: "Step '${step.action}' failed.")
                 lastErrorMsg = finalErr
@@ -768,6 +771,9 @@ class AndroidWorkflowEngine(
                     }
                     sb.append(resolved?.toString() ?: "")
                     cursor = m.range.last + 1
+                }
+                if (ANY_TEMPLATE_REGEX.replace(value, "").contains("\${")) {
+                    return null to "Unclosed workflow template reference in '$value'."
                 }
                 sb.append(value, cursor, value.length)
                 sb.toString() to null

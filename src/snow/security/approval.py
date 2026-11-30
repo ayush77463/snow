@@ -19,6 +19,7 @@ import secrets
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from snow.capabilities.windows.terminal import SHELL_CHAIN_RE
 from snow.security.context import ExecutionContext, ExecutionPrincipal
 
 logger = logging.getLogger(__name__)
@@ -291,12 +292,12 @@ class ApprovalPolicyEngine:
                         "HIGH",
                     )
 
-            # Terminal execution: Safe echo auto-allowed; other arbitrary commands require owner approval
+            # Terminal execution: Safe single-command echo auto-allowed; chaining or other commands require owner approval
             if canonical_action in ("windows_terminal_exec", "snow_windows_terminal_exec", "desktop_exec"):
                 cmd = str(params.get("command", "")).strip()
                 tokens = cmd.split()
                 first_token = tokens[0].lower().removesuffix(".exe") if tokens else ""
-                if first_token in ("echo", "write-output"):
+                if first_token in ("echo", "write-output") and not SHELL_CHAIN_RE.search(cmd):
                     return False, None, "LOW"
                 return True, "AI-initiated terminal command execution requires owner approval.", "HIGH"
 

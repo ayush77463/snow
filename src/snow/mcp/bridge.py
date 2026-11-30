@@ -599,6 +599,7 @@ class SnowMcpBridge:
         overwrite: bool = False,
         max_bytes: int = 256 * 1024,
         device_id: str = "",
+        approval_id: str = "",
     ) -> dict[str, Any]:
         """Write a scoped text file atomically via Core IPC or in-process."""
         params: dict[str, Any] = {
@@ -609,6 +610,8 @@ class SnowMcpBridge:
         }
         if device_id and str(device_id).strip():
             params["device_id"] = str(device_id).strip()
+        if approval_id and str(approval_id).strip():
+            params["approval_id"] = str(approval_id).strip()
         return await self._execute_local_or_ipc("windows_file_write", params)
 
     async def windows_file_list(

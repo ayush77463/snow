@@ -81,6 +81,21 @@ def _with_endpoint_volume(callback):
     from ctypes import POINTER, c_void_p, c_uint, wintypes
 
     ole32 = ctypes.windll.ole32
+    try:
+        ole32.CoInitialize.argtypes = [wintypes.LPVOID]
+        ole32.CoInitialize.restype = ctypes.c_long
+        ole32.CoCreateInstance.argtypes = [
+            POINTER(_COMGUID),
+            c_void_p,
+            wintypes.DWORD,
+            POINTER(_COMGUID),
+            POINTER(c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+    except AttributeError:
+        pass
     co_init_hr = ole32.CoInitialize(None)
     need_uninit = co_init_hr in (0, 1)  # S_OK or S_FALSE
 

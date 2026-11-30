@@ -38,6 +38,27 @@ def _sanitize_text(raw: str, max_len: int) -> str:
     return cleaned
 
 
+def _set_win32_proto(fn: Any, argtypes: list[Any], restype: Any) -> None:
+    """Declare explicit 64-bit-safe ctypes argtypes/restype on a Win32 callable."""
+    try:
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except AttributeError:
+        pass
+
+
+def _declare_window_query_protos(user32: Any) -> None:
+    """Configure 64-bit-safe prototypes for common Win32 window inspection APIs."""
+    _set_win32_proto(user32.GetForegroundWindow, [], wintypes.HWND)
+    _set_win32_proto(user32.GetWindowTextLengthW, [wintypes.HWND], ctypes.c_int)
+    _set_win32_proto(user32.GetWindowTextW, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
+    _set_win32_proto(
+        user32.GetWindowThreadProcessId,
+        [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)],
+        wintypes.DWORD,
+    )
+
+
 class _NOTIFYICONDATAW(ctypes.Structure):
     """Win32 NOTIFYICONDATAW struct aligned for 32/64-bit Windows."""
 
@@ -73,6 +94,7 @@ def _default_active_window_win32() -> dict[str, Any]:
         }
 
     user32 = ctypes.windll.user32
+    _declare_window_query_protos(user32)
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return {
@@ -125,6 +147,29 @@ def _default_notify_win32(title: str, message: str) -> dict[str, Any]:
     shell32 = ctypes.windll.shell32
     kernel32 = ctypes.windll.kernel32
 
+    _set_win32_proto(kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE)
+    _set_win32_proto(
+        user32.CreateWindowExW,
+        [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HINSTANCE,
+            wintypes.LPVOID,
+        ],
+        wintypes.HWND,
+    )
+    _set_win32_proto(user32.LoadIconW, [wintypes.HINSTANCE, wintypes.LPCWSTR], wintypes.HICON)
+    _set_win32_proto(shell32.Shell_NotifyIconW, [wintypes.DWORD, ctypes.c_void_p], wintypes.BOOL)
+    _set_win32_proto(user32.DestroyWindow, [wintypes.HWND], wintypes.BOOL)
+
     HWND_MESSAGE = wintypes.HWND(-3)
     NIM_ADD = 0x00000000
     NIM_MODIFY = 0x00000001
@@ -153,7 +198,7 @@ def _default_notify_win32(title: str, message: str) -> dict[str, Any]:
     nid.uID = 1091
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO
     nid.uCallbackMessage = 0x8001
-    nid.hIcon = user32.LoadIconW(None, ctypes.c_void_p(IDI_INFORMATION))
+    nid.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
     nid.szTip = "SNOW Bridge"
     nid.szInfoTitle = title[:MAX_NOTIFY_TITLE_CHARS]
     nid.szInfo = message[:MAX_NOTIFY_MESSAGE_CHARS]
@@ -233,11 +278,15 @@ def _default_list_windows_win32(
         bounded_limit = 50
 
     user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _declare_window_query_protos(user32)
+    _set_win32_proto(user32.IsWindowVisible, [wintypes.HWND], wintypes.BOOL)
+    _set_win32_proto(user32.IsIconic, [wintypes.HWND], wintypes.BOOL)
+    _set_win32_proto(user32.EnumWindows, [WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
+
     fg_hwnd = int(user32.GetForegroundWindow() or 0)
     windows: list[dict[str, Any]] = []
     proc_name_cache: dict[int, str] = {}
-
-    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd_val: int, _lparam: int) -> bool:
         try:
@@ -341,6 +390,13 @@ def _default_focus_window_win32(
         }
 
     user32 = ctypes.windll.user32
+    _set_win32_proto(user32.GetForegroundWindow, [], wintypes.HWND)
+    _set_win32_proto(user32.IsWindow, [wintypes.HWND], wintypes.BOOL)
+    _set_win32_proto(user32.IsIconic, [wintypes.HWND], wintypes.BOOL)
+    _set_win32_proto(user32.ShowWindow, [wintypes.HWND, ctypes.c_int], wintypes.BOOL)
+    _set_win32_proto(user32.BringWindowToTop, [wintypes.HWND], wintypes.BOOL)
+    _set_win32_proto(user32.SetForegroundWindow, [wintypes.HWND], wintypes.BOOL)
+
     target_hwnd = wintypes.HWND(int(target_entry["hwnd"]))
     if not user32.IsWindow(target_hwnd):
         return {
@@ -483,9 +539,14 @@ def _default_send_hotkey_win32(shortcut: str) -> dict[str, Any]:
         inputs.append(_INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=flags))))
 
     user32 = ctypes.windll.user32
+    _set_win32_proto(
+        user32.SendInput,
+        [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int],
+        wintypes.UINT,
+    )
     arr_type = _INPUT * len(inputs)
     arr = arr_type(*inputs)
-    sent = int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    sent = int(user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT)))
     if sent != len(inputs):
         return {
             "success": False,
@@ -514,6 +575,33 @@ def _default_set_brightness_win32(level: int) -> dict[str, Any]:
     try:
         user32 = ctypes.windll.user32
         dxva2 = ctypes.windll.dxva2
+        _set_win32_proto(user32.GetForegroundWindow, [], wintypes.HWND)
+        _set_win32_proto(user32.GetDesktopWindow, [], wintypes.HWND)
+        _set_win32_proto(
+            user32.MonitorFromWindow,
+            [wintypes.HWND, wintypes.DWORD],
+            wintypes.HMONITOR,
+        )
+        _set_win32_proto(
+            dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR,
+            [wintypes.HMONITOR, ctypes.POINTER(wintypes.DWORD)],
+            wintypes.BOOL,
+        )
+        _set_win32_proto(
+            dxva2.GetPhysicalMonitorsFromHMONITOR,
+            [wintypes.HMONITOR, wintypes.DWORD, ctypes.POINTER(_PHYSICAL_MONITOR)],
+            wintypes.BOOL,
+        )
+        _set_win32_proto(
+            dxva2.SetMonitorBrightness,
+            [wintypes.HANDLE, wintypes.DWORD],
+            wintypes.BOOL,
+        )
+        _set_win32_proto(
+            dxva2.DestroyPhysicalMonitors,
+            [wintypes.DWORD, ctypes.POINTER(_PHYSICAL_MONITOR)],
+            wintypes.BOOL,
+        )
         hwnd = user32.GetForegroundWindow() or user32.GetDesktopWindow()
         hmon = user32.MonitorFromWindow(hwnd, 1)  # MONITOR_DEFAULTTOPRIMARY = 1
         if not hmon:

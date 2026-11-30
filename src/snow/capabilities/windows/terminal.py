@@ -86,6 +86,9 @@ AI_BLOCKED_PATTERNS: list[re.Pattern] = [
     re.compile(r"(\.snow|ipc\.secret|server\.key|snow_devices\.db)", re.IGNORECASE),
 ]
 
+# Shell command-chaining, redirection, subshell, and newline metacharacters disallowed in READ_ONLY / auto-allow
+SHELL_CHAIN_RE = re.compile(r"([&|;<>`\r\n]|\$\()")
+
 # Whitelist of safe inspection commands for Tier A (READ_ONLY)
 READ_ONLY_BASE_COMMANDS: set[str] = {
     "whoami",
@@ -291,10 +294,10 @@ class WindowsTerminalExecutor:
                     return TerminalSecurityTier.RESTRICTED_BLOCKED
 
         # 3. Check for READ_ONLY inspection tier
-        # Disallow output redirection (>, >>) in read-only
-        has_redirection = bool(re.search(r"(>>|>)", cmd_clean))
-        if not has_redirection:
-            # Check single or chained commands
+        # Disallow output redirection (>, >>), chaining (&, |, ;), subshells, and newlines in read-only
+        has_shell_chaining = bool(SHELL_CHAIN_RE.search(cmd_clean))
+        if not has_shell_chaining:
+            # Check single command (no chaining, redirection, or subshell metacharacters)
             tokens = cmd_clean.split()
             if tokens:
                 first_token = tokens[0].lower().removesuffix(".exe")

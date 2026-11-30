@@ -885,7 +885,7 @@ class SnowTrayApp:
         self._nid.uID = 1
         self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         self._nid.uCallbackMessage = WM_TRAYICON
-        self._nid.hIcon = self._resolve_snow_icon(hinstance)
+        self._nid.hIcon = snow_icon
         self._nid.szTip = self.compute_tooltip()
 
         add_ok = False

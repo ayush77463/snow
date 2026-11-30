@@ -24,6 +24,18 @@ from snow.mcp.registry import get_mcp_annotations, list_capabilities
 ALL_TOOL_NAMES: List[str] = [meta.name for meta in list_capabilities()]
 
 
+def _format_tool_error(result: dict[str, Any], default_error: str) -> str:
+    """Serialize a compact JSON error payload, preserving approval/diagnostic data when present."""
+    err_payload: dict[str, Any] = {
+        "success": False,
+        "status": result.get("status", "ERROR"),
+        "error": result.get("error", default_error),
+    }
+    if result.get("data") is not None:
+        err_payload["data"] = result.get("data")
+    return json.dumps(err_payload, separators=(",", ":"))
+
+
 def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
     """Register all 70 static MCP tools onto the provided FastMCP server instance."""
     # Wrap server.tool to automatically populate MCP ToolAnnotations (readOnlyHint, destructiveHint)
@@ -193,18 +205,24 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         description="Write UTF-8 text content atomically to a file in authorized directories on the Windows laptop (up to 256 KiB).",
     )
     async def snow_windows_file_write(
-        file_path: str, content: str, overwrite: bool = False, max_bytes: int = 262144, device_id: str = ""
+        file_path: str,
+        content: str,
+        overwrite: bool = False,
+        max_bytes: int = 262144,
+        device_id: str = "",
+        approval_id: str = "",
     ) -> str:
         """Write content to an approved Windows file path."""
         result = await bridge.windows_file_write(
-            file_path=file_path, content=content, overwrite=overwrite, max_bytes=max_bytes, device_id=device_id
+            file_path=file_path,
+            content=content,
+            overwrite=overwrite,
+            max_bytes=max_bytes,
+            device_id=device_id,
+            approval_id=approval_id,
         )
         if not result.get("success", False):
-            return json.dumps({
-                "success": False,
-                "status": result.get("status", "ERROR"),
-                "error": result.get("error", f"Failed writing file '{file_path}'."),
-            }, separators=(",", ":"))
+            return _format_tool_error(result, f"Failed writing file '{file_path}'.")
         return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
@@ -380,11 +398,9 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         """Launch an approved application on Android via Core."""
         result = await bridge.android_launch_app(package_name=package_name, device_id=device_id)
         if not result.get("success", False):
-            return json.dumps({
-                "success": False,
-                "status": result.get("status", "ERROR"),
-                "error": result.get("error", f"Failed launching application '{package_name}' on Android."),
-            }, separators=(",", ":"))
+            return _format_tool_error(
+                result, f"Failed launching application '{package_name}' on Android."
+            )
         return json.dumps(result.get("data", {}), separators=(",", ":"))
 
     @server.tool(
@@ -580,11 +596,7 @@ def register_all_tools(server: FastMCP, bridge: SnowMcpBridge) -> None:
         """Dismiss Android notification by key."""
         result = await bridge.android_notification_dismiss(key=key, device_id=device_id)
         if not result.get("success", False):
-            return json.dumps({
-                "success": False,
-                "status": result.get("status", "ERROR"),
-                "error": result.get("error", f"Failed dismissing notification '{key}'."),
-            }, separators=(",", ":"))
+            return _format_tool_error(result, f"Failed dismissing notification '{key}'.")
         return json.dumps(result.get("data", {}) or result, separators=(",", ":"))
 
     @server.tool(

@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.snow.network.ReachabilityState
 import org.snow.network.RelayClient
 import org.snow.security.SafeLog
 import org.snow.transfer.FileTransferClient
@@ -82,6 +83,28 @@ class CameraCaptureHandler(
     }
 
     /**
+     * Check whether multiplexed or tunnel-verified remote relay transport is ready.
+     */
+    internal fun isRelayAvailable(relayClient: RelayClient? = relayClientProvider()): Boolean =
+        relayClient != null && (
+            relayClient.isSessionAndTunnelVerified() ||
+                relayClient.reachabilityState.value == ReachabilityState.ONLINE_RELAYED
+            )
+
+    internal fun resolveRelayTargetPeer(targetPeerId: String?, relayClient: RelayClient?): String {
+        return targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+            ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                org.snow.ui.SnowUiRepository.getInstance(context)
+                    .resolveTargetPeerContext()
+                    ?.deviceId
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            ?: ""
+    }
+
+    /**
      * Execute photo capture and upload JPEG via authenticated HTTPS port 8766
      * (or E2E chunked relay data plane when remote).
      */
@@ -90,7 +113,7 @@ class CameraCaptureHandler(
         serverHost: String,
         transferPort: Int = 8766,
         relayMode: Boolean = false,
-        targetPeerId: String = ""
+        targetPeerId: String? = ""
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
         // 1. Permission Check
         if (!hasCameraPermission()) {
@@ -116,7 +139,7 @@ class CameraCaptureHandler(
 
         val transferClient = transferClientProvider()
         val relayClient = relayClientProvider()
-        val relayAvailable = relayClient != null && relayClient.isSessionAndTunnelVerified()
+        val relayAvailable = isRelayAvailable(relayClient)
         if (transferClient == null && !relayAvailable) {
             SafeLog.e(TAG, "Transfer client unavailable for photo upload.")
             return@withContext mapOf(
@@ -195,13 +218,8 @@ class CameraCaptureHandler(
                 )
             }
 
-            val effRelayPeer = targetPeerId.trim().takeIf { it.isNotBlank() }
-                ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
-                ?: runCatching {
-                    org.snow.ui.SnowUiRepository.getInstance(context).resolveTargetPeerContext()?.deviceId
-                }.getOrNull()
-                ?: ""
-            if (relayClient != null && relayClient.isSessionAndTunnelVerified() && effRelayPeer.isNotBlank()) {
+            val effRelayPeer = resolveRelayTargetPeer(targetPeerId, relayClient)
+            if (relayClient != null && isRelayAvailable(relayClient) && effRelayPeer.isNotBlank()) {
                 val txId = "cam_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                 val relayRes = relayClient.sendFileViaRelay(
                     targetPeerId = effRelayPeer,

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -41,8 +43,12 @@ import org.junit.Test
 import android.view.KeyEvent
 import org.snow.capabilities.AndroidCapabilityDispatcher
 import org.snow.capabilities.AndroidWorkflowEngine
+import org.snow.capabilities.CameraCaptureHandler
+import org.snow.capabilities.ClipboardHandler
+import org.snow.capabilities.LinkShareHandler
 import org.snow.capabilities.LiveScreenStreamHandler
 import org.snow.capabilities.MediaControlHandler
+import org.snow.capabilities.ScreenCaptureHandler
 import org.snow.capabilities.ScreenQualityProfile
 import org.snow.capabilities.ScreenTargetEndpoint
 import org.snow.mcp.AndroidMcpResponder
@@ -1887,5 +1893,419 @@ class M47CScreenTransferClipboardAndMcpTest {
         val encOut = sf.handleSmartFiles("unzip", mapOf("archive_path" to "encrypted.zip", "dest_dir" to "enc_out"))
         assertEquals("ENCRYPTED_ARCHIVE_UNSUPPORTED", encOut["status"])
         assertNull("No SAF destination dir/files may be created on encrypted archive", safRoot.findChild("enc_out"))
+    }
+
+    @Test
+    fun track2WorkflowEngineUnclosedTemplateAndCaseInsensitiveSuccess() = runBlocking {
+        val engine = AndroidWorkflowEngine(context, storageFileOverride = File(tempDir, "wf_bugfixes.json"))
+
+        // 1. Unclosed template "${step_1.foo" must be rejected with INVALID_TEMPLATE_REF
+        assertEquals(
+            "success",
+            engine.createOrUpdateWorkflow(
+                mapOf(
+                    "workflow_id" to "unclosed_tpl_wf",
+                    "steps" to listOf(
+                        mapOf("step_id" to "step_1", "capability" to "battery_status"),
+                        mapOf(
+                            "capability" to "android_notify",
+                            "params" to mapOf("title" to "Hi", "message" to "hi \${step_1.foo")
+                        )
+                    )
+                ),
+                isUpdate = false
+            )["status"]
+        )
+        val unclosedRun = engine.runWorkflow(
+            params = mapOf("workflow_id" to "unclosed_tpl_wf"),
+            approvalGate = { _, _, _, _, _ -> null },
+            stepExecutor = { _, _, _ -> mapOf("status" to "success", "foo" to "bar") to null }
+        )
+        assertEquals("INVALID_TEMPLATE_REF", unclosedRun["status"])
+        assertEquals(false, unclosedRun["success"])
+
+        // Also reject valid template followed by unclosed template
+        assertEquals(
+            "success",
+            engine.createOrUpdateWorkflow(
+                mapOf(
+                    "workflow_id" to "mixed_unclosed_tpl_wf",
+                    "steps" to listOf(
+                        mapOf("step_id" to "step_1", "capability" to "battery_status"),
+                        mapOf(
+                            "capability" to "android_notify",
+                            "params" to mapOf("title" to "Hi", "message" to "\${step_1.foo} and \${step_1.bar")
+                        )
+                    )
+                ),
+                isUpdate = false
+            )["status"]
+        )
+        val mixedUnclosedRun = engine.runWorkflow(
+            params = mapOf("workflow_id" to "mixed_unclosed_tpl_wf"),
+            approvalGate = { _, _, _, _, _ -> null },
+            stepExecutor = { _, _, _ -> mapOf("status" to "success", "foo" to "ok", "bar" to "nope") to null }
+        )
+        assertEquals("INVALID_TEMPLATE_REF", mixedUnclosedRun["status"])
+        assertEquals(false, mixedUnclosedRun["success"])
+
+        // 2. Uppercase "status" = "SUCCESS" (without explicit boolean "success") succeeds cleanly
+        assertEquals(
+            "success",
+            engine.createOrUpdateWorkflow(
+                mapOf(
+                    "workflow_id" to "upper_status_wf",
+                    "steps" to listOf(
+                        mapOf("step_id" to "win_step", "capability" to "windows_system_info")
+                    )
+                ),
+                isUpdate = false
+            )["status"]
+        )
+        val upperRun = engine.runWorkflow(
+            params = mapOf("workflow_id" to "upper_status_wf"),
+            approvalGate = { _, _, _, _, _ -> null },
+            stepExecutor = { _, _, _ -> mapOf("status" to "SUCCESS", "cpu" to 12) to null }
+        )
+        assertEquals("success", upperRun["status"])
+        assertEquals(true, upperRun["success"])
+        assertEquals(1, upperRun["completed_steps"])
+    }
+
+    @Test
+    fun track2CanonicalJsonAndWorkflowStepReorderedKeysApproval() {
+        val mapOrderA = linkedMapOf<String, Any?>(
+            "z" to 1,
+            "a" to linkedMapOf("d" to true, "b" to "hello \"world\"", "c" to listOf(1, null, linkedMapOf("y" to 2, "x" to 1)))
+        )
+        val mapOrderB = linkedMapOf<String, Any?>(
+            "a" to linkedMapOf("c" to listOf(1, null, linkedMapOf("x" to 1, "y" to 2)), "b" to "hello \"world\"", "d" to true),
+            "z" to 1
+        )
+        val jsonOrderB = JSONObject("""{"a":{"c":[1,null,{"x":1,"y":2}],"b":"hello \"world\"","d":true},"z":1}""")
+        val canonA = AndroidMcpResponder.canonicalJsonString(mapOrderA)
+        val canonB = AndroidMcpResponder.canonicalJsonString(mapOrderB)
+        val canonJson = AndroidMcpResponder.canonicalJsonString(jsonOrderB)
+        assertEquals(canonA, canonB)
+        assertEquals(canonA, canonJson)
+        assertEquals(
+            """{"a":{"b":"hello \"world\"","c":[1,null,{"x":1,"y":2}],"d":true},"z":1}""",
+            canonA
+        )
+
+        val snowId = "SNW-CNON-7777"
+        val hubHost = "hub.snow.example"
+        val resourceUrl = "https://$hubHost/u/$snowId/mcp"
+        val oauth = AndroidOAuthManager(context, { snowId }, { "https://$hubHost" }, keyProvider = InMemoryAesKeyProvider())
+        val scopes = "snow:read snow:write snow:execute snow:mesh"
+        val regJson = oauth.handleRegister(
+            McpHttpRequest(
+                "POST", "/oauth/register",
+                headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId", "content-type" to "application/json"),
+                body = """{"client_name":"CanonMcp","redirect_uris":["http://127.0.0.1:9999/cb"],"scope":"$scopes"}""".toByteArray()
+            )
+        ).body.toString(Charsets.UTF_8)
+        val cid = JSONObject(regJson).getString("client_id")
+        val verifier = "k".repeat(48) + "Z9_-"
+        val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        )
+        val authGet = oauth.handleAuthorize(
+            McpHttpRequest(
+                "GET", "/oauth/authorize",
+                query = "client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&response_type=code&code_challenge=$challenge&code_challenge_method=S256&scope=${scopes.replace(" ", "%20")}&resource=$resourceUrl",
+                headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId")
+            )
+        )
+        val pollTok = Regex("""pollTok="([^"]+)"""").find(authGet.body.toString(Charsets.UTF_8))!!.groupValues[1]
+        val consentId = oauth.listPendingConsents().last().requestId
+        assertTrue(oauth.approveAuthorization(consentId))
+        val statusObj = JSONObject(
+            oauth.handleAuthorizeStatus(
+                McpHttpRequest(
+                    "GET", "/oauth/status",
+                    query = "request_id=$consentId&poll_token=$pollTok",
+                    headers = mapOf("x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId")
+                )
+            ).body.toString(Charsets.UTF_8)
+        )
+        val authCode = AndroidOAuthManager.parseQueryParams(statusObj.getString("redirect_url").substringAfter('?', ""))["code"]!!
+        val bearer = JSONObject(
+            oauth.handleToken(
+                McpHttpRequest(
+                    "POST", "/oauth/token",
+                    headers = mapOf("content-type" to "application/x-www-form-urlencoded", "x-forwarded-proto" to "https", "x-forwarded-host" to hubHost, "x-forwarded-prefix" to "/u/$snowId"),
+                    body = "grant_type=authorization_code&code=$authCode&client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&code_verifier=$verifier&resource=$resourceUrl".toByteArray()
+                )
+            ).body.toString(Charsets.UTF_8)
+        ).getString("access_token")
+
+        val dispatcher = AndroidCapabilityDispatcher(context) { null }
+        assertEquals(
+            "success",
+            dispatcher.workflowEngine.createOrUpdateWorkflow(
+                mapOf(
+                    "workflow_id" to "wf_canon_order",
+                    "steps" to listOf(mapOf("capability" to "android_dnd_toggle", "params" to mapOf("enabled" to true)))
+                ),
+                isUpdate = false
+            )["status"]
+        )
+        val seenParams = mutableListOf<Map<String, Any?>>()
+        val responder = AndroidMcpResponder(
+            oauthManager = oauth,
+            localDeviceIdProvider = { "android-canon" },
+            localSnowIdProvider = { snowId },
+            localCapabilityDispatcher = dispatcher,
+            localActionExecutor = { _, params ->
+                seenParams.add(params ?: emptyMap())
+                mapOf("status" to "SUCCESS", "enabled" to params?.get("enabled")) to null
+            }
+        )
+
+        fun postRaw(rawBody: String, sess: String? = null) = runBlocking {
+            val h = linkedMapOf(
+                "Authorization" to "Bearer $bearer",
+                "x-forwarded-proto" to "https",
+                "x-forwarded-host" to hubHost,
+                "x-forwarded-prefix" to "/u/$snowId"
+            )
+            if (sess != null) h["Mcp-Session-Id"] = sess
+            responder.handleForwardedHttp(McpHttpRequest("POST", "/mcp", headers = h, body = rawBody.toByteArray()))
+        }
+
+        val sess = postRaw("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}""")
+            .headers["Mcp-Session-Id"]!!
+
+        // Initial run passes nested params with keys in order {z, meta:{d, b}}
+        val pauseResp = JSONObject(
+            postRaw(
+                """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"snow_workflow_run","arguments":{"workflow_id":"wf_canon_order","params":{"z":"last","meta":{"d":2,"b":1}}}}}""",
+                sess
+            ).bodyText()
+        ).getJSONObject("result")
+        val pauseJson = JSONObject(pauseResp.getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals("PENDING_APPROVAL", pauseJson.getString("status"))
+        val runId = pauseJson.getString("run_id")
+        val apprId = pauseJson.getString("approval_request_id")
+        assertTrue(responder.approveToolRequest(apprId))
+
+        // Resume passes identical params with completely reordered keys {meta:{b, d}, z}
+        val resumeResp = JSONObject(
+            postRaw(
+                """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"snow_workflow_run","arguments":{"workflow_id":"wf_canon_order","run_id":"$runId","approval_id":"$apprId","params":{"meta":{"b":1,"d":2},"z":"last"}}}}""",
+                sess
+            ).bodyText()
+        ).getJSONObject("result")
+        assertFalse("Reordered parameter keys must match canonical workflow_step approval hash", resumeResp.getBoolean("isError"))
+        val resumeJson = JSONObject(resumeResp.getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals("success", resumeJson.getString("status"))
+        assertEquals(1, seenParams.size)
+    }
+
+    @Test
+    fun track2LinkShareHandlerRejectsBlankHostUrl() {
+        val handler = LinkShareHandler(context)
+        val res = handler.handleShareLink("https:///bad", null)
+        assertEquals("error", res["status"])
+        assertEquals("MALFORMED_URL", res["error"])
+
+        val resMissingHostPort = handler.handleShareLink("http://:8080/bad", null)
+        assertEquals("error", resMissingHostPort["status"])
+        assertEquals("MALFORMED_URL", resMissingHostPort["error"])
+    }
+
+    @Test
+    fun track2OneTimeCapturesSupportMultiplexedOnlineRelayedTransport() = runBlocking {
+        class LocalFakeWs(private val req: Request) : WebSocket {
+            var onSend: ((String) -> Boolean)? = null
+            override fun request(): Request = req
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean = onSend?.invoke(text) ?: true
+            override fun send(bytes: okio.ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() {}
+        }
+
+        fun kms(
+            store: InMemoryPeerHostCertStorage,
+            cert: AndroidSelfSignedCertGenerator.GeneratedCertResult
+        ): Pair<Array<javax.net.ssl.KeyManager>, String> {
+            val (p12, pass) = store.loadKeyStoreMaterial()!!
+            val ks = java.security.KeyStore.getInstance("PKCS12").apply { load(p12.inputStream(), pass) }
+            val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply { init(ks, pass) }
+            return kmf.keyManagers to cert.fingerprint.replace(":", "")
+        }
+
+        val permContext = object : ContextWrapper(context) {
+            override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
+                PackageManager.PERMISSION_GRANTED
+        }
+
+        val storeA = InMemoryPeerHostCertStorage()
+        val idA = AndroidSelfSignedCertGenerator.loadOrCreate(storeA)
+        val (kmA, fpA) = kms(storeA, idA)
+
+        val storeB = InMemoryPeerHostCertStorage()
+        val idB = AndroidSelfSignedCertGenerator.loadOrCreate(storeB)
+        val (kmB, fpB) = kms(storeB, idB)
+
+        val fwdScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val receivedKinds = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var relayA: RelayClient? = null
+        var relayA2: RelayClient? = null
+        var relayB: RelayClient? = null
+
+        try {
+            suspend fun createConnectedPair(senderDeviceId: String): Pair<RelayClient, RelayClient> {
+                val pinsSender = InMemoryCertPinStorage().apply { pinFingerprintForDevice("peer-ready", fpB) }
+                val pinsPeer = InMemoryCertPinStorage().apply { pinFingerprintForDevice(senderDeviceId, fpA) }
+                lateinit var wsS: LocalFakeWs
+                lateinit var wsP: LocalFakeWs
+                lateinit var listenerS: WebSocketListener
+                lateinit var listenerP: WebSocketListener
+
+                val sender = RelayClient(
+                    relayUrl = "wss://relay.example/v1/relay",
+                    deviceId = senderDeviceId,
+                    groupId = "grp-cap",
+                    ticket = "tick-s",
+                    targetPeerId = "",
+                    certPinStorage = pinsSender,
+                    isClientMode = true,
+                    scope = fwdScope,
+                    usePublicCaForOuterRelay = true
+                ).apply {
+                    keyManagers = kmA
+                    standbyPairingAllowedProvider = { true }
+                    webSocketFactory = { req, listener ->
+                        listenerS = listener
+                        wsS = LocalFakeWs(req).apply {
+                            onSend = { txt ->
+                                val obj = JSONObject(txt)
+                                if (obj.optString("type") == "relay_frame" && obj.optString("target") == "peer-ready") {
+                                    val fwd = JSONObject()
+                                        .put("type", "relay_frame")
+                                        .put("source", senderDeviceId)
+                                        .put("payload_b64", obj.getString("payload_b64"))
+                                        .toString()
+                                    fwdScope.launch { listenerP.onMessage(wsP, fwd) }
+                                }
+                                true
+                            }
+                        }
+                        wsS
+                    }
+                }
+
+                val peer = RelayClient(
+                    relayUrl = "wss://relay.example/v1/relay",
+                    deviceId = "peer-ready",
+                    groupId = "grp-cap",
+                    ticket = "tick-p",
+                    targetPeerId = senderDeviceId,
+                    certPinStorage = pinsPeer,
+                    expectedPeerFingerprint = fpA,
+                    isClientMode = false,
+                    scope = fwdScope,
+                    usePublicCaForOuterRelay = true
+                ).apply {
+                    keyManagers = kmB
+                    standbyPairingAllowedProvider = { true }
+                    cacheStagingDir = File(tempDir, "relay_cap_stage_$senderDeviceId").apply { mkdirs() }
+                    fileReceiveHandler = { _, meta, stagedFile ->
+                        receivedKinds.add(meta["kind"]?.toString().orEmpty())
+                        assertTrue(stagedFile.isFile && stagedFile.length() > 0L)
+                        mapOf("saved_path" to stagedFile.absolutePath)
+                    }
+                    webSocketFactory = { req, listener ->
+                        listenerP = listener
+                        wsP = LocalFakeWs(req).apply {
+                            onSend = { txt ->
+                                val obj = JSONObject(txt)
+                                if (obj.optString("type") == "relay_frame" && obj.optString("target") == senderDeviceId) {
+                                    val fwd = JSONObject()
+                                        .put("type", "relay_frame")
+                                        .put("source", "peer-ready")
+                                        .put("payload_b64", obj.getString("payload_b64"))
+                                        .toString()
+                                    fwdScope.launch { listenerS.onMessage(wsS, fwd) }
+                                }
+                                true
+                            }
+                        }
+                        wsP
+                    }
+                }
+
+                sender.connect()
+                peer.connect()
+                val okResp = Response.Builder().request(wsS.request()).protocol(Protocol.HTTP_1_1).code(101).message("OK").build()
+                listenerS.onOpen(wsS, okResp)
+                listenerP.onOpen(wsP, okResp)
+                listenerS.onMessage(wsS, """{"type":"hello_ack","success":true}""")
+                listenerP.onMessage(wsP, """{"type":"hello_ack","success":true}""")
+                return sender to peer
+            }
+
+            // 1. ScreenCaptureHandler with cold ONLINE_RELAYED (no pre-warmed peerTunnels)
+            val pair1 = createConnectedPair("android-scr")
+            val rA1 = pair1.first
+            val rB1 = pair1.second
+            relayA = rA1
+            relayB = rB1
+            assertEquals(ReachabilityState.ONLINE_RELAYED, rA1.reachabilityState.value)
+            assertFalse("Cold multiplexed relay must have no pre-warmed peerTunnels", rA1.isSessionAndTunnelVerified())
+
+            val screenHandler = ScreenCaptureHandler(permContext) { null }.apply {
+                relayClientProvider = { rA1 }
+            }
+            assertTrue("ScreenCaptureHandler must treat ONLINE_RELAYED as available", screenHandler.isRelayAvailable())
+            assertFalse(screenHandler.isRelayAvailable(null))
+            assertEquals("peer-ready", screenHandler.resolveRelayTargetPeer("  peer-ready  ", rA1))
+            assertEquals("", screenHandler.resolveRelayTargetPeer(null, rA1))
+
+            ScreenCaptureHandler.isConsentGranted = true
+            ScreenCaptureHandler.mockBitmapWriter = { f -> f.writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)) }
+            val scrRes = screenHandler.captureScreen(serverHost = "relay", relayMode = true, targetPeerId = "peer-ready")
+            assertEquals("Screen capture over cold ONLINE_RELAYED failed: $scrRes", true, scrRes["success"])
+            assertEquals("SUCCESS", scrRes["status"])
+            assertEquals("remote_relay", scrRes["transport"])
+
+            // 2. CameraCaptureHandler with its own cold ONLINE_RELAYED (no pre-warmed peerTunnels)
+            rB1.disconnect()
+            val pair2 = createConnectedPair("android-cam")
+            val rA2 = pair2.first
+            val rB2 = pair2.second
+            relayA2 = rA2
+            relayB = rB2
+            assertEquals(ReachabilityState.ONLINE_RELAYED, rA2.reachabilityState.value)
+            assertFalse("Cold multiplexed relay must have no pre-warmed peerTunnels", rA2.isSessionAndTunnelVerified())
+
+            val cameraHandler = CameraCaptureHandler(permContext) { null }.apply {
+                relayClientProvider = { rA2 }
+            }
+            assertTrue("CameraCaptureHandler must treat ONLINE_RELAYED as available", cameraHandler.isRelayAvailable())
+            assertFalse(cameraHandler.isRelayAvailable(null))
+            assertEquals("peer-ready", cameraHandler.resolveRelayTargetPeer("  peer-ready  ", rA2))
+            assertEquals("", cameraHandler.resolveRelayTargetPeer(null, rA2))
+
+            ClipboardHandler.isAppInForeground = true
+            CameraCaptureHandler.isUserInteractionActive = true
+            CameraCaptureHandler.mockPhotoWriter = { f -> f.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte())) }
+            val camRes = cameraHandler.capturePhoto(serverHost = "relay", relayMode = true, targetPeerId = "peer-ready")
+            assertEquals("Camera capture over cold ONLINE_RELAYED failed: $camRes", true, camRes["success"])
+            assertEquals("SUCCESS", camRes["status"])
+            assertEquals("remote_relay", camRes["transport"])
+            assertEquals(listOf("screenshot", "camera_photo"), receivedKinds.toList())
+        } finally {
+            ScreenCaptureHandler.resetConsent()
+            CameraCaptureHandler.resetInteraction()
+            ClipboardHandler.isAppInForeground = false
+            relayA?.disconnect()
+            relayA2?.disconnect()
+            relayB?.disconnect()
+            fwdScope.cancel()
+        }
     }
 }

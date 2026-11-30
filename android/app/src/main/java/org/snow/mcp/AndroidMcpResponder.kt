@@ -109,6 +109,48 @@ class AndroidMcpResponder(
             "token", "auth_token", "hub_token", "bootstrap_token", "refresh_token", "access_token",
             "seed", "private_key", "recovery_key", "cert_fingerprint", "tls_pin", "secret", "ipc_secret"
         )
+
+        private fun canonicalObjectEntries(entries: Iterable<Pair<String, Any?>>): String {
+            val sorted = java.util.TreeMap<String, Any?>()
+            for ((k, v) in entries) {
+                sorted[k] = v
+            }
+            return sorted.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+                "${JSONObject.quote(k)}:${canonicalJsonString(v)}"
+            }
+        }
+
+        internal fun canonicalJsonString(value: Any?): String = when (value) {
+            null, JSONObject.NULL -> "null"
+            is Boolean -> value.toString()
+            is Double -> if (value.isFinite()) value.toString() else "null"
+            is Float -> if (value.isFinite()) value.toString() else "null"
+            is Number -> value.toString()
+            is String -> JSONObject.quote(value)
+            is JSONObject -> {
+                val entries = ArrayList<Pair<String, Any?>>()
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    entries.add(k to value.opt(k))
+                }
+                canonicalObjectEntries(entries)
+            }
+            is Map<*, *> -> {
+                val entries = value.entries.mapNotNull { (k, v) -> k?.toString()?.let { it to v } }
+                canonicalObjectEntries(entries)
+            }
+            is JSONArray -> (0 until value.length()).joinToString(prefix = "[", postfix = "]", separator = ",") { idx ->
+                canonicalJsonString(value.opt(idx))
+            }
+            is Iterable<*> -> value.joinToString(prefix = "[", postfix = "]", separator = ",") { item ->
+                canonicalJsonString(item)
+            }
+            is Array<*> -> value.joinToString(prefix = "[", postfix = "]", separator = ",") { item ->
+                canonicalJsonString(item)
+            }
+            else -> JSONObject.quote(value.toString())
+        }
     }
 
     private data class McpSession(
@@ -903,7 +945,7 @@ class AndroidMcpResponder(
                 sanitizedParams[k] = v
             }
         }
-        val paramsHash = AndroidOAuthManager.sha256Hex(JSONObject(sanitizedParams).toString())
+        val paramsHash = AndroidOAuthManager.sha256Hex(canonicalJsonString(sanitizedParams))
 
         val approvalId = (rawArgs["approval_id"] as? String)?.trim().orEmpty()
         if (approvalId.isEmpty()) {
@@ -1724,7 +1766,7 @@ class AndroidMcpResponder(
                     approvalGate = { wfId, stepIndex, stepAction, stepParams, stepTarget ->
                         val now = clockMs()
                         val stepParamsHash = AndroidOAuthManager.sha256Hex(
-                            "$wfId:$stepIndex:$stepAction:${JSONObject(stepParams)}"
+                            "$wfId:$stepIndex:$stepAction:${canonicalJsonString(stepParams)}"
                         )
                         val validSupplied = if (suppliedApproval.isNotEmpty() && !consumedApprovalForThisCall) {
                             val rec = approvals[suppliedApproval]

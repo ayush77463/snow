@@ -234,4 +234,58 @@ class PairingFlowTest {
         assertTrue((captured as PairingState.Error).message.contains("Invalid QR handshake token"))
         client.teardown()
     }
+
+    @Test
+    fun testStaleSubmissionLockRecoveryForHandshakeTokenAndUnpair() {
+        val sentActions = mutableListOf<String>()
+        val fakeWs = object : okhttp3.WebSocket {
+            override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://192.168.1.50:8765").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean {
+                val obj = org.json.JSONObject(text)
+                sentActions.add(obj.getJSONObject("payload").getString("action"))
+                return true
+            }
+            override fun send(bytes: okio.ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() {}
+        }
+
+        val client = org.snow.network.SnowWebSocketClient(useTls = true)
+        client.autoReconnectEnabled = false
+        client.javaClass.getDeclaredField("webSocket").apply { isAccessible = true }.set(client, fakeWs)
+        client.javaClass.getDeclaredField("targetHost").apply { isAccessible = true }.set(client, "192.168.1.50")
+        val connStateField = client.javaClass.getDeclaredField("_connectionState").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val connStateFlow = connStateField.get(client) as kotlinx.coroutines.flow.MutableStateFlow<org.snow.network.ConnectionState>
+        connStateFlow.value = org.snow.network.ConnectionState.CONNECTED
+
+        var nowMs = 100_000L
+        flow.clockMs = { nowMs }
+
+        try {
+            // 1. Initial handshake submission acquires lock
+            assertTrue(flow.submitHandshakeToken("htok_valid_0123456789abcdef", "SNW-NET-1122AABB", client))
+            assertEquals(1, sentActions.size)
+
+            // 2. Within 5s window (1s elapsed), duplicate handshake/unpair/pin must be blocked
+            nowMs = 101_000L
+            assertFalse(flow.submitHandshakeToken("htok_valid_0123456789abcdef", "SNW-NET-1122AABB", client))
+            assertFalse(flow.unpair(client))
+
+            // 3. Past 5s window (> 5000ms), submitHandshakeToken recovers from stalled submission
+            nowMs = 105_001L
+            assertTrue(flow.submitHandshakeToken("htok_valid_0123456789abcdef", "SNW-NET-1122AABB", client))
+            assertEquals(2, sentActions.size)
+
+            // 4. Immediately after (>0ms, <=5000ms), unpair is blocked, then recovers after >5000ms
+            nowMs = 107_000L
+            assertFalse(flow.unpair(client))
+            nowMs = 110_002L
+            assertTrue(flow.unpair(client))
+            assertEquals(listOf("pair_request", "pair_request", "unpair_request"), sentActions)
+        } finally {
+            client.teardown()
+        }
+    }
 }

@@ -79,6 +79,13 @@ class LinkShareHandler(
                     "message" to "Only http:// and https:// URL schemes are permitted."
                 )
             }
+            if (javaUri.host.isNullOrBlank()) {
+                return mapOf(
+                    "status" to "error",
+                    "error" to "MALFORMED_URL",
+                    "message" to "URL must specify a valid host."
+                )
+            }
 
             val parsedUri = try {
                 Uri.parse(cleanUrl)

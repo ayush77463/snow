@@ -2038,5 +2038,321 @@ class TestTrack1OptimizationAndHardening(unittest.TestCase):
             asyncio.run(_run_gw())
 
 
+class TestV710FinalBugfixesAndPrototypes(unittest.TestCase):
+    """Verify shell-chaining guard, 64-bit Win32 prototypes, file_write parity, and updater/tray polish."""
+
+    def test_01_shell_chaining_blocked_in_terminal_and_approval(self) -> None:
+        from snow.capabilities.windows.terminal import (
+            SHELL_CHAIN_RE,
+            TerminalSecurityTier,
+            WindowsTerminalExecutor,
+        )
+        from snow.security.approval import ApprovalPolicyEngine
+        from snow.security.context import ExecutionContext, ExecutionPrincipal
+
+        executor = WindowsTerminalExecutor()
+        approval = ApprovalPolicyEngine()
+        ai_ctx = ExecutionContext(principal=ExecutionPrincipal.AI_MCP, origin="mcp")
+
+        chained_payloads = [
+            "echo hi && shutdown /s /t 0",
+            "echo hi & calc.exe",
+            "echo hi | findstr hi",
+            "echo hi; calc.exe",
+            "echo hi > out.txt",
+            "echo hi < in.txt",
+            "echo `whoami`",
+            "echo $(whoami)",
+            "echo hi\ncalc.exe",
+            "echo hi\rcalc.exe",
+        ]
+        for cmd in chained_payloads:
+            self.assertIsNotNone(SHELL_CHAIN_RE.search(cmd), f"Expected SHELL_CHAIN_RE match for {cmd!r}")
+            tier = executor.classify_command(cmd, ctx=ai_ctx)
+            self.assertNotEqual(tier, TerminalSecurityTier.READ_ONLY, f"Must not be READ_ONLY: {cmd!r}")
+
+            for action in ("windows_terminal_exec", "snow_windows_terminal_exec", "desktop_exec"):
+                req_app, reason, risk = approval.evaluate_policy(action, {"command": cmd}, ai_ctx)
+                self.assertTrue(req_app, f"{action} must require approval for {cmd!r}")
+                self.assertEqual(risk, "HIGH")
+                self.assertIn("owner approval", reason or "")
+
+        # Specifically verify dangerous chained shutdown falls back to OWNER_CONFIRMED
+        self.assertEqual(
+            executor.classify_command("echo hi && shutdown /s /t 0", ctx=ai_ctx),
+            TerminalSecurityTier.OWNER_CONFIRMED,
+        )
+
+        # Plain single echo / Write-Output remains READ_ONLY and auto-allowed
+        for safe_cmd in ("echo hello", "Write-Output hello"):
+            self.assertIsNone(SHELL_CHAIN_RE.search(safe_cmd))
+            self.assertEqual(executor.classify_command(safe_cmd, ctx=ai_ctx), TerminalSecurityTier.READ_ONLY)
+            for action in ("windows_terminal_exec", "snow_windows_terminal_exec", "desktop_exec"):
+                req_app, reason, risk = approval.evaluate_policy(action, {"command": safe_cmd}, ai_ctx)
+                self.assertFalse(req_app)
+                self.assertIsNone(reason)
+                self.assertEqual(risk, "LOW")
+
+    def test_02_windows_file_write_approval_id_and_mcp_error_data_parity(self) -> None:
+        from snow.capabilities.engine import CapabilityResponse
+        from snow.mcp.bridge import SnowMcpBridge
+        from snow.mcp.tools import register_all_tools
+
+        # 1. Verify SnowMcpBridge.windows_file_write forwards approval_id into CapabilityEngine params
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.dict(os.environ, {"SNOW_DATA_DIR": tmpdir}):
+            bridge = SnowMcpBridge(
+                secret_path=Path(tmpdir) / "ipc.secret",
+                allowed_roots=[Path(tmpdir)],
+                auto_start_core=False,
+            )
+            bridge.daemon_manager = MagicMock()
+            bridge.daemon_manager.is_ipc_ready = AsyncMock(return_value=False)
+            bridge.capability_engine = MagicMock()
+            bridge.capability_engine.execute = AsyncMock(
+                return_value=CapabilityResponse(success=True, status="SUCCESS", data={"written": True})
+            )
+
+            asyncio.run(
+                bridge.windows_file_write(
+                    file_path="note.txt",
+                    content="hello",
+                    device_id="peer-win",
+                    approval_id="apr-999",
+                )
+            )
+            req_passed = bridge.capability_engine.execute.call_args.args[0]
+            self.assertEqual(req_passed.action, "windows_file_write")
+            self.assertEqual(req_passed.params.get("approval_id"), "apr-999")
+            self.assertEqual(req_passed.params.get("device_id"), "peer-win")
+
+            # Empty approval_id is not injected
+            asyncio.run(bridge.windows_file_write(file_path="note.txt", content="hello"))
+            req_plain = bridge.capability_engine.execute.call_args.args[0]
+            self.assertNotIn("approval_id", req_plain.params)
+
+        # 2. Verify tools.py preserves approval_id forwarding and error data on APPROVAL_REQUIRED
+        captured_tools: dict[str, Any] = {}
+
+        class _CaptureServer:
+            def tool(self, name: str, description: str = "", **kwargs):
+                def _dec(fn):
+                    captured_tools[name] = fn
+                    return fn
+                return _dec
+
+            def resource(self, uri: str, description: str = ""):
+                return lambda fn: fn
+
+        approval_data = {
+            "request_id": "req-abc",
+            "approval_request_id": "req-abc",
+            "next_action": "Ask owner, then retry with approval_id='req-abc'.",
+        }
+        approval_result = {
+            "success": False,
+            "status": "APPROVAL_REQUIRED",
+            "error": approval_data["next_action"],
+            "data": approval_data,
+        }
+
+        fake_bridge = MagicMock(spec=SnowMcpBridge)
+        fake_bridge.windows_file_write = AsyncMock(return_value=approval_result)
+        fake_bridge.android_launch_app = AsyncMock(return_value=approval_result)
+        fake_bridge.android_notification_dismiss = AsyncMock(return_value=approval_result)
+        register_all_tools(_CaptureServer(), fake_bridge)
+        self.assertEqual(len(captured_tools), 70)
+
+        for tool_name, kwargs in (
+            ("snow_windows_file_write", {"file_path": "a.txt", "content": "hi", "approval_id": "req-abc"}),
+            ("snow_android_launch_app", {"package_name": "org.snow"}),
+            ("snow_android_notification_dismiss", {"key": "notif-1"}),
+        ):
+            raw_out = asyncio.run(captured_tools[tool_name](**kwargs))
+            self.assertNotIn("\n", raw_out)
+            self.assertNotIn(": ", raw_out)
+            parsed = json.loads(raw_out)
+            self.assertFalse(parsed["success"])
+            self.assertEqual(parsed["status"], "APPROVAL_REQUIRED")
+            self.assertEqual(parsed["data"]["request_id"], "req-abc")
+            self.assertEqual(parsed["data"]["approval_request_id"], "req-abc")
+            self.assertIn("approval_id='req-abc'", parsed["data"]["next_action"])
+
+        fake_bridge.windows_file_write.assert_awaited_with(
+            file_path="a.txt",
+            content="hi",
+            overwrite=False,
+            max_bytes=262144,
+            device_id="",
+            approval_id="req-abc",
+        )
+
+        # When data is None, "data" key is omitted cleanly
+        fake_bridge.android_launch_app = AsyncMock(
+            return_value={"success": False, "status": "ERROR", "error": "boom", "data": None}
+        )
+        no_data_out = json.loads(asyncio.run(captured_tools["snow_android_launch_app"](package_name="org.snow")))
+        self.assertNotIn("data", no_data_out)
+
+    def test_03_updater_single_quote_escape_and_tray_icon_reuse(self) -> None:
+        from snow.tray.app import SnowTrayApp
+        from snow.updater import verify_authenticode_or_pe
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            installer = Path(tmpdir) / "O'Connor_snow_setup.exe"
+            installer.write_bytes(b"MZ\x90\x00")
+            fake_proc = MagicMock(stdout="Valid\n", returncode=0)
+            with patch("sys.platform", "win32"), patch("subprocess.run", return_value=fake_proc) as mock_run:
+                ok = verify_authenticode_or_pe(installer)
+                self.assertTrue(ok)
+                cmd_list = mock_run.call_args.args[0]
+                ps_cmd = cmd_list[-1]
+                self.assertIn("O''Connor_snow_setup.exe", ps_cmd)
+                self.assertNotIn("O'Connor_snow_setup.exe", ps_cmd)
+
+        if os.name == "nt":
+            import ctypes
+            app = SnowTrayApp(headless=False, auto_start_core=False)
+            seen_nid_hicons: list[int] = []
+
+            def _capture_notify(_msg, _nid_ptr):
+                if app._nid is not None and not seen_nid_hicons:
+                    seen_nid_hicons.append(int(app._nid.hIcon))
+                return 1
+
+            with patch.object(app, "_acquire_single_instance_mutex", return_value=True), \
+                 patch.object(app, "refresh_status"), \
+                 patch.object(app, "_resolve_snow_icon", return_value=424242) as mock_icon, \
+                 patch.object(ctypes.windll.user32, "RegisterClassExW", return_value=1), \
+                 patch.object(ctypes.windll.user32, "CreateWindowExW", return_value=12345), \
+                 patch.object(ctypes.windll.user32, "LoadCursorW", return_value=100), \
+                 patch("ctypes.windll.shell32.Shell_NotifyIconW", side_effect=_capture_notify), \
+                 patch.object(ctypes.windll.user32, "GetMessageW", return_value=0), \
+                 patch.object(ctypes.windll.user32, "PostMessageW", return_value=1):
+                rc = app.run()
+                self.assertEqual(rc, 0)
+                mock_icon.assert_called_once()
+                self.assertEqual(seen_nid_hicons, [424242])
+
+    def test_04_win32_64bit_handle_prototypes(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only ctypes wintypes test.")
+
+        import ctypes
+        from ctypes import wintypes
+        from snow.capabilities.windows import media, system
+
+        # 1. Active window with 64-bit HWND (> 32-bit INT_MAX)
+        fg_hwnd_64 = 0x00007FF812345678
+        mock_user32 = MagicMock()
+        mock_user32.GetForegroundWindow.return_value = fg_hwnd_64
+        mock_user32.GetWindowTextLengthW.return_value = 0
+        with patch("ctypes.windll.user32", mock_user32):
+            res = system._default_active_window_win32()
+            self.assertTrue(res["available"])
+            self.assertEqual(res["hwnd"], fg_hwnd_64)
+            self.assertEqual(mock_user32.GetForegroundWindow.restype, wintypes.HWND)
+            self.assertEqual(mock_user32.GetWindowTextLengthW.argtypes, [wintypes.HWND])
+            self.assertEqual(
+                mock_user32.GetWindowTextW.argtypes,
+                [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int],
+            )
+            self.assertEqual(
+                mock_user32.GetWindowThreadProcessId.argtypes,
+                [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)],
+            )
+
+        # 2. Notify Win32 prototypes
+        mock_u32_n = MagicMock()
+        mock_u32_n.CreateWindowExW.return_value = 0x100000001
+        mock_u32_n.LoadIconW.return_value = 0x200000002
+        mock_s32_n = MagicMock()
+        mock_s32_n.Shell_NotifyIconW.return_value = 1
+        mock_k32_n = MagicMock()
+        mock_k32_n.GetModuleHandleW.return_value = 0x300000003
+        with patch("ctypes.windll.user32", mock_u32_n), \
+             patch("ctypes.windll.shell32", mock_s32_n), \
+             patch("ctypes.windll.kernel32", mock_k32_n):
+            nres = system._default_notify_win32("Title", "Body")
+            self.assertTrue(nres["success"])
+            self.assertEqual(mock_k32_n.GetModuleHandleW.restype, wintypes.HMODULE)
+            self.assertEqual(mock_u32_n.CreateWindowExW.restype, wintypes.HWND)
+            self.assertEqual(mock_u32_n.LoadIconW.restype, wintypes.HICON)
+            self.assertEqual(mock_u32_n.DestroyWindow.argtypes, [wintypes.HWND])
+            self.assertEqual(mock_s32_n.Shell_NotifyIconW.restype, wintypes.BOOL)
+
+        # 3. List & Focus window Win32 prototypes
+        mock_u32_lf = MagicMock()
+        mock_u32_lf.GetForegroundWindow.return_value = fg_hwnd_64
+        mock_u32_lf.IsWindow.return_value = 1
+        mock_u32_lf.IsIconic.return_value = 0
+        mock_u32_lf.SetForegroundWindow.return_value = 1
+        with patch("ctypes.windll.user32", mock_u32_lf), \
+             patch.object(system, "_default_list_windows_win32", return_value={
+                 "success": True,
+                 "windows": [{"hwnd": fg_hwnd_64, "window_title": "Test", "process_name": "app.exe", "process_id": 1}],
+             }):
+            fres = system._default_focus_window_win32(hwnd=fg_hwnd_64)
+            self.assertTrue(fres["success"])
+            self.assertEqual(mock_u32_lf.IsWindow.argtypes, [wintypes.HWND])
+            self.assertEqual(mock_u32_lf.ShowWindow.argtypes, [wintypes.HWND, ctypes.c_int])
+            self.assertEqual(mock_u32_lf.BringWindowToTop.argtypes, [wintypes.HWND])
+            self.assertEqual(mock_u32_lf.SetForegroundWindow.argtypes, [wintypes.HWND])
+
+        # 4. Hotkey SendInput prototypes
+        mock_u32_hk = MagicMock()
+        mock_u32_hk.SendInput.return_value = 4
+        with patch("ctypes.windll.user32", mock_u32_hk):
+            hres = system._default_send_hotkey_win32("win+d")
+            self.assertTrue(hres["success"])
+            self.assertEqual(
+                mock_u32_hk.SendInput.argtypes,
+                [wintypes.UINT, ctypes.POINTER(system._INPUT), ctypes.c_int],
+            )
+            self.assertEqual(mock_u32_hk.SendInput.restype, wintypes.UINT)
+
+        # 5. Set brightness prototypes (MonitorFromWindow & dxva2 HMONITOR/HANDLE)
+        mock_u32_br = MagicMock()
+        mock_u32_br.GetForegroundWindow.return_value = fg_hwnd_64
+        mock_u32_br.MonitorFromWindow.return_value = 0x00007FF8ABCDEF01
+        mock_dxva2 = MagicMock()
+        mock_dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.return_value = 0
+        with patch("ctypes.windll.user32", mock_u32_br), patch("ctypes.windll.dxva2", mock_dxva2):
+            bres = system._default_set_brightness_win32(50)
+            self.assertFalse(bres["success"])
+            self.assertEqual(mock_u32_br.GetDesktopWindow.restype, wintypes.HWND)
+            self.assertEqual(mock_u32_br.MonitorFromWindow.argtypes, [wintypes.HWND, wintypes.DWORD])
+            self.assertEqual(mock_u32_br.MonitorFromWindow.restype, wintypes.HMONITOR)
+            self.assertEqual(
+                mock_dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.argtypes,
+                [wintypes.HMONITOR, ctypes.POINTER(wintypes.DWORD)],
+            )
+            self.assertEqual(
+                mock_dxva2.SetMonitorBrightness.argtypes,
+                [wintypes.HANDLE, wintypes.DWORD],
+            )
+
+        # 6. Media ole32 CoInitialize / CoCreateInstance prototypes
+        mock_ole32 = MagicMock()
+        mock_ole32.CoInitialize.return_value = 0
+        mock_ole32.CoCreateInstance.return_value = -2147467259  # E_FAIL cleanly stops after checking prototypes
+        with patch("ctypes.windll.ole32", mock_ole32):
+            with self.assertRaises(OSError):
+                media._with_endpoint_volume(lambda *_: None)
+            self.assertEqual(mock_ole32.CoInitialize.argtypes, [wintypes.LPVOID])
+            self.assertEqual(mock_ole32.CoInitialize.restype, ctypes.c_long)
+            self.assertEqual(mock_ole32.CoCreateInstance.restype, ctypes.c_long)
+            self.assertEqual(len(mock_ole32.CoCreateInstance.argtypes), 5)
+            self.assertEqual(mock_ole32.CoUninitialize.restype, None)
+
+        # 7. Real Win32 execution on Windows configures real _FuncPtr prototypes cleanly
+        real_active = system._default_active_window_win32()
+        self.assertIn("status", real_active)
+        real_list = system._default_list_windows_win32(limit=3)
+        self.assertTrue(real_list["success"])
+        self.assertIs(ctypes.windll.user32.GetForegroundWindow.restype, wintypes.HWND)
+        self.assertIs(ctypes.windll.user32.EnumWindows.restype, wintypes.BOOL)
+
+
 if __name__ == "__main__":
     unittest.main()
