@@ -76,7 +76,7 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             created_at="2026-11-27T00:00:00Z",
             snow_id="SNW-PRAA-0001",
         )
-        # Case 1: Standalone + Standalone -> FORMED
+        # Case 1: Standalone + Standalone -> CONSENT_PENDING -> mutual consent forms network
         pin1 = self.core.ws_server.pairing_manager.generate_pin(display_to_stderr=False)
         c1 = SnowPeerClient(
             host="127.0.0.1",
@@ -87,12 +87,17 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
         res1 = await c1.connect(pin=pin1, client_network_id=None)
         await c1.close()
         self.assertTrue(res1.success, msg=res1.error)
-        self.assertEqual(res1.network_action, "FORMED")
-        self.assertEqual(res1.relationship, "member")
-        self.assertTrue(is_valid_network_id(res1.network_id))
-        formed_net = res1.network_id
+        self.assertEqual(res1.network_action, "CONSENT_PENDING")
+        self.assertEqual(res1.relationship, "direct_peer")
+        self.assertIsNone(res1.network_id)
+        self.assertTrue(res1.membership_proposal_id)
+        self.db.cast_membership_vote(res1.membership_proposal_id, self.host_ident.device_id, "approve")
+        settled1 = self.db.cast_membership_vote(res1.membership_proposal_id, peer_a.device_id, "approve")
+        self.assertEqual(settled1["status"], "APPROVED_FULL")
+        formed_net = settled1["resulting_network_id"]
+        self.assertTrue(is_valid_network_id(formed_net))
 
-        # Case 2a: Existing host network + Standalone client -> JOINED
+        # Case 2a: Existing host network + Standalone client -> CONSENT_PENDING -> per-member consent joins
         peer_b = DeviceIdentity(
             device_id=str(uuid.uuid4()),
             device_name="Peer-B",
@@ -109,8 +114,14 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
         res2 = await c2.connect(pin=pin2, client_network_id=None)
         await c2.close()
         self.assertTrue(res2.success)
-        self.assertEqual(res2.network_action, "JOINED")
-        self.assertEqual(res2.network_id, formed_net)
+        self.assertEqual(res2.network_action, "CONSENT_PENDING")
+        self.assertIsNone(res2.network_id)
+        self.assertTrue(res2.membership_proposal_id)
+        self.db.cast_membership_vote(res2.membership_proposal_id, self.host_ident.device_id, "approve")
+        self.db.cast_membership_vote(res2.membership_proposal_id, peer_a.device_id, "approve")
+        settled2 = self.db.cast_membership_vote(res2.membership_proposal_id, peer_b.device_id, "approve")
+        self.assertEqual(settled2["status"], "APPROVED_FULL")
+        self.assertEqual(settled2["resulting_network_id"], formed_net)
 
         # Case 3: Existing host + Same network client -> SAME_NETWORK
         peer_c = DeviceIdentity(
@@ -148,18 +159,26 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
         )
         res4 = await c4.connect(pin=pin4, client_network_id=other_net)
         self.assertTrue(res4.success)
-        self.assertEqual(res4.network_action, "DECISION_REQUIRED")
+        self.assertEqual(res4.network_action, "CONSENT_PENDING")
         self.assertTrue(res4.network_conflict)
         self.assertEqual(res4.relationship, "external_network")
         self.assertEqual(res4.network_id, formed_net)
-        tx_id = res4.merge_tx_id
-        self.assertTrue(tx_id)
+        self.assertTrue(res4.membership_proposal_id)
         await c4.close()
 
         # Host network MUST NOT be silently overwritten
         self.assertEqual(self.db.get_active_network()["network_id"], formed_net)
         rec_d = self.db.get_paired_device(peer_d.device_id)
         self.assertEqual(rec_d.relationship, "external_network")
+
+        # Verify legacy merge tx authorization semantics directly alongside v7.1.1 proposal
+        tx_id = self.db.propose_network_merge(
+            source_network_id=formed_net,
+            target_network_id=other_net,
+            surviving_network_id=formed_net,
+            source_owner_device_id=self.host_ident.device_id,
+            target_owner_device_id=peer_d.device_id,
+        )["tx_id"]
 
         # Non-owner ('peer') MUST NOT be permitted to approve merge
         non_owner_dev = str(uuid.uuid4())
@@ -273,8 +292,14 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
         res = await cx.connect(pin=pin, client_network_id="SNW-NET-DDDD4444")
         await cx.close()
         self.assertTrue(res.success)
-        self.assertEqual(res.network_action, "ADOPTED")
-        self.assertEqual(res.network_id, "SNW-NET-DDDD4444")
+        self.assertEqual(res.network_action, "CONSENT_PENDING")
+        self.assertIsNone(res.network_id)
+        self.assertIsNone(self.db.get_active_network())
+        self.assertTrue(res.membership_proposal_id)
+        self.db.cast_membership_vote(res.membership_proposal_id, self.host_ident.device_id, "approve")
+        settled = self.db.cast_membership_vote(res.membership_proposal_id, peer_x.device_id, "approve")
+        self.assertEqual(settled["status"], "APPROVED_FULL")
+        self.assertEqual(settled["resulting_network_id"], "SNW-NET-DDDD4444")
         self.assertEqual(self.db.get_active_network()["network_id"], "SNW-NET-DDDD4444")
 
 

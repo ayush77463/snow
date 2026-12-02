@@ -727,7 +727,20 @@ class SnowIpcServer:
                     }, now_authed
 
                 if op == "network_proposals_list":
-                    props = db_mgr.list_pending_membership_proposals() if hasattr(db_mgr, "list_pending_membership_proposals") else []
+                    include_voted = bool(payload.get("include_voted", False))
+                    req_voter = (
+                        None
+                        if payload.get("all")
+                        else (str(payload.get("voter_device_id") or local_dev_id or "").strip() or None)
+                    )
+                    props = (
+                        db_mgr.list_pending_membership_proposals(
+                            voter_device_id=req_voter,
+                            include_voted=include_voted,
+                        )
+                        if hasattr(db_mgr, "list_pending_membership_proposals")
+                        else []
+                    )
                     return {
                         "version": IPC_PROTOCOL_VERSION,
                         "request_id": request_id,
@@ -740,11 +753,14 @@ class SnowIpcServer:
 
                 if op == "network_proposal_create":
                     net_id = str(payload.get("target_network_id") or payload.get("network_id") or "").strip().upper()
-                    src_net_id = str(payload.get("source_network_id") or "").strip().upper() or None
-                    cand_id = str(payload.get("candidate_device_id") or "").strip()
-                    cand_name = str(payload.get("candidate_device_name") or cand_id).strip()
+                    src_net_id = str(payload.get("source_network_id") or "").strip().upper() or ""
+                    cand_id = str(payload.get("candidate_device_id") or payload.get("target_device_id") or "").strip()
+                    cand_name = str(payload.get("candidate_device_name") or payload.get("candidate_name") or cand_id).strip()
                     cand_snow = str(payload.get("candidate_snow_id") or "").strip().upper()
-                    action_type = str(payload.get("action_type") or "join_network").strip().lower()
+                    raw_action = payload.get("action_type") or payload.get("proposal_type") or "join_network"
+                    action_type = str(raw_action).strip().lower()
+                    if action_type == "merge_network":
+                        action_type = "merge_networks"
                     # Never trust caller-supplied required_voter_ids; DB derives voters authoritatively.
                     prop = db_mgr.create_network_membership_proposal(
                         target_network_id=net_id,

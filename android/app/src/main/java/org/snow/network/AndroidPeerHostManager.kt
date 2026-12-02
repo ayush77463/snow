@@ -406,9 +406,10 @@ class AndroidPeerHostManager(
                 if (candidateId.isBlank()) {
                     return null to SnowError(ErrorCode.INVALID_PAYLOAD, "Missing candidate_device_id.")
                 }
-                val rawType = (payload["proposal_type"] as? String)?.trim()?.lowercase()
+                val rawType = ((payload["proposal_type"] as? String) ?: (payload["action_type"] as? String))?.trim()?.lowercase()
                 val proposalType = when {
-                    rawType in listOf("form_network", "join_network", "invite_peers", "merge_network") -> rawType!!
+                    rawType == "merge_network" || rawType == "merge_networks" -> "merge_network"
+                    rawType in listOf("form_network", "join_network", "invite_peers") -> rawType!!
                     sourceNetId != null && targetNetId != null -> "merge_network"
                     targetNetId != null -> "join_network"
                     else -> "form_network"
@@ -419,12 +420,14 @@ class AndroidPeerHostManager(
                         return null to SnowError(ErrorCode.UNAUTHORIZED, "Caller '$cleanSource' is not authorized.")
                     }
                 }
+                val candName = ((payload["candidate_name"] as? String) ?: (payload["candidate_device_name"] as? String))
+                    ?.trim()?.takeIf { it.isNotBlank() } ?: candidateId
                 val prop = eng.createOrReuseProposal(
                     proposalType = proposalType,
                     targetNetworkId = targetNetId,
                     sourceNetworkId = sourceNetId,
                     candidateDeviceId = candidateId,
-                    candidateName = (payload["candidate_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: candidateId,
+                    candidateName = candName,
                     candidateSnowId = (payload["candidate_snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() },
                     sponsorDeviceId = cleanSource,
                     sponsorName = cleanSource
@@ -459,7 +462,7 @@ class AndroidPeerHostManager(
             "network_proposal_event" -> {
                 val eventName = (payload["event"] as? String)?.trim().orEmpty().ifBlank { "proposal_created" }
                 @Suppress("UNCHECKED_CAST")
-                val propMap = (payload["proposal"] as? Map<String, Any?>) ?: emptyMap()
+                val propMap = (payload["proposal"] as? Map<String, Any?>) ?: payload
                 onProposalEvent?.invoke(eventName, propMap)
                 mapOf("status" to "success", "action" to "network_proposal_event") to null
             }
@@ -470,7 +473,8 @@ class AndroidPeerHostManager(
                     "remote", "remote_relay", "remote_only" -> "remote"
                     "wifi", "wifi_lan" -> "wifi"
                     "usb", "usb_adb" -> "usb"
-                    "hotspot", "local_only" -> "hotspot"
+                    "hotspot" -> "hotspot"
+                    "local_only" -> "auto"
                     else -> "auto"
                 }
                 onTransportModeSync?.invoke(cleanSource, reqTargetId, normMode, payload)

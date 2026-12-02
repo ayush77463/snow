@@ -211,7 +211,7 @@ def _is_method_allowed_for_subpath(method: str, fwd_path: str) -> bool:
     if lower == "/oauth" or lower.startswith("/oauth/"):
         return m in ("GET", "POST", "OPTIONS")
     if lower.startswith("/.well-known/"):
-        return m in ("GET", "OPTIONS")
+        return m in ("GET", "HEAD", "OPTIONS")
     if lower.lstrip("/") in _ALLOWED_MCP_SUBPATHS_EXACT:
         return m in ("GET", "HEAD", "OPTIONS")
     return False
@@ -277,7 +277,7 @@ class SnowRelayServer:
         app.router.add_route("*", "/u/{snow_id}/{subpath:.*}", self.handle_mcp_reverse_proxy)
         app.router.add_route("*", "/mcp", self.handle_mcp_reverse_proxy)
         app.router.add_route("*", "/oauth/{subpath:.*}", self.handle_mcp_reverse_proxy)
-        app.router.add_get("/.well-known/{subpath:.*}", self.handle_mcp_reverse_proxy)
+        app.router.add_route("*", "/.well-known/{subpath:.*}", self.handle_mcp_reverse_proxy)
         app.router.add_get("/health", self.handle_health, allow_head=False)
         app.router.add_head("/health", self.handle_health)
         return app
@@ -561,6 +561,9 @@ class SnowRelayServer:
             if not has_live_coord and not has_live_route:
                 return True, False, ""
 
+        if not auth.get("attested") and not auth.get("vouched_peer_snow_ids") and not auth.get("network_public_key"):
+            return True, False, ""
+
         if clean_snow in (auth.get("authorized_snow_ids") or set()):
             return True, False, ""
         if clean_snow in (auth.get("vouched_peer_snow_ids") or set()):
@@ -585,8 +588,18 @@ class SnowRelayServer:
         clean_snow = str(snow_id or "").strip().upper()
         if not is_valid_network_id(clean_nid):
             return
+        valid_peers = {
+            str(p).strip().upper()
+            for p in (peer_snow_ids or [])
+            if is_valid_snow_id(p) and str(p).strip().upper() != clean_snow
+        }
         auth = self._network_authorities.get(clean_nid)
-        if auth is None or (now > float(auth.get("expires_at", 0.0)) and not (auth.get("authorized_snow_ids"))):
+        expired_or_empty = auth is None or (
+            now > float(auth.get("expires_at", 0.0)) and not (auth.get("authorized_snow_ids"))
+        )
+        if expired_or_empty:
+            if not attested and not valid_peers:
+                return
             auth = {
                 "network_id": clean_nid,
                 "authorized_snow_ids": set(),
@@ -598,11 +611,28 @@ class SnowRelayServer:
                 "expires_at": now + max(ttl, 3600.0),
             }
             self._network_authorities[clean_nid] = auth
+        else:
+            is_locked_auth = bool(
+                auth.get("attested")
+                or auth.get("vouched_peer_snow_ids")
+                or auth.get("network_public_key")
+            )
+            if not attested and not valid_peers:
+                if is_locked_auth and clean_snow and is_valid_snow_id(clean_snow):
+                    known_members = (
+                        (auth.get("authorized_snow_ids") or set())
+                        | (auth.get("vouched_peer_snow_ids") or set())
+                        | (auth.get("bootstrap_snow_ids") or set())
+                    )
+                    if clean_snow in known_members:
+                        auth["authorized_snow_ids"].add(clean_snow)
+                        auth["expires_at"] = max(float(auth.get("expires_at", 0.0)), now + max(ttl, 3600.0))
+                return
+
         if clean_snow and is_valid_snow_id(clean_snow):
             auth["authorized_snow_ids"].add(clean_snow)
-            auth["vouchers_by_snow"][clean_snow] = {
-                str(p).strip().upper() for p in (peer_snow_ids or []) if is_valid_snow_id(p)
-            }
+            if valid_peers or clean_snow not in auth["vouchers_by_snow"]:
+                auth["vouchers_by_snow"][clean_snow] = valid_peers
         vouched: Set[str] = set()
         for plist in auth["vouchers_by_snow"].values():
             vouched.update(plist)
@@ -1717,6 +1747,12 @@ class SnowRelayServer:
                 ms = str(member_snow or "").strip().upper()
                 if net_auth is None or not ms:
                     return True
+                if (
+                    not net_auth.get("attested")
+                    and not net_auth.get("vouched_peer_snow_ids")
+                    and not net_auth.get("network_public_key")
+                ):
+                    return True
                 return (
                     ms in (net_auth.get("authorized_snow_ids") or set())
                     or ms in (net_auth.get("vouched_peer_snow_ids") or set())
@@ -2008,6 +2044,10 @@ class SnowRelayServer:
     def _resolve_mcp_target_route(self, request: web.Request) -> tuple[Optional[str], Optional[dict], str, int]:
         """Resolve which active authenticated MCP reverse-tunnel should receive this HTTP request."""
         path_target = (request.match_info.get("snow_id") or "").strip().upper()
+        if not path_target and request.path.startswith("/.well-known/"):
+            m_u = re.search(r"/u/([^/]+)", request.path, re.IGNORECASE)
+            if m_u:
+                path_target = m_u.group(1).strip().upper()
         if path_target:
             if is_valid_network_id(path_target):
                 return self._resolve_network_mcp_candidate(path_target)
@@ -2102,7 +2142,10 @@ class SnowRelayServer:
             k: v for k, v in request.headers.items()
             if k.lower() not in skip_req_headers
         }
-        if request.path.startswith("/u/"):
+        if request.path.startswith("/u/") or (
+            request.path.startswith("/.well-known/")
+            and re.search(r"/u/([^/]+)", request.path, re.IGNORECASE) is not None
+        ):
             fwd_headers["X-Forwarded-Prefix"] = f"/u/{target_route_id}"
             if is_valid_network_id(target_route_id):
                 fwd_headers["X-Snow-Network-Id"] = target_route_id
@@ -2151,7 +2194,11 @@ class SnowRelayServer:
             for k, v in (resp_payload.get("headers") or {}).items()
             if str(k).lower() not in skip_resp_headers
         }
-        return web.Response(status=status_code, body=resp_body, headers=resp_headers)
+        return web.Response(
+            status=status_code,
+            body=None if request.method == "HEAD" else resp_body,
+            headers=resp_headers,
+        )
 
     async def handle_get_presence(self, request: web.Request) -> web.Response:
         """Control plane: query presence of a device or destination group."""

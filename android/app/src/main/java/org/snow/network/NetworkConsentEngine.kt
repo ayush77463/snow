@@ -99,28 +99,34 @@ class NetworkConsentEngine(
             val approvers = votes.filterValues { it == "approve" }.keys.sorted()
             val rejectors = votes.filterValues { it == "reject" }.keys.sorted()
             val pendingVoters = requiredVoterIds.filter { !votes.containsKey(it) }.sorted()
+            val createdIso = Instant.ofEpochMilli(createdAtMs).toString()
             return mapOf(
                 "proposal_id" to proposalId,
                 "proposal_type" to proposalType,
+                "action_type" to proposalType,
                 "network_id" to (targetNetworkId ?: ""),
                 "target_network_id" to (targetNetworkId ?: ""),
                 "source_network_id" to (sourceNetworkId ?: ""),
                 "candidate_device_id" to candidateDeviceId,
                 "candidate_name" to candidateName,
+                "candidate_device_name" to candidateName,
                 "candidate_snow_id" to (candidateSnowId ?: ""),
                 "sponsor_device_id" to sponsorDeviceId,
                 "sponsor_name" to sponsorName,
                 "approval_policy" to POLICY_ALL_MEMBERS,
                 "required_voter_ids" to requiredVoterIds.sorted(),
                 "approvers" to approvers,
+                "approvals" to approvers,
                 "rejectors" to rejectors,
+                "rejections" to rejectors,
                 "pending_voters" to pendingVoters,
                 "votes" to votes.entries.sortedBy { it.key }.map { (k, v) ->
                     mapOf("voter_device_id" to k, "vote" to v)
                 },
                 "status" to status,
                 "resulting_network_id" to resultingNetworkId,
-                "created_at" to Instant.ofEpochMilli(createdAtMs).toString(),
+                "created_at" to createdIso,
+                "created_timestamp" to createdIso,
                 "expires_at" to Instant.ofEpochMilli(expiresAtMs).toString()
             )
         }
@@ -253,6 +259,7 @@ class NetworkConsentEngine(
         val now = clockMillis()
         val normType = when (proposalType.trim().lowercase(Locale.ROOT)) {
             "form_network", "join_network", "invite_peers", "merge_network" -> proposalType.trim().lowercase(Locale.ROOT)
+            "merge_networks" -> "merge_network"
             else -> when {
                 normalizeNetId(sourceNetworkId) != null && normalizeNetId(targetNetworkId) != null -> "merge_network"
                 normalizeNetId(targetNetworkId) != null -> "join_network"
@@ -272,7 +279,7 @@ class NetworkConsentEngine(
                 if (cleanSponsor.isNotBlank()) existingSide.add(cleanSponsor)
                 if (cleanCandidate.isNotBlank()) candidateSide.add(cleanCandidate)
             }
-            "merge_network" -> {
+            "merge_network", "merge_networks" -> {
                 val targetNet = cleanTargetNet?.let { networks[it] }
                 if (targetNet != null && targetNet.memberDeviceIds.isNotEmpty()) {
                     existingSide.addAll(targetNet.memberDeviceIds)
@@ -506,7 +513,7 @@ class NetworkConsentEngine(
                 return true
             }
 
-            "merge_network" -> {
+            "merge_network", "merge_networks" -> {
                 val allApproved = prop.requiredVoterIds.isNotEmpty() &&
                     prop.requiredVoterIds.all { votes[it] == "approve" }
                 if (allApproved) {

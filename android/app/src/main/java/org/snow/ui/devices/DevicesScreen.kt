@@ -499,7 +499,8 @@ private fun DeviceListItem(
                     "wifi_lan", "wifi" -> "wifi"
                     "remote_relay", "remote_only", "remote" -> "remote"
                     "usb", "usb_adb" -> "usb"
-                    "hotspot", "local_only" -> "hotspot"
+                    "hotspot" -> "hotspot"
+                    "local_only" -> "auto"
                     else -> "auto"
                 }
                 val routeMap = transportSnapshot?.routes?.associateBy { it.route } ?: emptyMap()

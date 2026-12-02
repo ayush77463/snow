@@ -1164,10 +1164,21 @@ class SnowWebSocketServer:
             if (session and getattr(session, "device_id", None))
             else str(data.get("sponsor_device_id") or self.device_identity.device_id).strip()
         )
-        action_type = str(data.get("action_type") or "join_network").strip().lower()
         target_net = str(data.get("target_network_id") or data.get("network_id") or "").strip().upper()
         source_net = str(data.get("source_network_id") or "").strip().upper() or None
-        cand_id = str(data.get("candidate_device_id") or "").strip()
+        cand_id = str(data.get("candidate_device_id") or data.get("target_device_id") or "").strip()
+        cand_name = str(data.get("candidate_device_name") or data.get("candidate_name") or cand_id).strip()
+        raw_action = data.get("action_type") or data.get("proposal_type")
+        if not raw_action:
+            if source_net and target_net:
+                raw_action = "merge_networks"
+            elif target_net:
+                raw_action = "join_network"
+            else:
+                raw_action = "form_network"
+        action_type = str(raw_action).strip().lower()
+        if action_type == "merge_network":
+            action_type = "merge_networks"
 
         if action_type == "form_network":
             if not cand_id or not sponsor:
@@ -1221,11 +1232,11 @@ class SnowWebSocketServer:
             prop = self.db_manager.create_network_membership_proposal(
                 target_network_id=target_net,
                 candidate_device_id=cand_id,
-                candidate_device_name=str(data.get("candidate_device_name") or cand_id),
+                candidate_device_name=cand_name,
                 candidate_snow_id=str(data.get("candidate_snow_id") or ""),
                 sponsor_device_id=sponsor,
                 action_type=action_type,
-                source_network_id=source_net,
+                source_network_id=source_net or "",
                 proposal_id=data.get("proposal_id"),
             )
             asyncio.create_task(self.broadcast_network_proposal_event("CREATED", prop))
@@ -1249,7 +1260,10 @@ class SnowWebSocketServer:
             else str(data.get("voter_device_id") or "").strip()
         )
         prop_id = str(data.get("proposal_id") or "").strip()
-        decision = str(data.get("decision") or "").strip().lower()
+        raw_dec = data.get("decision")
+        if raw_dec is None and isinstance(data.get("approve"), bool):
+            raw_dec = "approve" if data.get("approve") else "reject"
+        decision = str(raw_dec or "").strip().lower()
         if not prop_id or not voter or not decision:
             err = SnowMessage.create_error(
                 code=ErrorCode.INVALID_PAYLOAD,
@@ -1318,11 +1332,7 @@ class SnowWebSocketServer:
         if getattr(self, "db_manager", None) is not None and hasattr(self.db_manager, "set_setting"):
             try:
                 if hasattr(self.db_manager, "update_device_connection_mode"):
-                    db_conn_mode = (
-                        "remote_only"
-                        if norm_mode == "remote_relay"
-                        else ("auto" if norm_mode == "auto" else "local_only")
-                    )
+                    db_conn_mode = "remote_only" if norm_mode == "remote_relay" else "auto"
                     self.db_manager.update_device_connection_mode(peer_id, db_conn_mode)
                 self.db_manager.set_setting(f"device_connection_mode:{peer_id}", norm_mode)
                 self.db_manager.set_setting(
@@ -3365,10 +3375,7 @@ class SnowWebSocketServer:
                 membership_proposal_id: Optional[str] = None
                 created_proposal: Optional[dict[str, Any]] = None
                 pairing_mode = str(data.get("pairing_mode") or "").strip().lower()
-                require_mutual_consent = (
-                    action == "pair_verify"
-                    or pairing_mode in ("form_network", "join_network", "invite_peers", "merge_networks", "consent", "network")
-                )
+                require_mutual_consent = pairing_mode != "pair_only"
 
                 if pairing_mode == "pair_only":
                     paired_net_id = None
@@ -3436,18 +3443,28 @@ class SnowWebSocketServer:
                 elif host_net_id is None and client_net_id is not None:
                     # Case 2b: Standalone host pairs with client that belongs to client_net_id
                     if require_mutual_consent and hasattr(self.db_manager, "create_network_membership_proposal"):
-                        prop = self.db_manager.create_network_membership_proposal(
-                            target_network_id="",
-                            candidate_device_id=client_device_id,
-                            candidate_device_name=client_device_name,
-                            candidate_snow_id=str(data.get("snow_id") or "").strip().upper(),
-                            sponsor_device_id=self.device_identity.device_id,
-                            action_type="form_network",
-                        )
+                        try:
+                            prop = self.db_manager.create_network_membership_proposal(
+                                target_network_id=client_net_id,
+                                candidate_device_id=self.device_identity.device_id,
+                                candidate_device_name=self.device_identity.device_name,
+                                candidate_snow_id=str(getattr(self.device_identity, "snow_id", "") or "").strip().upper(),
+                                sponsor_device_id=client_device_id,
+                                action_type="invite_peers",
+                            )
+                        except (KeyError, ValueError):
+                            prop = self.db_manager.create_network_membership_proposal(
+                                target_network_id="",
+                                candidate_device_id=client_device_id,
+                                candidate_device_name=client_device_name,
+                                candidate_snow_id=str(data.get("snow_id") or "").strip().upper(),
+                                sponsor_device_id=self.device_identity.device_id,
+                                action_type="form_network",
+                            )
                         created_proposal = prop
                         membership_proposal_id = prop["proposal_id"]
-                        paired_net_id = client_net_id
-                        paired_rel = "external_network"
+                        paired_net_id = None
+                        paired_rel = "direct_peer"
                         net_action = "CONSENT_PENDING"
                         resp_network_id = None
                     else:
@@ -3480,8 +3497,8 @@ class SnowWebSocketServer:
                         resp_network_id = host_net_id
                     elif require_mutual_consent and hasattr(self.db_manager, "create_network_membership_proposal"):
                         prop = self.db_manager.create_network_membership_proposal(
-                            target_network_id=client_net_id,
-                            source_network_id=host_net_id,
+                            target_network_id=host_net_id,
+                            source_network_id=client_net_id,
                             candidate_device_id=client_device_id,
                             candidate_device_name=client_device_name,
                             candidate_snow_id=str(data.get("snow_id") or "").strip().upper(),

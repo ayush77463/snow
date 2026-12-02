@@ -2617,12 +2617,19 @@ class SnowWebServer:
     async def handle_api_network_proposals_list(self, request: web.Request) -> web.Response:
         """List non-expired pending multi-network membership & invite proposals."""
         try:
+            include_voted = str(request.query.get("include_voted") or "").strip().lower() in ("1", "true", "yes")
             if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
-                ipc_res = await self.bridge.call("network_proposals_list", payload={}, timeout=4.0)
+                ipc_res = await self.bridge.call("network_proposals_list", payload={"include_voted": include_voted}, timeout=4.0)
                 if ipc_res.get("success") and isinstance(ipc_res.get("data"), dict):
                     return web.json_response({"success": True, "proposals": ipc_res["data"].get("proposals", [])})
+            from snow.security.identity import load_or_create_device_identity
             db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
-            props = db_mgr.list_pending_membership_proposals() if db_mgr and hasattr(db_mgr, "list_pending_membership_proposals") else []
+            local_id = load_or_create_device_identity().device_id
+            props = (
+                db_mgr.list_pending_membership_proposals(voter_device_id=local_id, include_voted=include_voted)
+                if db_mgr and hasattr(db_mgr, "list_pending_membership_proposals")
+                else []
+            )
             return web.json_response({"success": True, "proposals": props})
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
@@ -2648,14 +2655,15 @@ class SnowWebServer:
             from snow.security.identity import load_or_create_device_identity
             db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
             local_id = load_or_create_device_identity().device_id
+            raw_act = clean_body.get("action_type") or clean_body.get("proposal_type") or "join_network"
             prop = db_mgr.create_network_membership_proposal(
                 target_network_id=str(clean_body.get("target_network_id") or clean_body.get("network_id") or "").strip().upper(),
-                source_network_id=str(clean_body.get("source_network_id") or "").strip().upper() or None,
-                candidate_device_id=str(clean_body.get("candidate_device_id") or local_id).strip(),
-                candidate_device_name=str(clean_body.get("candidate_device_name") or ""),
+                source_network_id=str(clean_body.get("source_network_id") or "").strip().upper() or "",
+                candidate_device_id=str(clean_body.get("candidate_device_id") or clean_body.get("target_device_id") or local_id).strip(),
+                candidate_device_name=str(clean_body.get("candidate_device_name") or clean_body.get("candidate_name") or ""),
                 candidate_snow_id=str(clean_body.get("candidate_snow_id") or ""),
                 sponsor_device_id=local_id,
-                action_type=str(clean_body.get("action_type") or "join_network"),
+                action_type=str(raw_act),
             )
             return web.json_response({"success": True, "proposal": prop})
         except Exception as exc:

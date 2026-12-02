@@ -248,8 +248,12 @@ class TestM42WinToWinAndRenderHubRendezvous(AioHTTPTestCase):
                 )
             self.assertIsNotNone(client)
             self.assertTrue(pair_res.success, msg=pair_res.error)
-            self.assertEqual(pair_res.network_action, "FORMED")
-            self.assertTrue(is_valid_network_id(pair_res.network_id))
+            self.assertEqual(pair_res.network_action, "CONSENT_PENDING")
+            self.assertTrue(pair_res.membership_proposal_id)
+            host_db.cast_membership_vote(pair_res.membership_proposal_id, host_ident.device_id, "approve")
+            settled_v2 = host_db.cast_membership_vote(pair_res.membership_proposal_id, peer_ident.device_id, "approve")
+            self.assertEqual(settled_v2["status"], "APPROVED_FULL")
+            self.assertTrue(is_valid_network_id(settled_v2.get("resulting_network_id")))
             await client.close()
 
             # Replayed single-use handshake_token fails
@@ -427,7 +431,14 @@ class TestM42WinToWinAndRenderHubRendezvous(AioHTTPTestCase):
             resp = await real_phone.receive_message(host_ident.device_id, timeout=4.0)
             self.assertIsNotNone(resp)
             self.assertEqual(resp.payload.get("status"), "success")
-            self.assertTrue(is_valid_network_id(resp.payload["data"].get("network_id")))
+            pair_payload = resp.payload["data"]
+            self.assertEqual(pair_payload.get("network_action"), "CONSENT_PENDING")
+            prop_id = pair_payload.get("membership_proposal_id")
+            self.assertTrue(prop_id)
+            host_db.cast_membership_vote(prop_id, host_ident.device_id, "approve")
+            settled_rdv = host_db.cast_membership_vote(prop_id, client_uuid, "approve")
+            self.assertEqual(settled_rdv["status"], "APPROVED_FULL")
+            self.assertTrue(is_valid_network_id(settled_rdv.get("resulting_network_id")))
             self.assertIsNotNone(host_db.get_paired_device(client_uuid))
         finally:
             await real_phone.disconnect()

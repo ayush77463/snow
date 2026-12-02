@@ -1105,11 +1105,13 @@ class AndroidPeerHostServer(
                     conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.INVALID_PAYLOAD, "Missing candidate_device_id.", message.id)))
                     return
                 }
-                val candidateName = (data["candidate_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: candidateId
+                val candidateName = ((data["candidate_name"] as? String) ?: (data["candidate_device_name"] as? String))
+                    ?.trim()?.takeIf { it.isNotBlank() } ?: candidateId
                 val candidateSnowId = (data["candidate_snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
-                val rawType = (data["proposal_type"] as? String)?.trim()?.lowercase()
+                val rawType = ((data["proposal_type"] as? String) ?: (data["action_type"] as? String))?.trim()?.lowercase()
                 val proposalType = when {
-                    rawType in listOf("form_network", "join_network", "invite_peers", "merge_network") -> rawType!!
+                    rawType == "merge_network" || rawType == "merge_networks" -> "merge_network"
+                    rawType in listOf("form_network", "join_network", "invite_peers") -> rawType!!
                     sourceNetId != null && targetNetId != null -> "merge_network"
                     targetNetId != null -> "join_network"
                     else -> "form_network"
@@ -1214,7 +1216,8 @@ class AndroidPeerHostServer(
                     "remote", "remote_relay", "remote_only" -> "remote"
                     "wifi", "wifi_lan" -> "wifi"
                     "usb", "usb_adb" -> "usb"
-                    "hotspot", "local_only" -> "hotspot"
+                    "hotspot" -> "hotspot"
+                    "local_only" -> "auto"
                     else -> "auto"
                 }
                 conn.send(
@@ -1236,7 +1239,7 @@ class AndroidPeerHostServer(
                 try {
                     onTransportModeSync?.invoke(callerId, reqTargetId, normMode, data)
                 } catch (_: Exception) {}
-                if (normMode == "remote" && callerId.isNotBlank()) {
+                if (onTransportModeSync == null && normMode == "remote" && callerId.isNotBlank()) {
                     try {
                         conn.close(1000, "Bilateral switch to E2E Relay")
                     } catch (_: Throwable) {}

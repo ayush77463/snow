@@ -248,14 +248,12 @@ class AndroidMcpRelayForwarder(
         }
 
         val devId = deviceIdProvider().trim().ifEmpty { devKey.snowId }
-        val netId = networkIdProvider()?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }.orEmpty()
 
         val sessionToken = try {
             authenticateDeviceHubSession(
                 hubBase = cleanHub,
                 devKey = devKey,
-                deviceId = devId,
-                networkId = netId
+                deviceId = devId
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -285,7 +283,7 @@ class AndroidMcpRelayForwarder(
                     put("hub_token", sessionToken)
                     put("snow_id", devKey.snowId)
                     put("device_id", devId)
-                    if (netId.isNotEmpty()) put("network_id", netId)
+                    // Standalone /u/<SNOW_ID>/mcp tunnel routes strictly by snow_id + public_key + device_id; omit network_id.
                     put("mcp_tunnel", true)
                     put("session_generation", gen)
                     if (recoveryTakeover) put("recovery_takeover", true)
@@ -411,14 +409,12 @@ class AndroidMcpRelayForwarder(
     private suspend fun authenticateDeviceHubSession(
         hubBase: String,
         devKey: DeviceKeyIdentity,
-        deviceId: String,
-        networkId: String
+        deviceId: String
     ): String = withContext(Dispatchers.IO) {
         val chReqBody = JSONObject().apply {
             put("snow_id", devKey.snowId)
             put("public_key", devKey.publicKeyB64)
             put("device_id", deviceId)
-            if (networkId.isNotEmpty()) put("network_id", networkId)
         }
         val chReq = Request.Builder()
             .url("$hubBase/v1/hub/challenge")
@@ -447,7 +443,7 @@ class AndroidMcpRelayForwarder(
             nonce = nonce,
             expiresAt = expiresAt,
             deviceId = deviceId,
-            networkId = networkId,
+            networkId = "",
             audience = audience
         )
 
@@ -457,7 +453,6 @@ class AndroidMcpRelayForwarder(
             put("public_key", devKey.publicKeyB64)
             put("signature", sigB64)
             put("device_id", deviceId)
-            if (networkId.isNotEmpty()) put("network_id", networkId)
         }
         val sessReq = Request.Builder()
             .url("$hubBase/v1/hub/session")

@@ -5,9 +5,13 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import okhttp3.OkHttpClient
 import org.java_websocket.WebSocket
 import org.java_websocket.client.WebSocketClient
@@ -19,6 +23,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.snow.capabilities.AndroidCapabilityDispatcher
@@ -41,6 +46,8 @@ import org.snow.security.SnowTrustManager
 import org.snow.security.TlsConfig
 import org.snow.security.TokenStorage
 import org.snow.transfer.FileTransferClient
+import org.snow.ui.SavedDevice
+import org.snow.ui.SnowUiRepository
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -52,10 +59,13 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -729,5 +739,668 @@ class SnowV711RepairRegressionTest {
         } finally {
             server.stop()
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // PART 7 (v7.1.1 REPAIR): MCP RELAY, CONSENT ALIASES, POOL OBSERVER, LOCAL_ONLY->AUTO & OAUTH PARITY
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun v711Fix1_mcpRelayForwarderOmitsNetworkIdFromChallengeSessionAndHello() {
+        val ctx = newStubContext()
+        val devKey = org.snow.security.DeviceKeyIdentity.generate()
+        val capturedChallengeJson = AtomicReference<JSONObject?>(null)
+        val capturedSessionJson = AtomicReference<JSONObject?>(null)
+        val capturedHelloJson = AtomicReference<JSONObject?>(null)
+        val challengeExpiresAt = AtomicLong(0L)
+        val helloAckDone = CountDownLatch(1)
+
+        val hubServer = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val hubPort = hubServer.localPort
+        val running = AtomicBoolean(true)
+        val serverThread = Thread {
+            while (running.get()) {
+                val sock = try {
+                    hubServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        var reqLine = ""
+                        var contentLen = 0
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (reqLine.isEmpty()) reqLine = line
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLen = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        val bodyChars = CharArray(contentLen)
+                        var readTotal = 0
+                        while (readTotal < contentLen) {
+                            val n = reader.read(bodyChars, readTotal, contentLen - readTotal)
+                            if (n <= 0) break
+                            readTotal += n
+                        }
+                        val bodyStr = String(bodyChars, 0, readTotal)
+                        val respJson = if (reqLine.contains("/v1/hub/challenge")) {
+                            capturedChallengeJson.set(JSONObject(bodyStr))
+                            val exp = (System.currentTimeMillis() / 1000L) + 120L
+                            challengeExpiresAt.set(exp)
+                            JSONObject()
+                                .put("challenge_id", "ch-v711-1")
+                                .put("nonce", "nonce-v711-1")
+                                .put("expires_at", exp)
+                                .put("audience", "render-hub-tunnel")
+                                .toString()
+                        } else {
+                            capturedSessionJson.set(JSONObject(bodyStr))
+                            JSONObject()
+                                .put("token", "hub-tok-v711")
+                                .put("snow_id", devKey.snowId)
+                                .toString()
+                        }
+                        val respBytes = respJson.toByteArray(Charsets.UTF_8)
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().write(hdr.toByteArray(Charsets.UTF_8))
+                        s.getOutputStream().write(respBytes)
+                        s.getOutputStream().flush()
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val oauth = AndroidOAuthManager(ctx, { devKey.snowId }, { "http://127.0.0.1:$hubPort" }, keyProvider = InMemoryAesKeyProvider())
+        val responder = AndroidMcpResponder(
+            oauthManager = oauth,
+            localDeviceIdProvider = { "android-dev-1" },
+            localSnowIdProvider = { devKey.snowId },
+            localCapabilityDispatcher = AndroidCapabilityDispatcher(ctx) { null }
+        )
+
+        var capturedListener: okhttp3.WebSocketListener? = null
+        val ws = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("ws://127.0.0.1:$hubPort/v1/tunnel").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                val obj = JSONObject(text)
+                if (obj.optString("type") == "hello") {
+                    capturedHelloJson.set(obj)
+                    capturedListener?.onMessage(
+                        this,
+                        JSONObject().put("type", "hello_ack").put("success", true).put("snow_id", devKey.snowId).toString()
+                    )
+                    helloAckDone.countDown()
+                }
+                return true
+            }
+            override fun send(bytes: okio.ByteString) = true
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+
+        val fwd = AndroidMcpRelayForwarder(
+            hubHttpUrlProvider = { "http://127.0.0.1:$hubPort" },
+            deviceIdProvider = { "android-dev-1" },
+            deviceKeyProvider = { devKey },
+            networkIdProvider = { "SNW-NET-AAAA1111" }, // Must NEVER be leaked into MCP tunnel auth/hello
+            responder = responder,
+            enabledProvider = { true },
+            allowInsecureLocalhostForTest = true,
+            autoReconnect = false,
+            webSocketFactory = { _, listener ->
+                capturedListener = listener
+                listener.onOpen(
+                    ws,
+                    okhttp3.Response.Builder().request(ws.request()).protocol(okhttp3.Protocol.HTTP_1_1).code(101).message("OK").build()
+                )
+                ws
+            }
+        )
+
+        try {
+            fwd.start()
+            assertTrue("Forwarder hello handshake must complete", helloAckDone.await(5, TimeUnit.SECONDS))
+
+            val ch = capturedChallengeJson.get()!!
+            val sess = capturedSessionJson.get()!!
+            val hello = capturedHelloJson.get()!!
+
+            assertFalse("/v1/hub/challenge MUST omit network_id", ch.has("network_id"))
+            assertFalse("/v1/hub/session MUST omit network_id", sess.has("network_id"))
+            assertFalse("WS hello MUST omit network_id", hello.has("network_id"))
+            assertEquals(devKey.snowId, ch.getString("snow_id"))
+            assertEquals("android-dev-1", ch.getString("device_id"))
+            assertTrue(hello.getBoolean("mcp_tunnel"))
+
+            // Signature MUST verify against canonical challenge message with networkId = ""
+            val expectedMsg = org.snow.security.DeviceKeyIdentity.canonicalDeviceHubChallengeMessage(
+                challengeId = "ch-v711-1",
+                nonce = "nonce-v711-1",
+                expiresAt = challengeExpiresAt.get(),
+                snowId = devKey.snowId,
+                publicKeyB64 = devKey.publicKeyB64,
+                deviceId = "android-dev-1",
+                networkId = ""
+            )
+            assertTrue(
+                "Hub signature must verify cleanly with networkId=\"\"",
+                devKey.verifyOwnSignature(expectedMsg, sess.getString("signature"))
+            )
+        } finally {
+            fwd.stop()
+            running.set(false)
+            try { hubServer.close() } catch (_: Exception) {}
+            try { serverThread.join(1000) } catch (_: Exception) {}
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun v711Fix2_consentUnwrappingAliasesAlreadyVotedFilteringAndMergeNetworksParity() {
+        val ctx = newStubContext()
+        val mainExec = Executors.newSingleThreadExecutor()
+        Dispatchers.setMain(mainExec.asCoroutineDispatcher())
+        val instField = SnowUiRepository::class.java.getDeclaredField("instance").apply { isAccessible = true }
+        instField.set(null, null)
+
+        try {
+            // 1. NetworkConsentEngine supports "merge_networks" & emits alias keys in toMap()
+            val eng = NetworkConsentEngine(localDeviceId = "dev-a")
+            eng.seedNetwork("SNW-NET-11112222", "dev-a", listOf("dev-a", "dev-b"))
+            eng.seedNetwork("SNW-NET-33334444", "dev-c", listOf("dev-c"))
+            val mergedProp = eng.createOrReuseProposal(
+                proposalType = "merge_networks",
+                targetNetworkId = "SNW-NET-11112222",
+                sourceNetworkId = "SNW-NET-33334444",
+                candidateDeviceId = "dev-c",
+                candidateName = "Phone C",
+                candidateSnowId = "SNW-PHNC-0003",
+                sponsorDeviceId = "dev-a",
+                sponsorName = "Laptop A"
+            )
+            assertEquals("merge_network", mergedProp.proposalType)
+            val m = mergedProp.toMap()
+            assertEquals("merge_network", m["proposal_type"])
+            assertEquals("merge_network", m["action_type"])
+            assertEquals("Phone C", m["candidate_name"])
+            assertEquals("Phone C", m["candidate_device_name"])
+            assertEquals(m["approvers"], m["approvals"])
+            assertEquals(m["rejectors"], m["rejections"])
+            assertEquals(m["created_at"], m["created_timestamp"])
+
+            // 2. AndroidPeerHostManager handles action_type="merge_networks" and candidate_device_name
+            val hostMgr = AndroidPeerHostManager(InMemoryPeerHostCertStorage())
+            hostMgr.localDeviceIdProvider = { "dev-a" }
+            val (createRes, createErr) = hostMgr.handleRelayedControlAction(
+                sourceDeviceId = "dev-c",
+                action = "network_proposal_create",
+                data = mapOf(
+                    "action_type" to "merge_networks",
+                    "target_network_id" to "SNW-NET-11112222",
+                    "source_network_id" to "SNW-NET-33334444",
+                    "candidate_device_id" to "dev-c",
+                    "candidate_device_name" to "Alias Phone C"
+                )
+            )!!
+            assertNull(createErr)
+            @Suppress("UNCHECKED_CAST")
+            val createdData = createRes!!["data"] as Map<String, Any?>
+            assertEquals("merge_network", createdData["proposal_type"])
+            assertEquals("Alias Phone C", createdData["candidate_device_name"])
+
+            // 3. SnowUiRepository unwraps {"proposal": {...}}, honors aliases, and filters already-voted PENDING proposals
+            val repo = SnowUiRepository.getInstance(ctx)
+            val localId = DeviceIdentity.getOrCreate(ctx).deviceId
+
+            // Inbound Windows-style PENDING proposal where local device has NOT voted yet
+            repo.onInboundNetworkProposalEvent(
+                "CREATED",
+                mapOf(
+                    "proposal" to mapOf(
+                        "proposal_id" to "prop-win-1",
+                        "action_type" to "merge_networks",
+                        "target_network_id" to "SNW-NET-AAAA1111",
+                        "candidate_device_id" to "peer-x",
+                        "candidate_device_name" to "Windows Peer X",
+                        "created_timestamp" to "2026-12-02T10:00:00Z",
+                        "approvals" to listOf("other-voter"),
+                        "rejections" to emptyList<String>(),
+                        "status" to "PENDING"
+                    )
+                )
+            )
+            assertEquals(1, repo.pendingMembershipProposals.value.size)
+            assertEquals("Windows Peer X", repo.pendingMembershipProposals.value.first().candidateName)
+            assertEquals("2026-12-02T10:00:00Z", repo.pendingMembershipProposals.value.first().createdAt)
+
+            // voteMembershipProposal receives wrapped Windows reply {"data": {"proposal": {..., "approvals": [localId.uppercase()], "status": "PENDING"}}}
+            repo.peerRequestDispatchOverrideForTest = { action, _, onResponse ->
+                if (action == "network_proposal_vote") {
+                    onResponse(
+                        SnowMessage.createResponse(
+                            correlationId = "c1",
+                            payload = mapOf(
+                                "status" to "success",
+                                "data" to mapOf(
+                                    "proposal" to mapOf(
+                                        "proposal_id" to "prop-win-1",
+                                        "action_type" to "merge_networks",
+                                        "target_network_id" to "SNW-NET-AAAA1111",
+                                        "candidate_device_id" to "peer-x",
+                                        "candidate_device_name" to "Windows Peer X",
+                                        "created_timestamp" to "2026-12-02T10:00:00Z",
+                                        "approvals" to listOf("other-voter", localId.uppercase()),
+                                        "rejections" to emptyList<String>(),
+                                        "status" to "PENDING"
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    true
+                } else false
+            }
+            val voteDone = CountDownLatch(1)
+            repo.voteMembershipProposal("prop-win-1", approve = true) { ok, _ ->
+                if (ok) voteDone.countDown()
+            }
+            assertTrue(voteDone.await(3, TimeUnit.SECONDS))
+            // Because localId (case-insensitive) is in approvals while status==PENDING, prompt MUST be removed!
+            assertTrue("Already-voted PENDING proposal must disappear", repo.pendingMembershipProposals.value.isEmpty())
+
+            // refreshNetworksAndProposals also filters has_voted == true and already-voted PENDING proposals
+            val uiStateField = SnowUiRepository::class.java.getDeclaredField("_uiConnectionState").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (uiStateField.get(repo) as kotlinx.coroutines.flow.MutableStateFlow<ConnectionState>).value = ConnectionState.CONNECTED
+            repo.peerRequestDispatchOverrideForTest = { action, _, onResponse ->
+                when (action) {
+                    "networks_list" -> {
+                        onResponse(
+                            SnowMessage.createResponse(
+                                correlationId = "c2",
+                                payload = mapOf("status" to "success", "data" to mapOf("networks" to emptyList<Any>()))
+                            )
+                        )
+                        true
+                    }
+                    "network_proposals_list" -> {
+                        onResponse(
+                            SnowMessage.createResponse(
+                                correlationId = "c3",
+                                payload = mapOf(
+                                    "status" to "success",
+                                    "data" to mapOf(
+                                        "proposals" to listOf(
+                                            mapOf(
+                                                "proposal_id" to "prop-voted-flag",
+                                                "target_network_id" to "SNW-NET-AAAA1111",
+                                                "candidate_device_id" to "peer-y",
+                                                "candidate_device_name" to "Peer Y",
+                                                "status" to "PENDING",
+                                                "has_voted" to true
+                                            ),
+                                            mapOf(
+                                                "proposal_id" to "prop-actionable",
+                                                "target_network_id" to "SNW-NET-AAAA1111",
+                                                "candidate_device_id" to "peer-z",
+                                                "candidate_device_name" to "Peer Z",
+                                                "created_timestamp" to "2026-12-02T11:00:00Z",
+                                                "approvals" to emptyList<String>(),
+                                                "rejections" to emptyList<String>(),
+                                                "status" to "PENDING"
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        true
+                    }
+                    else -> false
+                }
+            }
+            repo.refreshNetworksAndProposals()
+            assertEquals(listOf("prop-actionable"), repo.pendingMembershipProposals.value.map { it.proposalId })
+            assertEquals("Peer Z", repo.pendingMembershipProposals.value.first().candidateName)
+        } finally {
+            instField.set(null, null)
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun v711Fix3AndFix4_multiPeerPoolObserver_localOnlyToAuto_andFailClosedInboundRemoteSync() {
+        val ctx = newStubContext()
+        val mainExec = Executors.newSingleThreadExecutor()
+        Dispatchers.setMain(mainExec.asCoroutineDispatcher())
+        val instField = SnowUiRepository::class.java.getDeclaredField("instance").apply { isAccessible = true }
+        instField.set(null, null)
+
+        try {
+            val repo = SnowUiRepository.getInstance(ctx)
+            val savedField = SnowUiRepository::class.java.getDeclaredField("_savedDevices").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val savedFlow = savedField.get(repo) as kotlinx.coroutines.flow.MutableStateFlow<List<SavedDevice>>
+            savedFlow.value = listOf(
+                SavedDevice(
+                    deviceId = "peer-pool-2",
+                    deviceName = "Second Phone",
+                    deviceType = "phone",
+                    host = "192.168.1.44",
+                    port = 8767,
+                    connectionMode = "auto"
+                )
+            )
+
+            // 1. Pooled peer state observer updates connectedPeerSessions, transportSnapshots & replays offline clipboard
+            val replayedActions = mutableListOf<Triple<String, String, Map<String, Any?>>>()
+            val replayLatch = CountDownLatch(1)
+            repo.clipboardPeerActionSenderForTest = { tid, act, payload ->
+                replayedActions.add(Triple(tid, act, payload))
+                replayLatch.countDown()
+                mapOf("status" to "success") to null
+            }
+            val queueMethod = SnowUiRepository::class.java.getDeclaredMethod(
+                "queueOfflineClipboardForPeer",
+                String::class.java,
+                Map::class.java
+            ).apply { isAccessible = true }
+            queueMethod.invoke(repo, "peer-pool-2", mapOf("type" to "text", "text" to "queued-for-peer-2"))
+
+            val poolClient = SnowWebSocketClient(
+                certPinStorage = InMemoryCertPinStorage(),
+                tokenStorage = InMemoryTokenStorage(),
+                identity = DeviceIdentity.getOrCreate(ctx),
+                useTls = true,
+                context = ctx
+            )
+            val connFlowField = SnowWebSocketClient::class.java.getDeclaredField("_connectionState").apply { isAccessible = true }
+            val authFlowField = SnowWebSocketClient::class.java.getDeclaredField("_authState").apply { isAccessible = true }
+            val hostField = SnowWebSocketClient::class.java.getDeclaredField("targetHost").apply { isAccessible = true }
+            hostField.set(poolClient, "192.168.1.44")
+            @Suppress("UNCHECKED_CAST")
+            (connFlowField.get(poolClient) as kotlinx.coroutines.flow.MutableStateFlow<ConnectionState>).value = ConnectionState.CONNECTED
+            @Suppress("UNCHECKED_CAST")
+            (authFlowField.get(poolClient) as kotlinx.coroutines.flow.MutableStateFlow<AuthState>).value = AuthState.Authenticated(
+                sessionId = "sess-pool-2",
+                trustTier = "PEER",
+                peerDeviceId = "peer-pool-2",
+                peerDeviceName = "Second Phone",
+                peerDeviceType = "phone"
+            )
+
+            // Simulate pooled client registered & observed via onPooledPeerStateChanged
+            repo.onPooledPeerStateChanged("peer-pool-2", poolClient)
+            assertTrue("Offline clipboard MUST replay on pooled peer auth", replayLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(replayedActions.any { it.first == "peer-pool-2" && it.second == "clipboard_push" })
+            val snapPool = repo.transportSnapshots.value["peer-pool-2"]
+            assertNotNull(snapPool)
+
+            // 2. local_only maps to "auto" (not "hotspot") across Repository, HostManager, HostServer & DevicesScreen
+            repo.onInboundTransportModeSync("peer-pool-2", "local", "local_only")
+            assertEquals("auto", repo.savedDevices.value.first().connectionMode)
+            assertEquals(TransportMode.AUTO, repo.activeTransportOrchestrator().getMode("peer-pool-2"))
+
+            val hostMgr = AndroidPeerHostManager(InMemoryPeerHostCertStorage())
+            var syncedMgrMode: String? = null
+            hostMgr.onTransportModeSync = { _, _, m, _ -> syncedMgrMode = m }
+            hostMgr.handleRelayedControlAction("peer-pool-2", "transport_mode_sync", mapOf("mode" to "local_only"))
+            assertEquals("auto", syncedMgrMode)
+
+            val devicesSrc = resolveModuleFile("src/main/java/org/snow/ui/devices/DevicesScreen.kt").readText()
+            assertTrue(devicesSrc.contains("\"local_only\" -> \"auto\""))
+            assertFalse(devicesSrc.contains("\"hotspot\", \"local_only\" -> \"hotspot\""))
+            val serviceSrc = resolveModuleFile("src/main/java/org/snow/service/SnowForegroundService.kt").readText()
+            assertTrue(serviceSrc.contains("peerClientObserverJobs"))
+            assertTrue(serviceSrc.contains("onPooledPeerStateChanged"))
+
+            // Direct SnowForegroundService pool observer lifecycle & cancellation verification
+            val svc = org.snow.service.SnowForegroundService()
+            svc.testContextOverride = ctx
+            repo.bindService(svc)
+            val svcPoolClient = SnowWebSocketClient(
+                certPinStorage = InMemoryCertPinStorage(),
+                tokenStorage = InMemoryTokenStorage(),
+                identity = DeviceIdentity.getOrCreate(ctx),
+                useTls = true,
+                context = ctx
+            )
+            svc.registerPeerClientInPool("peer-pool-svc", svcPoolClient)
+            val obsJob = svc.peerClientObserverJobs["peer-pool-svc"]
+            assertNotNull("Service MUST register observer job for pooled client", obsJob)
+            assertTrue("Pool observer job must be active", obsJob!!.isActive)
+
+            hostField.set(svcPoolClient, "192.168.1.55")
+            @Suppress("UNCHECKED_CAST")
+            (connFlowField.get(svcPoolClient) as kotlinx.coroutines.flow.MutableStateFlow<ConnectionState>).value = ConnectionState.CONNECTED
+            @Suppress("UNCHECKED_CAST")
+            (authFlowField.get(svcPoolClient) as kotlinx.coroutines.flow.MutableStateFlow<AuthState>).value = AuthState.Authenticated(
+                sessionId = "sess-pool-svc",
+                trustTier = "PEER",
+                peerDeviceId = "peer-pool-svc",
+                peerDeviceName = "Third Peer Phone",
+                peerDeviceType = "phone"
+            )
+            // Poll briefly for StateFlow collector on serviceScope to invoke onPooledPeerStateChanged
+            var seenInConnected = false
+            for (i in 0 until 40) {
+                if (repo.connectedPeerSessions.value.containsKey("peer-pool-svc")) {
+                    seenInConnected = true
+                    break
+                }
+                Thread.sleep(25)
+            }
+            assertTrue("Pool observer must propagate peer-pool-svc to connectedPeerSessions", seenInConnected)
+            svc.disconnectLocalDirectWssForPeer("peer-pool-svc", "Test cleanup")
+            assertTrue("disconnectLocalDirectWssForPeer must cancel and remove pool observer job", obsJob.isCancelled)
+            assertFalse(svc.peerClientObserverJobs.containsKey("peer-pool-svc"))
+            repo.unbindService()
+            svc.serviceScope.cancel()
+
+            // 3. switchDeviceTransport normalizes LOCAL_ONLY -> "auto" and REMOTE_ONLY/REMOTE_RELAY -> "remote"
+            runBlocking {
+                val (okLocal, _) = repo.switchDeviceTransport("peer-pool-2", "local_only")
+                assertTrue(okLocal)
+                assertEquals("auto", repo.savedDevices.value.first().connectionMode)
+            }
+
+            // 4. Fail-closed onInboundTransportModeSync("remote"): when E2E relay verification fails, keep local mode & snapshot!
+            repo.setRemoteRelayEndpoint("https://snow-relay.onrender.com")
+            repo.activeTransportOrchestrator().markVerified("peer-pool-2", TransportRoute.WIFI_LAN, host = "192.168.1.44", isActive = true)
+            repo.activeTransportOrchestrator().setMode("peer-pool-2", TransportMode.AUTO, "Local Wi-Fi active")
+
+            val failDone = CountDownLatch(1)
+            repo.inboundRemoteSyncVerifierForTest = { _ -> false to "Hub E2E tunnel unreachable" }
+            repo.onInboundRemoteSyncCompletedForTest = { _, _ -> failDone.countDown() }
+            repo.onInboundTransportModeSync("peer-pool-2", "local", "remote")
+            assertTrue(failDone.await(3, TimeUnit.SECONDS))
+
+            assertEquals("auto", repo.savedDevices.value.first().connectionMode)
+            assertEquals(TransportMode.AUTO, repo.activeTransportOrchestrator().getMode("peer-pool-2"))
+            assertEquals(TransportRoute.WIFI_LAN, repo.activeTransportOrchestrator().snapshotFor("peer-pool-2").activeRoute)
+
+            // When E2E relay verification succeeds, pin REMOTE_RELAY and update mode to "remote"
+            val passDone = CountDownLatch(1)
+            repo.inboundRemoteSyncVerifierForTest = { _ -> true to "E2E tunnel ready" }
+            repo.onInboundRemoteSyncCompletedForTest = { _, _ -> passDone.countDown() }
+            repo.onInboundTransportModeSync("peer-pool-2", "local", "remote")
+            assertTrue(passDone.await(3, TimeUnit.SECONDS))
+
+            assertEquals("remote", repo.savedDevices.value.first().connectionMode)
+            assertEquals(TransportMode.REMOTE_RELAY, repo.activeTransportOrchestrator().getMode("peer-pool-2"))
+            assertEquals(TransportRoute.REMOTE_RELAY, repo.activeTransportOrchestrator().snapshotFor("peer-pool-2").activeRoute)
+        } finally {
+            instField.set(null, null)
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun v711Fix5_androidOAuthManagerSupportsOfflineAccessAndBaseMcpParity() {
+        val ctx = newStubContext()
+        val devKey = org.snow.security.DeviceKeyIdentity.generate()
+        val hubHost = "hub.snow.example"
+        val canonicalResource = "https://$hubHost/u/${devKey.snowId}/mcp"
+        val oauth = AndroidOAuthManager(
+            context = ctx,
+            deviceSnowIdProvider = { devKey.snowId },
+            defaultPublicBaseUrlProvider = { "https://$hubHost" },
+            keyProvider = InMemoryAesKeyProvider()
+        )
+        val responder = AndroidMcpResponder(
+            oauthManager = oauth,
+            localDeviceIdProvider = { "android-oauth-dev" },
+            localSnowIdProvider = { devKey.snowId },
+            localCapabilityDispatcher = AndroidCapabilityDispatcher(ctx) { null },
+            localActionExecutor = { action, _ ->
+                if (action == "battery_status") mapOf("status" to "success", "level" to 92) to null
+                else mapOf("status" to "error") to null
+            }
+        )
+
+        fun hubReq(method: String, path: String, query: String = "", body: String = "", headers: Map<String, String> = emptyMap()) =
+            McpHttpRequest(
+                method = method,
+                subpath = path,
+                query = query,
+                headers = mapOf(
+                    "x-forwarded-proto" to "https",
+                    "x-forwarded-host" to hubHost,
+                    "x-forwarded-prefix" to "/u/${devKey.snowId}",
+                    "content-type" to "application/json"
+                ) + headers,
+                body = body.toByteArray(Charsets.UTF_8)
+            )
+
+        // 1. .well-known metadata advertises offline_access and supported auth methods
+        val prMeta = JSONObject(oauth.handleWellKnownProtectedResource(hubReq("GET", "/.well-known/oauth-protected-resource")).bodyText())
+        val asMeta = JSONObject(oauth.handleWellKnownAuthorizationServer(hubReq("GET", "/.well-known/oauth-authorization-server")).bodyText())
+        val prScopes = (0 until prMeta.getJSONArray("scopes_supported").length()).map { prMeta.getJSONArray("scopes_supported").getString(it) }
+        val asScopes = (0 until asMeta.getJSONArray("scopes_supported").length()).map { asMeta.getJSONArray("scopes_supported").getString(it) }
+        assertTrue("offline_access must be in protected resource scopes_supported", "offline_access" in prScopes)
+        assertTrue("offline_access must be in auth server scopes_supported", "offline_access" in asScopes)
+
+        // 2. DCR + Authorize + Token with scope="offline_access" alone grants offline_access + full snow:mcp base scopes
+        val regResp = oauth.handleRegister(
+            hubReq(
+                "POST",
+                "/oauth/register",
+                body = """{"client_name":"OfflineMCPClient","redirect_uris":["http://127.0.0.1:9999/cb"],"scope":"offline_access"}"""
+            )
+        )
+        assertEquals(201, regResp.status)
+        val cid = JSONObject(regResp.bodyText()).getString("client_id")
+        val regScope = JSONObject(regResp.bodyText()).getString("scope")
+        assertTrue("offline_access" in regScope)
+        assertTrue("snow:mcp" in regScope)
+
+        val (verifier, challenge) = pkcePair()
+        val authGet = oauth.handleAuthorize(
+            hubReq(
+                "GET",
+                "/oauth/authorize",
+                query = "client_id=$cid&redirect_uri=http://127.0.0.1:9999/cb&response_type=code&code_challenge=$challenge&code_challenge_method=S256&scope=offline_access&resource=$canonicalResource"
+            )
+        )
+        assertEquals(200, authGet.status)
+        val pollTok = Regex("""pollTok="([^"]+)"""").find(authGet.bodyText())!!.groupValues[1]
+        val reqId = oauth.listPendingConsents().first().requestId
+        assertTrue(oauth.approveAuthorization(reqId))
+        val redir = JSONObject(
+            oauth.handleAuthorizeStatus(hubReq("GET", "/oauth/status", query = "request_id=$reqId&poll_token=$pollTok")).bodyText()
+        ).getString("redirect_url")
+        val code = AndroidOAuthManager.parseQueryParams(redir.substringAfter('?'))["code"]!!
+
+        val tokResp = oauth.handleToken(
+            hubReq(
+                "POST",
+                "/oauth/token",
+                headers = mapOf("content-type" to "application/x-www-form-urlencoded"),
+                body = "grant_type=authorization_code&client_id=$cid&code=$code&redirect_uri=http://127.0.0.1:9999/cb&code_verifier=$verifier&resource=$canonicalResource"
+            )
+        )
+        assertEquals(200, tokResp.status)
+        val tokJson = JSONObject(tokResp.bodyText())
+        val grantedScope = tokJson.getString("scope")
+        assertTrue("offline_access" in grantedScope)
+        assertTrue("snow:mcp" in grantedScope)
+        assertTrue("snow:read" in grantedScope)
+        val accessTok = tokJson.getString("access_token")
+
+        // Verify token works against /mcp initialize & tools/call
+        val initResp = runBlocking {
+            responder.handleForwardedHttp(
+                hubReq(
+                    "POST",
+                    "/mcp",
+                    headers = mapOf("authorization" to "Bearer $accessTok"),
+                    body = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"""
+                )
+            )
+        }
+        assertEquals(200, initResp.status)
+
+        // 3. Omitting scope in /oauth/authorize defaults to snow:mcp + client_secret_post works end-to-end
+        val regConf = oauth.handleRegister(
+            hubReq(
+                "POST",
+                "/oauth/register",
+                body = """{"client_name":"ConfClient","redirect_uris":["http://127.0.0.1:9999/cb"],"token_endpoint_auth_method":"client_secret_post"}"""
+            )
+        )
+        assertEquals(201, regConf.status)
+        val confJson = JSONObject(regConf.bodyText())
+        val confId = confJson.getString("client_id")
+        val confSecret = confJson.getString("client_secret")
+        assertTrue(confSecret.isNotBlank())
+
+        val (v2, c2) = pkcePair()
+        val authOmitScope = oauth.handleAuthorize(
+            hubReq(
+                "GET",
+                "/oauth/authorize",
+                query = "client_id=$confId&redirect_uri=http://127.0.0.1:9999/cb&response_type=code&code_challenge=$c2&code_challenge_method=S256&resource=$canonicalResource"
+            )
+        )
+        assertEquals(200, authOmitScope.status)
+        val pollTok2 = Regex("""pollTok="([^"]+)"""").find(authOmitScope.bodyText())!!.groupValues[1]
+        val reqId2 = oauth.listPendingConsents().last().requestId
+        assertTrue(oauth.approveAuthorization(reqId2))
+        val redir2 = JSONObject(
+            oauth.handleAuthorizeStatus(hubReq("GET", "/oauth/status", query = "request_id=$reqId2&poll_token=$pollTok2")).bodyText()
+        ).getString("redirect_url")
+        val code2 = AndroidOAuthManager.parseQueryParams(redir2.substringAfter('?'))["code"]!!
+
+        // Missing client_secret must fail closed
+        val badSecretTok = oauth.handleToken(
+            hubReq(
+                "POST",
+                "/oauth/token",
+                headers = mapOf("content-type" to "application/x-www-form-urlencoded"),
+                body = "grant_type=authorization_code&client_id=$confId&code=$code2&redirect_uri=http://127.0.0.1:9999/cb&code_verifier=$v2&resource=$canonicalResource"
+            )
+        )
+        assertEquals(400, badSecretTok.status)
+
+        // Valid client_secret succeeds and receives full snow:mcp scopes
+        val goodSecretTok = oauth.handleToken(
+            hubReq(
+                "POST",
+                "/oauth/token",
+                headers = mapOf("content-type" to "application/x-www-form-urlencoded"),
+                body = "grant_type=authorization_code&client_id=$confId&client_secret=$confSecret&code=$code2&redirect_uri=http://127.0.0.1:9999/cb&code_verifier=$v2&resource=$canonicalResource"
+            )
+        )
+        assertEquals(200, goodSecretTok.status)
+        val confScope = JSONObject(goodSecretTok.bodyText()).getString("scope")
+        assertTrue("snow:mcp" in confScope)
+        assertTrue("snow:write" in confScope)
     }
 }

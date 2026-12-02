@@ -133,7 +133,7 @@ class TestMilestone1Unit1QrPairingAndSeparation(unittest.IsolatedAsyncioTestCase
         self.assertEqual(validated["id"], self.host_identity.device_id)
         self.assertIsNone(validated.get("network_id"))
 
-        # 1. End-to-end WS pair_request using QR v2 handshake_token forms canonical SNW-NET-XXXXXXXX
+        # 1. End-to-end WS pair_request using QR v2 handshake_token enters CONSENT_PENDING and forms canonical SNW-NET-XXXXXXXX on mutual vote
         client_uuid = str(uuid.uuid4())
         fake_client, sent = _make_fake_client("conn-qr-e2e")
         req_msg = SnowMessage.create_request(
@@ -150,9 +150,16 @@ class TestMilestone1Unit1QrPairingAndSeparation(unittest.IsolatedAsyncioTestCase
         resp = sent[0]
         self.assertEqual(resp["type"], "response")
         self.assertEqual(resp["payload"]["status"], "success")
-        self.assertEqual(resp["payload"]["data"]["device_id"], self.host_identity.device_id)
-        self.assertTrue(is_valid_network_id(resp["payload"]["data"].get("network_id")))
-        raw_auth_tok = resp["payload"]["data"]["auth_token"]
+        pair_data = resp["payload"]["data"]
+        self.assertEqual(pair_data["device_id"], self.host_identity.device_id)
+        self.assertEqual(pair_data["network_action"], "CONSENT_PENDING")
+        prop_id = pair_data.get("membership_proposal_id")
+        self.assertTrue(prop_id)
+        self.db.cast_membership_vote(prop_id, self.host_identity.device_id, "approve")
+        settled = self.db.cast_membership_vote(prop_id, client_uuid, "approve")
+        self.assertEqual(settled["status"], "APPROVED_FULL")
+        self.assertTrue(is_valid_network_id(settled.get("resulting_network_id")))
+        raw_auth_tok = pair_data["auth_token"]
 
         rec = self.db.get_paired_device(client_uuid)
         self.assertIsNotNone(rec)

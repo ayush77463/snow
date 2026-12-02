@@ -1506,7 +1506,7 @@ class SessionRouter:
                     if target_tt == TransportType.REMOTE_RELAY:
                         await self._close_local_direct_links_for_peer(clean_id)
                     if self.db_manager:
-                        db_conn_mode = "remote_only" if target_tt == TransportType.REMOTE_RELAY else "local_only"
+                        db_conn_mode = "remote_only" if target_tt == TransportType.REMOTE_RELAY else "auto"
                         self.db_manager.update_device_connection_mode(clean_id, db_conn_mode)
                         if hasattr(self.db_manager, "set_setting"):
                             self.db_manager.set_setting(f"device_transport_override:{clean_id}", norm_mode)

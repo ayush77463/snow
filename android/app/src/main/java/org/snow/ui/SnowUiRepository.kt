@@ -884,6 +884,15 @@ class SnowUiRepository private constructor(private val appContext: Context) {
     @Volatile
     internal var relayActivationVerifierForTest: (suspend (endpoint: String, deviceId: String) -> Pair<Boolean, String>)? = null
 
+    @Volatile
+    internal var inboundRemoteSyncVerifierForTest: (suspend (peerId: String) -> Pair<Boolean, String>)? = null
+
+    @Volatile
+    internal var onInboundRemoteSyncCompletedForTest: ((peerId: String, ok: Boolean) -> Unit)? = null
+
+    @Volatile
+    internal var peerRequestDispatchOverrideForTest: ((action: String, data: Map<String, Any?>, onResponse: (org.snow.protocol.SnowMessage) -> Unit) -> Boolean)? = null
+
     fun activeTransportOrchestrator(): org.snow.network.TransportOrchestrator =
         serviceRef?.transportOrchestrator ?: localTransportOrchestrator
 
@@ -1343,6 +1352,61 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
     }
 
+    private fun extractProposalStringList(map: Map<*, *>, vararg keys: String): List<String> {
+        val out = linkedSetOf<String>()
+        for (key in keys) {
+            val raw = map[key] as? List<*> ?: continue
+            raw.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.forEach { out.add(it) }
+        }
+        return out.toList()
+    }
+
+    private fun hasLocalDeviceVotedOnProposal(map: Map<*, *>): Boolean {
+        val hasVotedFlag = when (val hv = map["has_voted"]) {
+            is Boolean -> hv
+            is Number -> hv.toInt() != 0
+            is String -> hv.trim().equals("true", ignoreCase = true) || hv.trim() == "1"
+            else -> false
+        }
+        if (hasVotedFlag) return true
+        val localId = identity.deviceId.trim()
+        if (localId.isEmpty()) return false
+        val approvers = extractProposalStringList(map, "approvers", "approvals")
+        val rejectors = extractProposalStringList(map, "rejectors", "rejections")
+        return (approvers + rejectors).any { it.equals(localId, ignoreCase = true) }
+    }
+
+    private fun toPendingMembershipProposalOrNull(rawMap: Map<*, *>): PendingMembershipProposal? {
+        val unwrapped = (rawMap["proposal"] as? Map<*, *>) ?: rawMap
+        val pid = (unwrapped["proposal_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val status = (unwrapped["status"] as? String)?.trim()?.uppercase().orEmpty().ifBlank { "PENDING" }
+        if (status != "PENDING" || hasLocalDeviceVotedOnProposal(unwrapped)) {
+            return null
+        }
+        val candidateId = (unwrapped["candidate_device_id"] as? String)?.trim().orEmpty()
+        val targetNet = ((unwrapped["target_network_id"] as? String) ?: (unwrapped["network_id"] as? String))
+            ?.trim()?.uppercase().orEmpty()
+        val candidateName = ((unwrapped["candidate_name"] as? String) ?: (unwrapped["candidate_device_name"] as? String))
+            ?.trim().orEmpty().ifBlank { candidateId }
+        val createdAt = ((unwrapped["created_at"] as? String) ?: (unwrapped["created_timestamp"] as? String)).orEmpty()
+        val rawType = ((unwrapped["proposal_type"] as? String) ?: (unwrapped["action_type"] as? String))
+            ?.trim()?.lowercase().orEmpty()
+        val proposalType = if (rawType == "merge_networks") "merge_network" else rawType
+        return PendingMembershipProposal(
+            proposalId = pid,
+            networkId = targetNet,
+            candidateDeviceId = candidateId,
+            candidateName = candidateName,
+            candidateSnowId = (unwrapped["candidate_snow_id"] as? String)?.trim()?.uppercase().orEmpty(),
+            sponsorDeviceId = (unwrapped["sponsor_device_id"] as? String)?.trim().orEmpty(),
+            sponsorName = (unwrapped["sponsor_name"] as? String)?.trim().orEmpty(),
+            approvalPolicy = (unwrapped["approval_policy"] as? String)?.trim()?.lowercase()
+                ?: org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS,
+            createdAt = createdAt,
+            proposalType = proposalType
+        )
+    }
+
     fun voteMembershipProposal(
         proposalId: String,
         approve: Boolean,
@@ -1367,7 +1431,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             onComplete?.invoke(true, if (approve) "Membership approved." else "Membership rejected.")
             return
         }
-        sendToActivePeerOrRelay(
+        val sent = sendToActivePeerOrRelay(
             "network_proposal_vote",
             mapOf(
                 "proposal_id" to cleanId,
@@ -1378,9 +1442,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             repoScope.launch(Dispatchers.Main) {
                 if (resp.isSuccess) {
                     val payloadData = (resp.payload?.get("data") as? Map<*, *>) ?: resp.payload
-                    if (payloadData != null) {
-                        @Suppress("UNCHECKED_CAST")
-                        onInboundNetworkProposalEvent("vote_recorded", payloadData as Map<String, Any?>)
+                    val unwrappedProp = (payloadData?.get("proposal") as? Map<*, *>) ?: payloadData
+                    if (unwrappedProp != null) {
+                        val propEntries = unwrappedProp.entries
+                            .mapNotNull { (k, v) -> k?.toString()?.let { it to v } }
+                            .toMap()
+                        onInboundNetworkProposalEvent("vote_recorded", propEntries)
                     } else {
                         _pendingMembershipProposals.value = _pendingMembershipProposals.value.filterNot { it.proposalId == cleanId }
                         syncMergedPendingApprovals()
@@ -1392,28 +1459,26 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 }
             }
         }
+        if (!sent) {
+            onComplete?.invoke(false, "No active peer or relay connection.")
+        }
     }
 
     fun onInboundNetworkProposalEvent(eventName: String, propMap: Map<String, Any?>) {
-        val pid = (propMap["proposal_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return
-        val status = (propMap["status"] as? String)?.trim()?.uppercase().orEmpty().ifBlank { "PENDING" }
-        val candidateId = (propMap["candidate_device_id"] as? String)?.trim().orEmpty()
-        val resultingNet = (propMap["resulting_network_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
-        val targetNet = ((propMap["target_network_id"] as? String) ?: (propMap["network_id"] as? String))
-            ?.trim()?.uppercase().orEmpty()
+        val unwrapped: Map<*, *> = (propMap["proposal"] as? Map<*, *>) ?: propMap
+        val pid = (unwrapped["proposal_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val status = (unwrapped["status"] as? String)?.trim()?.uppercase().orEmpty().ifBlank { "PENDING" }
+        val candidateId = (unwrapped["candidate_device_id"] as? String)?.trim().orEmpty()
+        val resultingNet = (unwrapped["resulting_network_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
 
         if (status == "PENDING") {
-            val item = PendingMembershipProposal(
-                proposalId = pid,
-                networkId = targetNet,
-                candidateDeviceId = candidateId,
-                candidateName = (propMap["candidate_name"] as? String)?.trim().orEmpty().ifBlank { candidateId },
-                candidateSnowId = (propMap["candidate_snow_id"] as? String)?.trim()?.uppercase().orEmpty(),
-                sponsorDeviceId = (propMap["sponsor_device_id"] as? String)?.trim().orEmpty(),
-                sponsorName = (propMap["sponsor_name"] as? String)?.trim().orEmpty(),
-                approvalPolicy = org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS,
-                createdAt = (propMap["created_at"] as? String).orEmpty()
-            )
+            val item = toPendingMembershipProposalOrNull(unwrapped)
+            if (item == null) {
+                // Device already voted on this PENDING proposal -> remove from actionable prompts
+                _pendingMembershipProposals.value = _pendingMembershipProposals.value.filterNot { it.proposalId == pid }
+                syncMergedPendingApprovals()
+                return
+            }
             val alreadyKnown = _pendingMembershipProposals.value.any { it.proposalId == pid }
             _pendingMembershipProposals.value = (_pendingMembershipProposals.value.filterNot { it.proposalId == pid } + item)
             syncMergedPendingApprovals()
@@ -1426,7 +1491,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             if (status == "APPROVED_FULL" || status == "APPROVED_SUBSET") {
                 if (!resultingNet.isNullOrBlank()) {
                     persistNetworkIdsSet((getAllEffectiveNetworkIds() + resultingNet).distinct())
-                    val approvers = (propMap["approvers"] as? List<*>)?.mapNotNull { it?.toString()?.trim() }.orEmpty()
+                    val approvers = extractProposalStringList(unwrapped, "approvers", "approvals")
                     val members = (approvers + candidateId).filter { it.isNotBlank() }.distinct()
                     if (identity.deviceId in members || _adoptedNetworkId.value == null) {
                         applyNonConflictingNetworkAdoption(resultingNet)
@@ -1453,6 +1518,19 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
     }
 
+    private fun persistPeerConnectionMode(peerId: String, normWire: String) {
+        synchronized(savedDevicesLock) {
+            val current = _savedDevices.value.toMutableList()
+            val idx = current.indexOfFirst { it.deviceId.equals(peerId, ignoreCase = true) }
+            if (idx >= 0) {
+                current[idx] = current[idx].copy(connectionMode = normWire)
+                _savedDevices.value = current
+                appContext.getSharedPreferences("snow_paired_devices_v2", Context.MODE_PRIVATE)
+                    .edit().putString("devices_json", serializeSavedDevices(current)).apply()
+            }
+        }
+    }
+
     fun onInboundTransportModeSync(
         fromDeviceId: String,
         targetDeviceId: String,
@@ -1467,34 +1545,70 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             "remote", "remote_relay", "remote_only" -> "remote"
             "wifi", "wifi_lan" -> "wifi"
             "usb", "usb_adb" -> "usb"
-            "hotspot", "local_only" -> "hotspot"
+            "hotspot" -> "hotspot"
+            "local_only" -> "auto"
             else -> "auto"
         }
         val orch = activeTransportOrchestrator()
         if (normWire == "remote") {
-            val endpoint = getEffectiveRelayEndpointForHub()
-            val parsedHost = runCatching { java.net.URI(endpoint).host }.getOrNull() ?: "relay"
-            val parsedPort = runCatching { java.net.URI(endpoint).port }.getOrNull()?.takeIf { it > 0 } ?: 443
-            orch.markVerified(peerId, org.snow.network.TransportRoute.REMOTE_RELAY, host = parsedHost, port = parsedPort, isActive = true)
-            orch.setMode(peerId, org.snow.network.TransportMode.REMOTE_RELAY, "Bilateral sync to Remote • Uses Data")
-            serviceRef?.disconnectLocalDirectWssForPeer(peerId, "Bilateral switch to E2E Relay")
-            serviceRef?.let { svc ->
-                if (endpoint.isNotBlank() && svc.relayClient?.isHubAuthenticated() != true) {
-                    svc.startRelay(endpoint)
+            val svc = serviceRef
+            val testVerifier = inboundRemoteSyncVerifierForTest
+            if (svc == null && testVerifier == null) {
+                val endpoint = getEffectiveRelayEndpointForHub()
+                val parsedHost = runCatching { java.net.URI(endpoint).host }.getOrNull() ?: "relay"
+                val parsedPort = runCatching { java.net.URI(endpoint).port }.getOrNull()?.takeIf { it > 0 } ?: 443
+                orch.markVerified(peerId, org.snow.network.TransportRoute.REMOTE_RELAY, host = parsedHost, port = parsedPort, isActive = true)
+                orch.setMode(peerId, org.snow.network.TransportMode.REMOTE_RELAY, "Bilateral sync to Remote • Uses Data")
+                persistPeerConnectionMode(peerId, normWire)
+                refreshTransportSnapshot(peerId)
+                refreshUnifiedConnectedPeers()
+                return
+            }
+
+            val prevMode = orch.getMode(peerId)
+            orch.setSwitching(peerId, true, "Verifying Remote • Uses Data")
+            refreshTransportSnapshot(peerId)
+            repoScope.launch {
+                var verifiedOk = false
+                try {
+                    val (ok, reason) = testVerifier?.invoke(peerId)
+                        ?: svc!!.ensureHubConnectedAndPeerTunnel(peerId, 8_000L)
+                    verifiedOk = ok
+                    if (ok) {
+                        val endpoint = getEffectiveRelayEndpointForHub()
+                        val parsedHost = runCatching { java.net.URI(endpoint).host }.getOrNull() ?: "relay"
+                        val parsedPort = runCatching { java.net.URI(endpoint).port }.getOrNull()?.takeIf { it > 0 } ?: 443
+                        orch.markVerified(peerId, org.snow.network.TransportRoute.REMOTE_RELAY, host = parsedHost, port = parsedPort, isActive = true)
+                        orch.setMode(peerId, org.snow.network.TransportMode.REMOTE_RELAY, "Bilateral sync to Remote • Uses Data")
+                        svc?.disconnectLocalDirectWssForPeer(peerId, "Bilateral switch to E2E Relay")
+                        persistPeerConnectionMode(peerId, "remote")
+                        _lastTransportError.value = null
+                    } else {
+                        val err = reason.ifBlank { "E2E Relay tunnel unavailable; keeping active local connection." }
+                        orch.markUnavailable(peerId, org.snow.network.TransportRoute.REMOTE_RELAY, err)
+                        orch.setMode(peerId, prevMode, "Kept ${prevMode.wireName}: $err")
+                        _lastTransportError.value = err
+                        appendLog("WARN", TAG, "Bilateral transport_mode_sync('remote') failed closed for $peerId: $err")
+                    }
+                } catch (t: Throwable) {
+                    val err = t.message?.takeIf { it.isNotBlank() } ?: "E2E Relay verification failed."
+                    orch.markUnavailable(peerId, org.snow.network.TransportRoute.REMOTE_RELAY, err)
+                    orch.setMode(peerId, prevMode, "Kept ${prevMode.wireName}: $err")
+                    _lastTransportError.value = err
+                    appendLog("WARN", TAG, "Bilateral transport_mode_sync('remote') failed closed for $peerId: $err")
+                } finally {
+                    orch.setSwitching(peerId, false)
+                    refreshTransportSnapshot(peerId)
+                    refreshUnifiedConnectedPeers()
+                    onInboundRemoteSyncCompletedForTest?.invoke(peerId, verifiedOk)
                 }
             }
+            return
         } else {
             val tMode = org.snow.network.TransportMode.normalize(normWire) ?: org.snow.network.TransportMode.AUTO
             orch.setMode(peerId, tMode, "Bilateral sync to $normWire")
         }
-        val current = _savedDevices.value.toMutableList()
-        val idx = current.indexOfFirst { it.deviceId.equals(peerId, ignoreCase = true) }
-        if (idx >= 0) {
-            current[idx] = current[idx].copy(connectionMode = normWire)
-            _savedDevices.value = current
-            appContext.getSharedPreferences("snow_paired_devices_v2", Context.MODE_PRIVATE)
-                .edit().putString("devices_json", serializeSavedDevices(current)).apply()
-        }
+        persistPeerConnectionMode(peerId, normWire)
         refreshTransportSnapshot(peerId)
         refreshUnifiedConnectedPeers()
     }
@@ -1526,6 +1640,14 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     persistNetworkIdsSet((getAllEffectiveNetworkIds() + parsedNets.map { it.networkId }).distinct())
                     _networksState.value = parsedNets
                 }
+                if (container?.containsKey("pending_proposals") == true) {
+                    val rawPending = container["pending_proposals"] as? List<*> ?: emptyList<Any>()
+                    val parsedPending = rawPending.mapNotNull { entry ->
+                        (entry as? Map<*, *>)?.let(::toPendingMembershipProposalOrNull)
+                    }
+                    _pendingMembershipProposals.value = parsedPending
+                    syncMergedPendingApprovals()
+                }
             }
         }
         sendToActivePeerOrRelay("network_proposals_list", emptyMap()) { resp ->
@@ -1533,19 +1655,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 val container = (resp.payload?.get("data") as? Map<*, *>) ?: resp.payload
                 val rawProps = container?.get("proposals") as? List<*> ?: emptyList<Any>()
                 val parsedProps = rawProps.mapNotNull { entry ->
-                    val m = entry as? Map<*, *> ?: return@mapNotNull null
-                    val pid = (m["proposal_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    PendingMembershipProposal(
-                        proposalId = pid,
-                        networkId = (m["network_id"] as? String)?.trim()?.uppercase().orEmpty(),
-                        candidateDeviceId = (m["candidate_device_id"] as? String)?.trim().orEmpty(),
-                        candidateName = (m["candidate_name"] as? String)?.trim().orEmpty(),
-                        candidateSnowId = (m["candidate_snow_id"] as? String)?.trim()?.uppercase().orEmpty(),
-                        sponsorDeviceId = (m["sponsor_device_id"] as? String)?.trim().orEmpty(),
-                        sponsorName = (m["sponsor_name"] as? String)?.trim().orEmpty(),
-                        approvalPolicy = (m["approval_policy"] as? String)?.trim()?.lowercase() ?: "all_members",
-                        createdAt = (m["created_at"] as? String).orEmpty()
-                    )
+                    (entry as? Map<*, *>)?.let(::toPendingMembershipProposalOrNull)
                 }
                 _pendingMembershipProposals.value = parsedProps
                 syncMergedPendingApprovals()
@@ -2129,8 +2239,60 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         if (base == ConnectionState.CONNECTED) return ConnectionState.CONNECTED
         val hasInbound = inboundPeerSessions.isNotEmpty() ||
             (serviceRef?.peerHostManager?.listAuthenticatedPeers()?.isNotEmpty() == true)
+        val hasPooled = serviceRef?.peerClients?.values?.any {
+            it.connectionState.value == ConnectionState.CONNECTED && it.authState.value is AuthState.Authenticated
+        } == true
         val hasRelay = serviceRef?.relayClient?.isSessionAndTunnelVerified() == true
-        return if (hasInbound || hasRelay) ConnectionState.CONNECTED else base
+        return if (hasInbound || hasPooled || hasRelay) ConnectionState.CONNECTED else base
+    }
+
+    internal fun onPooledPeerStateChanged(peerId: String, poolClient: org.snow.network.SnowWebSocketClient) {
+        val clean = peerId.trim()
+        val auth = poolClient.authState.value as? AuthState.Authenticated
+        val isConn = poolClient.connectionState.value == ConnectionState.CONNECTED
+        val resolvedPeerId = auth?.peerDeviceId?.trim()?.takeIf { it.isNotBlank() } ?: clean
+        if (isConn && auth != null) {
+            val host = poolClient.currentTargetHost.takeIf { it.isNotBlank() }
+                ?: _savedDevices.value.firstOrNull { it.deviceId.equals(resolvedPeerId, ignoreCase = true) }?.host.orEmpty()
+            val port = poolClient.currentTargetPort
+            val existingDev = _savedDevices.value.find {
+                it.deviceId.equals(resolvedPeerId, ignoreCase = true) ||
+                    (!auth.peerSnowId.isNullOrBlank() && it.snowId.equals(auth.peerSnowId, ignoreCase = true))
+            }
+            val existingRel = existingDev?.relationship?.trim()?.lowercase() ?: "member"
+            if (existingRel == "member") {
+                applyNonConflictingNetworkAdoption(auth.peerNetworkId)
+            }
+            if (host.isNotBlank()) {
+                recordSuccessfulConnection(
+                    host = host,
+                    port = port,
+                    sessionId = auth.sessionId,
+                    tier = auth.trustTier,
+                    peerDeviceName = auth.peerDeviceName,
+                    peerDeviceType = auth.peerDeviceType,
+                    peerDeviceId = resolvedPeerId,
+                    peerSnowId = auth.peerSnowId,
+                    peerPermissionProfile = auth.permissionProfile,
+                    peerNetworkId = auth.peerNetworkId,
+                    peerRelationship = existingRel
+                )
+            }
+        }
+        refreshUnifiedConnectedPeers()
+        if (resolvedPeerId.isNotBlank()) {
+            refreshTransportSnapshot(resolvedPeerId)
+        }
+        if (clean.isNotBlank() && !clean.equals(resolvedPeerId, ignoreCase = true)) {
+            refreshTransportSnapshot(clean)
+        }
+        if (isConn && auth != null) {
+            val replayId = resolvedPeerId.ifBlank { clean }
+            if (replayId.isNotBlank()) {
+                replayOfflineClipboardForPeer(replayId)
+            }
+            refreshNetworksAndProposals()
+        }
     }
 
     internal fun resolveTargetPeerContext(explicitTargetId: String? = null): ConnectedPeerSession? {
@@ -2212,6 +2374,19 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             }
         }
 
+        // 1b. Direct pooled outbound multi-peer client
+        if (svc != null && resolvedId != null) {
+            val poolClient = svc.getConnectedPoolClient(resolvedId)
+            if (poolClient != null) {
+                val deferred = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Any?>?, String?>>()
+                poolClient.sendRequest(action, data) { resp ->
+                    deferred.complete(decodeWsReply(resp, unwrapRelay = false))
+                }
+                return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
+                    ?: (null to "Request '$action' timed out.")
+            }
+        }
+
         // 2. Direct inbound peer connected to AndroidPeerHostServer
         if (svc != null && resolvedId != null) {
             val hostPeers = svc.peerHostManager.listAuthenticatedPeers()
@@ -2280,6 +2455,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         timeoutMs: Long = 20_000L,
         onResponse: (org.snow.protocol.SnowMessage) -> Unit
     ): Boolean {
+        val dispatchOverride = peerRequestDispatchOverrideForTest
+        if (dispatchOverride != null) {
+            return dispatchOverride.invoke(action, data, onResponse)
+        }
         val targetCtx = resolveTargetPeerContext(targetDeviceId)
         val effectiveTargetId = targetDeviceId?.trim()?.takeIf { it.isNotBlank() } ?: targetCtx?.deviceId
         val client = activeClient()
@@ -2295,7 +2474,16 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 return true
             }
         }
+        val poolClient = effectiveTargetId?.let { serviceRef?.getConnectedPoolClient(it) }
+        if (poolClient != null) {
+            poolClient.sendRequest(action, data, onResponse)
+            return true
+        }
+        val hasAnyPooled = serviceRef?.peerClients?.values?.any {
+            it.connectionState.value == ConnectionState.CONNECTED && it.authState.value is AuthState.Authenticated
+        } == true
         if (_uiConnectionState.value != ConnectionState.CONNECTED &&
+            !hasAnyPooled &&
             serviceRef?.relayClient?.isSessionAndTunnelVerified() != true &&
             (serviceRef?.peerHostManager?.listAuthenticatedPeers()?.isEmpty() != false)
         ) {
@@ -2646,7 +2834,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         val action = if (saved?.isPhone == true) "clipboard_push" else "desktop_clipboard_set"
         repoScope.launch(Dispatchers.IO) {
             for (item in items) {
-                val (_, err) = dispatchBidirectionalPeerAction(clean, action, item)
+                val senderOverride = clipboardPeerActionSenderForTest
+                val (_, err) = if (senderOverride != null) {
+                    senderOverride.invoke(clean, action, item)
+                } else {
+                    dispatchBidirectionalPeerAction(clean, action, item)
+                }
                 if (err != null) {
                     queueOfflineClipboardForPeer(clean, item)
                 }
@@ -4590,6 +4783,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 val activeRoute = org.snow.network.TransportClassifier.classifyRoute(host = epHost, mode = dev.connectionMode)
                 orch.markVerified(dev.deviceId, activeRoute, host = epHost, port = dev.port, isActive = true)
             }
+            val poolCli = serviceRef?.getConnectedPoolClient(dev.deviceId)
+            if (poolCli != null) {
+                val epHost = poolCli.currentTargetHost.ifBlank { dev.host }
+                val activeRoute = org.snow.network.TransportClassifier.classifyRoute(host = epHost, mode = dev.connectionMode)
+                orch.markVerified(dev.deviceId, activeRoute, host = epHost, port = poolCli.currentTargetPort, isActive = true)
+            }
             nextMap[dev.deviceId] = orch.snapshotFor(dev.deviceId)
         }
         _transportSnapshots.value = nextMap
@@ -4762,7 +4961,15 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             }
         }
 
-        val persistedWireMode = if (mode == org.snow.network.TransportMode.REMOTE_RELAY) "remote" else mode.wireName
+        val persistedWireMode = when (mode) {
+            org.snow.network.TransportMode.REMOTE_ONLY,
+            org.snow.network.TransportMode.REMOTE_RELAY -> "remote"
+            org.snow.network.TransportMode.LOCAL_ONLY,
+            org.snow.network.TransportMode.AUTO -> "auto"
+            org.snow.network.TransportMode.WIFI_LAN -> "wifi"
+            org.snow.network.TransportMode.USB -> "usb"
+            org.snow.network.TransportMode.HOTSPOT -> "hotspot"
+        }
         // Bilateral transport_mode_sync: notify peer over verified tunnel or direct WSS so BOTH pin/unpin together
         if (svc != null && relayActivationVerifierForTest == null) {
             runCatching {
@@ -4813,15 +5020,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             prefsV2.edit().putString("devices_json", serializeSavedDevices(current)).apply()
 
             when (mode.trim().lowercase()) {
-                "local_only" -> {
-                    serviceRef?.promoteLocalRouteFromDiscoveryIfAvailable()
-                }
                 "remote_only", "remote", "remote_relay" -> {
                     val endpoint = getEffectiveRelayEndpointForHub()
                     updateRemoteRelayConfig(true, endpoint)
                     serviceRef?.startRelay(endpoint)
                 }
-                "auto" -> {
+                "local_only", "auto" -> {
                     val endpoint = getEffectiveRelayEndpointForHub()
                     if (isRemoteRelayEnabled() && endpoint.isNotBlank()) {
                         serviceRef?.startRelay(endpoint)
@@ -10083,7 +10287,8 @@ data class PendingMembershipProposal(
     val sponsorDeviceId: String = "",
     val sponsorName: String = "",
     val approvalPolicy: String = "all_members",
-    val createdAt: String = ""
+    val createdAt: String = "",
+    val proposalType: String = ""
 )
 
 data class SnowNetworkSummary(

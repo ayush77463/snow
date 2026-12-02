@@ -29,7 +29,7 @@ from aiohttp import web
 
 from snow import __version__ as SNOW_VERSION
 from snow.mcp.bridge import SnowMcpBridge
-from snow.mcp.oauth import OAuthServer
+from snow.mcp.oauth import OAuthServer, SUPPORTED_OAUTH_SCOPES
 from snow.mcp.registry import get_capability_metadata, list_capabilities
 from snow.mcp.server import create_snow_mcp_server
 
@@ -311,13 +311,26 @@ class RemoteMcpGateway:
         return await handler(request)
 
     def _setup_routes(self) -> None:
-        # 1. OAuth 2.1 Discovery Endpoints
+        # 1. OAuth 2.1 Discovery Endpoints (RFC 9728 path-insertion + OpenID discovery parity)
         self.app.router.add_get(
             "/.well-known/oauth-protected-resource", self.handle_well_known_protected_resource
         )
         self.app.router.add_get(
+            "/.well-known/oauth-protected-resource/{subpath:.*}", self.handle_well_known_protected_resource
+        )
+        self.app.router.add_get(
             "/.well-known/oauth-authorization-server", self.handle_well_known_authorization_server
         )
+        self.app.router.add_get(
+            "/.well-known/oauth-authorization-server/{subpath:.*}", self.handle_well_known_authorization_server
+        )
+        self.app.router.add_get(
+            "/.well-known/openid-configuration", self.handle_well_known_authorization_server
+        )
+        self.app.router.add_get(
+            "/.well-known/openid-configuration/{subpath:.*}", self.handle_well_known_authorization_server
+        )
+        self.app.router.add_route("OPTIONS", "/.well-known/{subpath:.*}", self.handle_cors_options)
 
         # 2. OAuth Endpoints
         self.app.router.add_post("/oauth/register", self.handle_oauth_register)
@@ -326,11 +339,13 @@ class RemoteMcpGateway:
         self.app.router.add_get("/oauth/status", self.handle_oauth_status)
         self.app.router.add_post("/oauth/token", self.handle_oauth_token)
         self.app.router.add_post("/oauth/revoke", self.handle_oauth_revoke)
+        self.app.router.add_route("OPTIONS", "/oauth/{subpath:.*}", self.handle_cors_options)
 
         # 3. Streamable HTTP /mcp Endpoints
         self.app.router.add_post("/mcp", self.handle_mcp_post)
         self.app.router.add_get("/mcp", self.handle_mcp_get_sse)
         self.app.router.add_delete("/mcp", self.handle_mcp_delete_session)
+        self.app.router.add_route("OPTIONS", "/mcp", self.handle_cors_options)
 
         # 4. Public Branding Icon Routes (for OAuth & ChatGPT/Claude Connectors UI)
         for icon_path in sorted(PUBLIC_ICON_PATHS):
@@ -389,6 +404,17 @@ class RemoteMcpGateway:
     # -------------------------------------------------------------------------
     # OAuth Handlers
     # -------------------------------------------------------------------------
+
+    async def handle_cors_options(self, request: web.Request) -> web.Response:
+        """Handle CORS preflight requests for MCP, OAuth, and .well-known discovery endpoints."""
+        return web.Response(
+            status=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS, HEAD",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Accept, Origin",
+            },
+        )
 
     async def handle_well_known_protected_resource(self, request: web.Request) -> web.Response:
         return web.json_response(self.oauth_server.get_protected_resource_metadata())
@@ -514,7 +540,7 @@ class RemoteMcpGateway:
             )
 
         # Validate scopes
-        supported_scopes = {"snow:mcp", "read", "write"}
+        supported_scopes = set(SUPPORTED_OAUTH_SCOPES)
         requested_scopes = set(scope.split()) if scope else {"snow:mcp"}
         if not requested_scopes.issubset(supported_scopes):
             return web.json_response(

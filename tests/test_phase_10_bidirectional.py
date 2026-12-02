@@ -46,6 +46,7 @@ from snow.protocol.models import SnowMessage
 from snow.protocol.validator import validate_raw_message
 from snow.security.db import DatabaseManager, hash_token
 from snow.security import ExecutionContext, ExecutionPrincipal
+from snow.security.policy import PeerCapabilityPolicy
 from snow.security.session import SessionManager
 from snow.transfer.manager import TransferDirection, TransferManager, TransferState
 from snow.transfer.storage import TransferStorageManager
@@ -106,6 +107,9 @@ class TestPhase10DesktopWebSocketActions(unittest.IsolatedAsyncioTestCase):
             session_manager=self.session_manager,
             transfer_manager=self.transfer_manager,
             storage_manager=self.storage_manager,
+        )
+        self.server.capability_policy = PeerCapabilityPolicy(
+            policy_file=Path(self.temp_dir) / "peer_policy.json"
         )
         self.server.windows_files = self.file_manager
         self.server.windows_terminal = self.terminal

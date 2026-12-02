@@ -403,7 +403,14 @@ class TestM47AConnectivityAndSecurity(unittest.IsolatedAsyncioTestCase):
 
             # Core supervisor test: connects cleanly to Render Hub & stops cleanly
             db = DatabaseManager(Path(tmp) / "core.db")
-            cfg = CoreConfig(bind_host="127.0.0.1", port=18765, tls_enabled=False, transfer_root=str(tmp))
+            cfg = CoreConfig(
+                bind_host="127.0.0.1",
+                port=18765,
+                tls_enabled=False,
+                transfer_root=str(tmp),
+                tls_cert_path=str(cert_path),
+                tls_key_path=str(key_path),
+            )
             core = SnowCoreServer(config=cfg, db_manager=db)
             status = await core.configure_relay(True, relay_url="ws://127.0.0.1:1/v1/tunnel", ticket="t1")
             self.assertTrue(status["enabled"])

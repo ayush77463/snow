@@ -55,7 +55,29 @@ import org.snow.ui.SnowUiRepository
  */
 class SnowForegroundService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    @Volatile
+    internal var testContextOverride: Context? = null
+
+    override fun getApplicationContext(): Context =
+        testContextOverride ?: super.getApplicationContext()
+
+    override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences =
+        testContextOverride?.getSharedPreferences(name, mode) ?: super.getSharedPreferences(name, mode)
+
+    override fun getFilesDir(): java.io.File =
+        testContextOverride?.filesDir ?: super.getFilesDir()
+
+    override fun getCacheDir(): java.io.File =
+        testContextOverride?.cacheDir ?: super.getCacheDir()
+
+    internal var serviceScope = CoroutineScope(SupervisorJob() + defaultServiceDispatcher())
+
+    private fun defaultServiceDispatcher(): kotlinx.coroutines.CoroutineDispatcher = try {
+        Dispatchers.Main.isDispatchNeeded(kotlin.coroutines.EmptyCoroutineContext)
+        Dispatchers.Main
+    } catch (_: Throwable) {
+        Dispatchers.IO
+    }
     private var stateObserverJob: Job? = null
     private var discoveryObserverJob: Job? = null
     private var authObserverJob: Job? = null
@@ -250,6 +272,7 @@ class SnowForegroundService : Service() {
 
     var relayClient: org.snow.network.RelayClient? = null
     val peerClients = java.util.concurrent.ConcurrentHashMap<String, org.snow.network.SnowWebSocketClient>()
+    internal val peerClientObserverJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     val transportOrchestrator: org.snow.network.TransportOrchestrator by lazy {
         org.snow.network.TransportOrchestrator()
     }
@@ -271,6 +294,36 @@ class SnowForegroundService : Service() {
     fun registerPeerClientInPool(deviceId: String?, wsClient: org.snow.network.SnowWebSocketClient) {
         val clean = deviceId?.trim()?.takeIf { it.isNotEmpty() } ?: return
         peerClients[clean] = wsClient
+        if (wsClient !== client) {
+            observePooledPeerClient(clean, wsClient, SnowUiRepository.getInstance(applicationContext))
+        }
+    }
+
+    private fun observePooledPeerClient(
+        peerId: String,
+        poolClient: SnowWebSocketClient,
+        repo: SnowUiRepository
+    ) {
+        val clean = peerId.trim()
+        if (clean.isEmpty()) return
+        peerClientObserverJobs.entries.toList().forEach { (k, existingJob) ->
+            if (k.equals(clean, ignoreCase = true)) {
+                peerClientObserverJobs.remove(k)
+                existingJob.cancel()
+            }
+        }
+        if (!serviceScope.isActive) return
+        val job = serviceScope.launch {
+            combine(poolClient.connectionState, poolClient.authState) { connState, authState ->
+                connState to authState
+            }.collectLatest {
+                repo.onPooledPeerStateChanged(clean, poolClient)
+            }
+        }
+        val prev = peerClientObserverJobs.put(clean, job)
+        if (prev != null && prev !== job) {
+            prev.cancel()
+        }
     }
 
     fun getOrCreatePeerPoolClient(deviceId: String): org.snow.network.SnowWebSocketClient {
@@ -295,12 +348,22 @@ class SnowForegroundService : Service() {
             }
         }
         val race = peerClients.putIfAbsent(clean, created)
-        return race ?: created
+        if (race != null) {
+            return race
+        }
+        observePooledPeerClient(clean, created, repo)
+        return created
     }
 
     fun disconnectLocalDirectWssForPeer(peerId: String, reason: String = "Switched to E2E Relay") {
         val clean = peerId.trim()
         if (clean.isEmpty()) return
+        peerClientObserverJobs.entries.toList().forEach { (k, observerJob) ->
+            if (k.equals(clean, ignoreCase = true)) {
+                peerClientObserverJobs.remove(k)
+                observerJob.cancel()
+            }
+        }
         peerClients.entries.toList().forEach { (k, poolClient) ->
             if (k.equals(clean, ignoreCase = true)) {
                 peerClients.remove(k)
@@ -1070,7 +1133,16 @@ class SnowForegroundService : Service() {
             settingsPrefs.getString("active_permission_profile", "full_control")
         ) ?: "full_control"
         capabilityDispatcher.activePermissionProfile = savedProfile
-        org.snow.ui.SnowUiRepository.getInstance(applicationContext).bindService(this)
+        val startupRepo = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+        val startupIdentity = DeviceIdentity.getOrCreate(applicationContext)
+        peerHostManager.localDeviceIdProvider = { startupIdentity.deviceId }
+        peerHostManager.onProposalEvent = { eventName, propMap ->
+            startupRepo.onInboundNetworkProposalEvent(eventName, propMap)
+        }
+        peerHostManager.onTransportModeSync = { fromDeviceId, targetDeviceId, mode, data ->
+            startupRepo.onInboundTransportModeSync(fromDeviceId, targetDeviceId, mode, data)
+        }
+        startupRepo.bindService(this)
         client.requestDispatcher = { action, data ->
             val targetId = client.activeTargetDeviceId()
             val controlSource = targetId?.takeIf { it.isNotBlank() } ?: client.currentTargetHost
@@ -2047,6 +2119,8 @@ class SnowForegroundService : Service() {
         discoveryManager.stopListening()
 
         // 3. Disconnect the WebSocket client and peer pool sessions (sends clean 1000 close frame)
+        peerClientObserverJobs.values.forEach { it.cancel() }
+        peerClientObserverJobs.clear()
         peerClients.values.forEach { poolClient ->
             if (poolClient !== client) {
                 try { poolClient.disconnect() } catch (_: Throwable) {}
@@ -2347,6 +2421,8 @@ class SnowForegroundService : Service() {
         usbFallbackJob?.cancel()
         usbFallbackJob = null
         discoveryManager.stopListening()
+        peerClientObserverJobs.values.forEach { it.cancel() }
+        peerClientObserverJobs.clear()
         peerClients.values.forEach { poolClient ->
             if (poolClient !== client) {
                 try { poolClient.disconnect() } catch (_: Throwable) {}

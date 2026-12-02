@@ -46,6 +46,7 @@ class PeerConnectionResult:
     host_network_id: Optional[str] = None
     client_network_id: Optional[str] = None
     remote_snow_id: Optional[str] = None
+    membership_proposal_id: Optional[str] = None
 
 
 class SnowPeerClient:
@@ -250,6 +251,7 @@ class SnowPeerClient:
                     host_network_id=data.get("host_network_id"),
                     client_network_id=data.get("client_network_id"),
                     remote_snow_id=data.get("snow_id"),
+                    membership_proposal_id=data.get("membership_proposal_id"),
                 )
 
             elif auth_token:

@@ -209,7 +209,7 @@ class AndroidOAuthManager(
         const val REFRESH_TOKEN_TTL_MS = 30L * 24L * 3600_000L
 
         val SUPPORTED_SCOPES = linkedSetOf(
-            "snow:mcp", "read", "write", "claudeai", "mcp",
+            "snow:mcp", "read", "write", "claudeai", "mcp", "offline_access",
             "snow:read", "snow:write", "snow:execute", "snow:mesh"
         )
         private val CODE_CHALLENGE_REGEX = Regex("^[A-Za-z0-9_-]{43,128}$")
@@ -370,7 +370,9 @@ class AndroidOAuthManager(
         val scopes: List<String>,
         val createdAtMs: Long,
         var authorizedAtMs: Long = 0L,
-        var revoked: Boolean = false
+        var revoked: Boolean = false,
+        val tokenEndpointAuthMethod: String = "none",
+        val clientSecretHash: String? = null
     )
 
     private data class PendingConsentRequest(
@@ -769,7 +771,9 @@ class AndroidOAuthManager(
                     scopes = scopes,
                     createdAtMs = o.optLong("created_at_ms", now),
                     authorizedAtMs = o.optLong("authorized_at_ms", 0L),
-                    revoked = o.optBoolean("revoked", false)
+                    revoked = o.optBoolean("revoked", false),
+                    tokenEndpointAuthMethod = o.optString("token_endpoint_auth_method", "none").trim().ifEmpty { "none" },
+                    clientSecretHash = o.optString("client_secret_hash", "").trim().takeIf { it.isNotEmpty() }
                 )
             }
         }
@@ -828,6 +832,10 @@ class AndroidOAuthManager(
                     put("created_at_ms", c.createdAtMs)
                     put("authorized_at_ms", c.authorizedAtMs)
                     put("revoked", c.revoked)
+                    put("token_endpoint_auth_method", c.tokenEndpointAuthMethod)
+                    if (!c.clientSecretHash.isNullOrEmpty()) {
+                        put("client_secret_hash", c.clientSecretHash)
+                    }
                 }
             )
         }
@@ -956,7 +964,7 @@ class AndroidOAuthManager(
             put("response_types_supported", JSONArray(listOf("code")))
             put("grant_types_supported", JSONArray(listOf("authorization_code", "refresh_token")))
             put("code_challenge_methods_supported", JSONArray(listOf("S256")))
-            put("token_endpoint_auth_methods_supported", JSONArray(listOf("none")))
+            put("token_endpoint_auth_methods_supported", JSONArray(listOf("none", "client_secret_post", "client_secret_basic")))
             put("client_id_metadata_document_supported", true)
         }
         return McpHttpResponse.json(200, payload)
@@ -988,8 +996,12 @@ class AndroidOAuthManager(
             .ifEmpty { "AI Assistant Client" }
 
         val authMethod = root.optString("token_endpoint_auth_method", "").trim().ifEmpty { "none" }
-        if (authMethod != "none") {
-            return errorJson(400, "invalid_client_metadata", "Only public PKCE clients ('none') are supported.")
+        if (authMethod !in setOf("none", "client_secret_post", "client_secret_basic")) {
+            return errorJson(
+                400,
+                "invalid_client_metadata",
+                "Unsupported token_endpoint_auth_method '$authMethod'. Supported: none, client_secret_post, client_secret_basic."
+            )
         }
 
         val urisArr = root.optJSONArray("redirect_uris")
@@ -1031,12 +1043,16 @@ class AndroidOAuthManager(
 
         val now = clockMs()
         val clientId = "snw_and_" + randomToken(12)
+        val rawClientSecret = if (authMethod != "none") "snwcs_" + randomToken(24) else null
+        val clientSecretHash = rawClientSecret?.let { sha256Hex(it) }
         val record = RegisteredClient(
             clientId = clientId,
             clientName = clientName,
             redirectUris = validatedUris,
             scopes = requestedScopes.toList(),
-            createdAtMs = now
+            createdAtMs = now,
+            tokenEndpointAuthMethod = authMethod,
+            clientSecretHash = clientSecretHash
         )
 
         synchronized(lock) {
@@ -1054,16 +1070,19 @@ class AndroidOAuthManager(
             persistStateLocked()
         }
 
-        SafeLog.i(TAG, "Registered OAuth public client [$clientId] ('$clientName')")
+        SafeLog.i(TAG, "Registered OAuth client [$clientId] ('$clientName', authMethod=$authMethod)")
         return McpHttpResponse.json(
             201,
             JSONObject().apply {
                 put("client_id", clientId)
+                if (rawClientSecret != null) {
+                    put("client_secret", rawClientSecret)
+                }
                 put("client_name", clientName)
                 put("redirect_uris", JSONArray(validatedUris))
                 put("grant_types", JSONArray(listOf("authorization_code", "refresh_token")))
                 put("response_types", JSONArray(listOf("code")))
-                put("token_endpoint_auth_method", "none")
+                put("token_endpoint_auth_method", authMethod)
                 put("scope", requestedScopes.joinToString(" "))
                 put("client_id_issued_at", now / 1000L)
             }
@@ -1091,7 +1110,7 @@ class AndroidOAuthManager(
         val codeChallenge = params["code_challenge"]?.trim().orEmpty()
         val codeMethod = params["code_challenge_method"]?.trim().orEmpty()
         val state = params["state"]?.trim()?.takeIf { it.isNotEmpty() && it.length <= 512 }
-        val rawScope = params["scope"]?.trim().takeUnless { it.isNullOrEmpty() } ?: "snow:read"
+        val rawScope = params["scope"]?.trim().takeUnless { it.isNullOrEmpty() } ?: "snow:mcp"
         val rawResource = params["resource"]?.trim().takeUnless { it.isNullOrEmpty() }
 
         val (client, clientErr) = resolveClientForAuth(clientId)
@@ -1421,19 +1440,76 @@ class AndroidOAuthManager(
         }
         val params = parseBodyParams(req)
         val grantType = params["grant_type"]?.trim().orEmpty()
-        val clientId = params["client_id"]?.trim().orEmpty()
+        val (clientId, clientSecret, credErr) = extractTokenClientCredentials(req, params)
+        if (credErr != null) {
+            return credErr
+        }
         val rawResource = params["resource"]?.trim()?.trimEnd('/')
 
         return when (grantType) {
-            "authorization_code" -> exchangeAuthorizationCode(params, clientId, rawResource)
-            "refresh_token" -> rotateRefreshToken(params, clientId, rawResource)
+            "authorization_code" -> exchangeAuthorizationCode(params, clientId, clientSecret, rawResource)
+            "refresh_token" -> rotateRefreshToken(params, clientId, clientSecret, rawResource)
             else -> errorJson(400, "unsupported_grant_type", "Grant type must be authorization_code or refresh_token.")
         }
+    }
+
+    private fun extractTokenClientCredentials(
+        req: McpHttpRequest,
+        params: Map<String, String>
+    ): Triple<String, String?, McpHttpResponse?> {
+        val bodyClientId = params["client_id"]?.trim()?.takeIf { it.isNotEmpty() }
+        val bodyClientSecret = params["client_secret"]?.trim()?.takeIf { it.isNotEmpty() }
+        val authHeader = req.header("authorization")?.trim().orEmpty()
+        if (!authHeader.startsWith("Basic ", ignoreCase = true)) {
+            return Triple(bodyClientId.orEmpty(), bodyClientSecret, null)
+        }
+        val b64 = authHeader.substring(6).trim()
+        val decoded = try {
+            String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8)
+        } catch (_: Exception) {
+            return Triple("", null, errorJson(400, "invalid_client", "Malformed Basic authorization header."))
+        }
+        val colonIdx = decoded.indexOf(':')
+        if (colonIdx <= 0) {
+            return Triple("", null, errorJson(400, "invalid_client", "Malformed Basic client credentials."))
+        }
+        val rawCid = decoded.substring(0, colonIdx)
+        val rawSecret = decoded.substring(colonIdx + 1)
+        val basicClientId = try {
+            URLDecoder.decode(rawCid, StandardCharsets.UTF_8.name())
+        } catch (_: Exception) {
+            rawCid
+        }.trim()
+        val basicSecret = try {
+            URLDecoder.decode(rawSecret, StandardCharsets.UTF_8.name())
+        } catch (_: Exception) {
+            rawSecret
+        }.trim()
+        if (bodyClientId != null && bodyClientId != basicClientId) {
+            return Triple("", null, errorJson(400, "invalid_request", "Conflicting client_id in header and body."))
+        }
+        val resolvedSecret = bodyClientSecret ?: basicSecret.takeIf { it.isNotEmpty() }
+        return Triple(basicClientId, resolvedSecret, null)
+    }
+
+    private fun verifyClientSecretIfConfidential(
+        client: RegisteredClient,
+        providedSecret: String?
+    ): Boolean {
+        val expectedHash = client.clientSecretHash
+        if (expectedHash.isNullOrEmpty() && client.tokenEndpointAuthMethod == "none") {
+            return true
+        }
+        if (expectedHash.isNullOrEmpty() || providedSecret.isNullOrEmpty()) {
+            return false
+        }
+        return constantTimeEquals(expectedHash, sha256Hex(providedSecret))
     }
 
     private fun exchangeAuthorizationCode(
         params: Map<String, String>,
         clientId: String,
+        clientSecret: String?,
         requestedResource: String?
     ): McpHttpResponse {
         val rawCode = params["code"]?.trim().orEmpty()
@@ -1456,6 +1532,9 @@ class AndroidOAuthManager(
             val client = clients[clientId]
             if (client == null || client.revoked) {
                 return errorJson(400, "invalid_client", "Client is unknown or revoked.")
+            }
+            if (!verifyClientSecretIfConfidential(client, clientSecret)) {
+                return errorJson(400, "invalid_client", "Client secret authentication failed.")
             }
             if (rec.used) {
                 // OAuth 2.1 replay protection: revoke any tokens issued in this family
@@ -1506,6 +1585,7 @@ class AndroidOAuthManager(
     private fun rotateRefreshToken(
         params: Map<String, String>,
         clientId: String,
+        clientSecret: String?,
         requestedResource: String?
     ): McpHttpResponse {
         val rawRefresh = params["refresh_token"]?.trim().orEmpty()
@@ -1521,6 +1601,9 @@ class AndroidOAuthManager(
             val client = clients[clientId]
             if (client == null || client.revoked) {
                 return errorJson(400, "invalid_client", "Client is unknown or revoked.")
+            }
+            if (!verifyClientSecretIfConfidential(client, clientSecret)) {
+                return errorJson(400, "invalid_client", "Client secret authentication failed.")
             }
             if (rec.revoked || rec.familyId in revokedFamilies) {
                 return errorJson(400, "invalid_grant", "Refresh token family has been revoked.")
@@ -1802,6 +1885,14 @@ class AndroidOAuthManager(
                 "read" -> normalized.add("snow:read")
                 "write" -> normalized.add("snow:write")
                 "snow:mcp", "mcp", "claudeai" -> {
+                    normalized.add("snow:mcp")
+                    normalized.add("snow:read")
+                    normalized.add("snow:write")
+                    normalized.add("snow:execute")
+                    normalized.add("snow:mesh")
+                }
+                "offline_access" -> {
+                    normalized.add("offline_access")
                     normalized.add("snow:mcp")
                     normalized.add("snow:read")
                     normalized.add("snow:write")

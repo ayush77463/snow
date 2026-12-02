@@ -32,6 +32,19 @@ DEFAULT_REFRESH_TOKEN_TTL_SECONDS: float = 86400.0 * 30.0  # 30 days
 DEFAULT_CIMD_CACHE_TTL_SECONDS: float = 600.0  # 10 minutes
 DEFAULT_CIMD_MAX_CACHE_SIZE: int = 500
 MAX_CIMD_BODY_SIZE_BYTES: int = 65536  # 64 KB
+SUPPORTED_OAUTH_SCOPES: tuple[str, ...] = (
+    "snow:mcp",
+    "read",
+    "write",
+    "offline_access",
+    "claudeai",
+    "mcp",
+    "mcp:tools",
+    "snow:read",
+    "snow:write",
+    "snow:execute",
+    "snow:mesh",
+)
 
 # Cloud metadata and link-local service IPs strictly forbidden for CIMD resolution
 RESTRICTED_METADATA_IPS: set[str] = {
@@ -643,7 +656,7 @@ class OAuthServer:
         return {
             "resource": f"{self.issuer}/mcp",
             "authorization_servers": [self.issuer],
-            "scopes_supported": ["snow:mcp", "read", "write"],
+            "scopes_supported": list(SUPPORTED_OAUTH_SCOPES),
             "bearer_methods_supported": ["header"],
             "logo_uri": f"{self.issuer}/snow_logo.png",
         }
@@ -661,6 +674,6 @@ class OAuthServer:
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
             "client_id_metadata_document_supported": True,
-            "scopes_supported": ["snow:mcp", "read", "write"],
+            "scopes_supported": list(SUPPORTED_OAUTH_SCOPES),
             "logo_uri": f"{self.issuer}/snow_logo.png",
         }
