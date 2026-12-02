@@ -209,7 +209,7 @@ class AndroidOAuthManager(
         const val REFRESH_TOKEN_TTL_MS = 30L * 24L * 3600_000L
 
         val SUPPORTED_SCOPES = linkedSetOf(
-            "snow:mcp", "read", "write", "claudeai", "mcp", "offline_access",
+            "snow:mcp", "read", "write", "claudeai", "mcp", "mcp:tools", "offline_access",
             "snow:read", "snow:write", "snow:execute", "snow:mesh"
         )
         private val CODE_CHALLENGE_REGEX = Regex("^[A-Za-z0-9_-]{43,128}$")
@@ -1884,7 +1884,7 @@ class AndroidOAuthManager(
             when (tok) {
                 "read" -> normalized.add("snow:read")
                 "write" -> normalized.add("snow:write")
-                "snow:mcp", "mcp", "claudeai" -> {
+                "snow:mcp", "mcp", "mcp:tools", "claudeai" -> {
                     normalized.add("snow:mcp")
                     normalized.add("snow:read")
                     normalized.add("snow:write")

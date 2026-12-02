@@ -80,15 +80,22 @@ def _run_module_worker(module_name: str, repo_root_str: str, timeout_sec: float 
     try:
         snow_data = worker_tmp / "snow_data"
         home_dir = worker_tmp / "home"
+        local_app_data = home_dir / "AppData" / "Local"
+        roaming_app_data = home_dir / "AppData" / "Roaming"
         tmp_dir = worker_tmp / "tmp"
         snow_data.mkdir(parents=True, exist_ok=True)
         home_dir.mkdir(parents=True, exist_ok=True)
+        local_app_data.mkdir(parents=True, exist_ok=True)
+        roaming_app_data.mkdir(parents=True, exist_ok=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
         result_file = worker_tmp / "result.json"
 
         env = os.environ.copy()
         env["SNOW_DATA_DIR"] = str(snow_data)
         env["HOME"] = str(home_dir)
+        env["USERPROFILE"] = str(home_dir)
+        env["LOCALAPPDATA"] = str(local_app_data)
+        env["APPDATA"] = str(roaming_app_data)
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)
         env["TMPDIR"] = str(tmp_dir)

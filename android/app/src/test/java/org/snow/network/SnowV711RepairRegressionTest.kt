@@ -1286,6 +1286,8 @@ class SnowV711RepairRegressionTest {
         val asScopes = (0 until asMeta.getJSONArray("scopes_supported").length()).map { asMeta.getJSONArray("scopes_supported").getString(it) }
         assertTrue("offline_access must be in protected resource scopes_supported", "offline_access" in prScopes)
         assertTrue("offline_access must be in auth server scopes_supported", "offline_access" in asScopes)
+        assertTrue("mcp:tools must be in protected resource scopes_supported", "mcp:tools" in prScopes)
+        assertTrue("mcp:tools must be in auth server scopes_supported", "mcp:tools" in asScopes)
 
         // 2. DCR + Authorize + Token with scope="offline_access" alone grants offline_access + full snow:mcp base scopes
         val regResp = oauth.handleRegister(
@@ -1402,5 +1404,27 @@ class SnowV711RepairRegressionTest {
         val confScope = JSONObject(goodSecretTok.bodyText()).getString("scope")
         assertTrue("snow:mcp" in confScope)
         assertTrue("snow:write" in confScope)
+
+        // 4. mcp:tools scope accepted cleanly in DCR and /oauth/authorize
+        val regMcpTools = oauth.handleRegister(
+            hubReq(
+                "POST",
+                "/oauth/register",
+                body = """{"client_name":"McpToolsClient","redirect_uris":["http://127.0.0.1:9999/cb"],"scope":"mcp:tools"}"""
+            )
+        )
+        assertEquals(201, regMcpTools.status)
+        val mcpToolsJson = JSONObject(regMcpTools.bodyText())
+        assertTrue("snow:mcp" in mcpToolsJson.getString("scope"))
+        val mcpToolsCid = mcpToolsJson.getString("client_id")
+        val (_, c3) = pkcePair()
+        val authMcpTools = oauth.handleAuthorize(
+            hubReq(
+                "GET",
+                "/oauth/authorize",
+                query = "client_id=$mcpToolsCid&redirect_uri=http://127.0.0.1:9999/cb&response_type=code&code_challenge=$c3&code_challenge_method=S256&scope=mcp:tools&resource=$canonicalResource"
+            )
+        )
+        assertEquals(200, authMcpTools.status)
     }
 }
