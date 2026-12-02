@@ -1036,7 +1036,7 @@
             homeSyncToggle.addEventListener("change", async () => {
                 const clipSyncToggle = document.getElementById("clipview-instant-sync-toggle");
                 if (clipSyncToggle) clipSyncToggle.checked = homeSyncToggle.checked;
-                await apiRequest("/api/clipboard/sync", "POST", { direction: "both", device_id: resolveTargetDeviceId() });
+                await apiRequest("/api/clipboard/sync", "POST", { direction: "both" });
                 showNotificationToast(`Instant clipboard sync ${homeSyncToggle.checked ? "triggered" : "paused"}.`, "info");
             });
         }
@@ -1105,7 +1105,6 @@
         await withButtonLoading(triggerBtn instanceof Element ? triggerBtn : null, "", async () => {
             const res = await apiRequest("/api/clipboard/sync", "POST", {
                 direction: "both",
-                device_id: resolveTargetDeviceId(),
             });
             if (res && res.success) {
                 showNotificationToast("Clipboard synchronized.", "success");
@@ -2752,7 +2751,12 @@
             const isSelected = dev.device_id === activeDeviceId;
             const transport = isConn ? resolveTransportLabel(dev) : "Offline";
             const tState = dev.transport_state || null;
-            const effMode = dev.effective_mode || tState?.mode || dev.connection_mode || "auto";
+            const rawMode = String(dev.ui_mode || dev.effective_mode || tState?.mode || dev.connection_mode || "auto").trim().toLowerCase();
+            const effMode = rawMode === "local_only"
+                ? "auto"
+                : ((rawMode === "remote_relay" || rawMode === "remote_only" || rawMode === "remote")
+                    ? "remote"
+                    : ((rawMode === "wifi_lan" || rawMode === "wifi") ? "wifi" : rawMode));
             const activeBadge = isConn ? (tState?.active_badge || dev.transport_badge || getTransferRouteBadgeInfo(dev).text) : "Disconnected";
             const permProf = dev.permission_profile || "full_control";
             const isExternalNet = String(dev.relationship || "member").toLowerCase() === "external_network";
@@ -2761,17 +2765,28 @@
                 ? `<svg class="svg-icon svg-icon-sm" viewBox="0 0 24 24"><rect height="20" rx="2" ry="2" width="14" x="5" y="2"></rect><line x1="12" x2="12.01" y1="18" y2="18"></line></svg>`
                 : `<svg class="svg-icon svg-icon-sm" viewBox="0 0 24 24"><rect height="12" rx="2" width="20" x="2" y="4"></rect><line x1="2" x2="22" y1="20" y2="20"></line></svg>`;
 
+            const relayConfigured = Boolean(window.__snowRelayConfigured);
             const routeOptions = [
-                { key: "auto", label: "Auto (Best)", verified: true, active: effMode === "auto", reason: null },
-                ...["usb", "hotspot", "wifi_lan", "remote_relay"].map(rk => {
-                    const entry = (tState?.routes || []).find(r => r.transport === rk);
-                    const labelMap = { usb: "USB", hotspot: "Hotspot", wifi_lan: "Wi-Fi", remote_relay: "Remote" };
-                    const fallbackVerified = (rk === "usb" && transport === "USB") || (rk === "hotspot" && transport === "Hotspot") || (rk === "wifi_lan" && transport === "Wi-Fi") || (rk === "remote_relay" && transport === "Remote");
+                { key: "auto", label: "Auto", verified: true, active: effMode === "auto", reason: null },
+                ...[
+                    { ui: "usb", raw: "usb", label: "USB" },
+                    { ui: "wifi", raw: "wifi_lan", label: "Wi-Fi" },
+                    { ui: "hotspot", raw: "hotspot", label: "Hotspot" },
+                    { ui: "remote", raw: "remote_relay", label: "Remote" },
+                ].map(spec => {
+                    const entry = (tState?.routes || []).find(r => r.transport === spec.raw || r.transport === spec.ui);
+                    const fallbackVerified = (spec.ui === "usb" && transport === "USB")
+                        || (spec.ui === "hotspot" && transport === "Hotspot")
+                        || (spec.ui === "wifi" && transport === "Wi-Fi")
+                        || (spec.ui === "remote" && (transport === "Remote" || relayConfigured));
+                    const verifiedFlag = spec.ui === "remote"
+                        ? Boolean(relayConfigured || (entry && entry.verified) || fallbackVerified)
+                        : (entry ? Boolean(entry.verified) : fallbackVerified);
                     return {
-                        key: rk,
-                        label: labelMap[rk] || rk,
-                        verified: entry ? Boolean(entry.verified) : fallbackVerified,
-                        active: effMode === rk || (effMode === "auto" && entry?.active),
+                        key: spec.ui,
+                        label: spec.label,
+                        verified: verifiedFlag,
+                        active: effMode === spec.ui || (effMode === "auto" && entry?.active),
                         reason: entry?.last_failure_reason || null,
                     };
                 }),
@@ -2815,14 +2830,12 @@
                             <option value="clipboard_only" ${permProf === "clipboard_only" ? "selected" : ""}>Clipboard Only</option>
                             <option value="not_allowed" ${permProf === "not_allowed" ? "selected" : ""}>Not Allowed</option>
                         </select>
-                        <select class="form-input text-xs dev-connmode-select" style="width: auto; padding: 5px 8px;" title="Transport Policy">
-                            <option value="auto" ${effMode === "auto" ? "selected" : ""}>Auto (Best)</option>
-                            <option value="usb" ${effMode === "usb" ? "selected" : ""} ${routeOptions.find(o => o.key === "usb")?.verified ? "" : "disabled"}>USB Only</option>
-                            <option value="hotspot" ${effMode === "hotspot" ? "selected" : ""} ${routeOptions.find(o => o.key === "hotspot")?.verified ? "" : "disabled"}>Hotspot Only</option>
-                            <option value="wifi_lan" ${effMode === "wifi_lan" ? "selected" : ""} ${routeOptions.find(o => o.key === "wifi_lan")?.verified ? "" : "disabled"}>Wi-Fi Only</option>
-                            <option value="remote_relay" ${effMode === "remote_relay" ? "selected" : ""} ${routeOptions.find(o => o.key === "remote_relay")?.verified ? "" : "disabled"}>Remote Only</option>
-                            <option value="local_only" ${effMode === "local_only" ? "selected" : ""}>Local Only (Policy)</option>
-                            <option value="remote_only" ${effMode === "remote_only" ? "selected" : ""}>Remote Policy</option>
+                        <select class="form-input text-xs dev-connmode-select" style="width: auto; padding: 5px 8px;" title="Transport Mode">
+                            <option value="auto" ${effMode === "auto" ? "selected" : ""}>Auto</option>
+                            <option value="usb" ${effMode === "usb" ? "selected" : ""} ${routeOptions.find(o => o.key === "usb")?.verified ? "" : "disabled"}>USB</option>
+                            <option value="wifi" ${effMode === "wifi" ? "selected" : ""} ${routeOptions.find(o => o.key === "wifi")?.verified ? "" : "disabled"}>Wi-Fi</option>
+                            <option value="hotspot" ${effMode === "hotspot" ? "selected" : ""} ${routeOptions.find(o => o.key === "hotspot")?.verified ? "" : "disabled"}>Hotspot</option>
+                            <option value="remote" ${effMode === "remote" ? "selected" : ""} ${routeOptions.find(o => o.key === "remote")?.verified ? "" : "disabled"}>Remote</option>
                         </select>
                     </div>
                     <div class="flex items-center gap-2">
@@ -3128,7 +3141,7 @@
                 if (apkUrlEl) apkUrlEl.textContent = res.download_url || "Ready for LAN download";
                 if (dlBtn) {
                     dlBtn.href = res.local_download_url || res.download_url || "#";
-                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.0"})`;
+                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.1"})`;
                     dlBtn.classList.remove("d-none");
                 }
             } else {
@@ -4110,7 +4123,7 @@
             clipSyncToggle.addEventListener("change", async () => {
                 const homeToggle = document.getElementById("clipboard-instant-sync-toggle");
                 if (homeToggle) homeToggle.checked = clipSyncToggle.checked;
-                const res = await apiRequest("/api/clipboard/sync", "POST", { direction: "both", device_id: resolveTargetDeviceId() });
+                const res = await apiRequest("/api/clipboard/sync", "POST", { direction: "both" });
                 if (res && res.success) {
                     showNotificationToast("Clipboard synchronized.", "success");
                 } else {
@@ -4638,7 +4651,7 @@
                     applyBtn?.classList.add("d-none");
                     if (banner) {
                         banner.textContent = res && res.success
-                            ? `Current version ${res?.current_version || "7.1.0"} is up to date.`
+                            ? `Current version ${res?.current_version || "7.1.1"} is up to date.`
                             : (res?.error || "Update check failed.");
                         banner.classList.remove("d-none");
                     }
@@ -4932,7 +4945,11 @@
             const candName = prop.candidate_device_name || prop.candidate_device_id || "Peer";
             const candSnow = prop.candidate_snow_id ? ` (${prop.candidate_snow_id})` : "";
             const sponsor = prop.sponsor_device_id || "Member";
-            const actionLabel = prop.action_type === "invite_peers" ? "Peer Invite" : "Network Join Request";
+            const actionLabel = prop.action_type === "invite_peers"
+                ? "Peer Invite"
+                : (prop.action_type === "form_network"
+                    ? "New Network Consent"
+                    : (prop.action_type === "merge_networks" ? "Merge Networks Consent" : "Network Join Request"));
             const card = document.createElement("div");
             card.className = "notif-card";
             card.innerHTML = `
@@ -4941,7 +4958,7 @@
                     <span class="chip chip-sm chip-amber">${escapeHtml(actionLabel)}</span>
                 </div>
                 <span class="text-xs text-secondary">Candidate: <strong>${escapeHtml(candName)}</strong>${escapeHtml(candSnow)}</span>
-                <span class="text-xs text-muted">Sponsor: ${escapeHtml(sponsor)} • Policy: ${escapeHtml(prop.approval_policy || "all_members")}</span>
+                <span class="text-xs text-muted">Sponsor: ${escapeHtml(sponsor)} • Per-Member Consent</span>
                 <div class="flex gap-2 mt-1">
                     <button class="btn btn-xs btn-primary btn-nmp-approve w-full">Approve</button>
                     <button class="btn btn-xs btn-danger btn-nmp-deny w-full">Deny</button>
@@ -5152,7 +5169,7 @@
                     showNotificationToast("Running capture_pc_to_phone workflow...", "info");
                     await apiRequest("/api/workflows/run", "POST", { workflow_id: "capture_pc_to_phone" });
                 } else if (action === "act-sync-clip") {
-                    await apiRequest("/api/clipboard/sync", "POST", { direction: "both", device_id: resolveTargetDeviceId() });
+                    await apiRequest("/api/clipboard/sync", "POST", { direction: "both" });
                     showNotificationToast("Clipboard synchronized.", "success");
                 }
             };
@@ -5509,7 +5526,6 @@
         networksList.forEach(net => {
             const nid = String(net.network_id || "");
             const nname = String(net.network_name || nid || "SNOW Network");
-            const policy = String(net.approval_policy || "all_members");
             const memberCount = Array.isArray(net.member_ids) ? net.member_ids.length : 1;
             const nCard = document.createElement("div");
             nCard.className = "p-2 flex flex-col gap-2";
@@ -5520,22 +5536,9 @@
                         <div class="text-xs font-bold text-primary truncate">${escapeHtml(nname)}</div>
                         <div class="text-xs mono text-cyan">${escapeHtml(nid)} • ${memberCount} member${memberCount === 1 ? "" : "s"}</div>
                     </div>
-                    <select class="form-select text-xs net-policy-select" style="width: auto; min-width: 140px;">
-                        <option value="all_members" ${policy === "all_members" ? "selected" : ""}>All Members Vote</option>
-                        <option value="owner_only" ${policy === "owner_only" ? "selected" : ""}>Owner Only</option>
-                    </select>
+                    <span class="chip chip-sm chip-cyan">Per-Member Consent</span>
                 </div>
             `;
-            nCard.querySelector(".net-policy-select").onchange = async (ev) => {
-                const newPol = ev.target.value;
-                const pRes = await apiRequest("/api/networks/policy", "POST", { network_id: nid, approval_policy: newPol });
-                if (pRes && pRes.success) {
-                    showNotificationToast(`Updated admission policy for ${nname}.`, "success");
-                    pollStateUpdates();
-                } else {
-                    showNotificationToast(pRes?.error || "Failed updating network policy", "error");
-                }
-            };
             mergeListEl.appendChild(nCard);
         });
 
@@ -5684,6 +5687,9 @@
             // 2. Registered & Connected Devices (preserve non-empty telemetry across transient misses)
             const devRes = await apiRequest("/api/devices");
             if (myPollSeq !== pollStateSeq || isPageTearingDown) return;
+            if (devRes && typeof devRes.relay_configured === "boolean") {
+                window.__snowRelayConfigured = devRes.relay_configured;
+            }
             if (devRes && Array.isArray(devRes.devices)) {
                 const prevById = new Map(registeredDevices.map(d => [d.device_id, d]));
                 const normalized = [];

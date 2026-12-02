@@ -152,6 +152,7 @@ class Stage6CAndroidRegressionTest {
                 setRequestProperty("X-Snow-Sender-Name", "Galaxy Phone")
                 setRequestProperty("X-Snow-Session-Id", "sess-p2p")
                 setRequestProperty("X-Snow-Frame-Seq", "1")
+                setRequestProperty("X-Snow-Target-Device-Ids", "phone-b")
                 setRequestProperty("Content-Type", "image/jpeg")
             }
             postConn.outputStream.use { it.write(sampleFrame) }
@@ -168,7 +169,7 @@ class Stage6CAndroidRegressionTest {
             val got = getConn.inputStream.readBytes()
             assertEquals("P2P_JPEG_FRAME_DATA", String(got))
 
-            // 3. Querying non-existent sender-other never mixes phone-a's frame
+            // 3. Querying non-existent sender-other never mixes phone-a's frame; unauthorized device rejected
             val getOther = (URL("https://127.0.0.1:$port/api/v1/screen/frame?sender_id=phone-other").openConnection() as HttpsURLConnection).apply {
                 sslSocketFactory = trustAllCtx.socketFactory
                 hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
@@ -177,7 +178,8 @@ class Stage6CAndroidRegressionTest {
                 setRequestProperty("X-Snow-Device-Id", "phone-b")
             }
             assertEquals(204, getOther.responseCode)
-            assertNotNull(server.getActiveSenders().firstOrNull())
+            assertNotNull(server.getActiveSenders(requesterDeviceId = "phone-b").firstOrNull())
+            assertTrue(server.getActiveSenders(requesterDeviceId = "phone-unlisted").isEmpty())
         } finally {
             server.stop()
         }

@@ -44,6 +44,16 @@ import org.snow.security.SnowTrustManager
 import org.snow.security.TlsConfig
 
 /**
+ * Distinct hub signaling status so local peer disconnects never confuse Render Hub availability
+ * with an individual peer's E2E TLS 1.3 handshake (`PEER_E2E_ESTABLISHED`).
+ */
+enum class RelayHubState {
+    DISCONNECTED,
+    CONNECTING_HUB,
+    HUB_CONNECTED_AUTHENTICATED
+}
+
+/**
  * Determine deterministic TLS role for end-to-end encrypted relay tunnels.
  * The node with lexicographically greater device_id acts as server.
  */
@@ -196,6 +206,9 @@ class RelayClient @JvmOverloads constructor(
     private val _reachabilityState = MutableStateFlow(ReachabilityState.UNREACHABLE_OFFLINE)
     val reachabilityState: StateFlow<ReachabilityState> = _reachabilityState.asStateFlow()
 
+    private val _hubState = MutableStateFlow(RelayHubState.DISCONNECTED)
+    val hubState: StateFlow<RelayHubState> = _hubState.asStateFlow()
+
     private val _tunnelEstablished = MutableStateFlow(false)
     val tunnelEstablished: StateFlow<Boolean> = _tunnelEstablished.asStateFlow()
 
@@ -230,9 +243,29 @@ class RelayClient @JvmOverloads constructor(
     var webSocketFactory: ((Request, WebSocketListener) -> WebSocket)? = null
     private val pendingRequests = ConcurrentHashMap<String, (SnowMessage) -> Unit>()
 
+    fun isHubAuthenticated(): Boolean =
+        _hubState.value == RelayHubState.HUB_CONNECTED_AUTHENTICATED &&
+            _reachabilityState.value == ReachabilityState.ONLINE_RELAYED &&
+            webSocket != null
+
     fun isSessionAndTunnelVerified(): Boolean =
         _reachabilityState.value == ReachabilityState.ONLINE_RELAYED &&
             (_tunnelEstablished.value || peerTunnels.values.any { it.established })
+
+    fun isPeerE2eEstablished(peerId: String): Boolean = isPeerTunnelEstablished(peerId)
+
+    suspend fun awaitHubAuthenticated(timeoutMs: Long = 10_000L): Boolean {
+        if (isHubAuthenticated()) return true
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(300L)
+        while (System.currentTimeMillis() < deadline) {
+            if (isHubAuthenticated()) return true
+            if (_hubState.value == RelayHubState.DISCONNECTED && !lastErrorMessage.isNullOrBlank() && !shouldReconnect) {
+                return false
+            }
+            delay(60L)
+        }
+        return isHubAuthenticated()
+    }
 
     fun isPeerTunnelEstablished(peerId: String): Boolean {
         val clean = peerId.trim()
@@ -510,6 +543,7 @@ class RelayClient @JvmOverloads constructor(
         webSocket = null
         peerTunnels.clear()
 
+        _hubState.value = RelayHubState.CONNECTING_HUB
         _reachabilityState.value = ReachabilityState.CONNECTED_SESSION
 
         try {
@@ -530,6 +564,7 @@ class RelayClient @JvmOverloads constructor(
             SafeLog.e(TAG, "Failed to initiate relay connection: $msg", e)
             _tunnelEstablished.value = false
             _establishedPeers.value = emptySet()
+            _hubState.value = RelayHubState.DISCONNECTED
             _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
             onTunnelFailed?.invoke(msg)
             scheduleReconnect(refreshAuthFirst = false)
@@ -556,6 +591,7 @@ class RelayClient @JvmOverloads constructor(
             } catch (_: Exception) {}
         }
         updateTunnelFlows()
+        _hubState.value = RelayHubState.DISCONNECTED
         _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
     }
 
@@ -997,6 +1033,7 @@ class RelayClient @JvmOverloads constructor(
                         if (success) {
                             reconnectAttempts = 0
                             SafeLog.i(TAG, "Relay authenticated successfully as [$deviceId]")
+                            _hubState.value = RelayHubState.HUB_CONNECTED_AUTHENTICATED
                             _reachabilityState.value = ReachabilityState.ONLINE_RELAYED
                             startHeartbeat(webSocket)
 
@@ -1020,6 +1057,7 @@ class RelayClient @JvmOverloads constructor(
                             SafeLog.w(TAG, "Relay hello authentication failed: $err")
                             _tunnelEstablished.value = false
                             _establishedPeers.value = emptySet()
+                            _hubState.value = RelayHubState.DISCONNECTED
                             _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
                             onTunnelFailed?.invoke(err)
                             scheduleReconnect(refreshAuthFirst = true)

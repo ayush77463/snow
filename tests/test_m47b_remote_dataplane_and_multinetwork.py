@@ -136,9 +136,9 @@ class TestM47BMultiGroupHubRouting(unittest.IsolatedAsyncioTestCase):
             net2 = "SNW-NET-2222BBBB"
 
             async with aiohttp.ClientSession() as session:
-                tok_a = await _register_hub_device(session, base, k_a, "dev-a", [net1, net2])
+                tok_a = await _register_hub_device(session, base, k_a, "dev-a", [net1, net2], [k_b.snow_id, k_c.snow_id])
                 tok_b = await _register_hub_device(session, base, k_b, "dev-b", [net1], [k_d.snow_id])
-                tok_c = await _register_hub_device(session, base, k_c, "dev-c", [net2])
+                tok_c = await _register_hub_device(session, base, k_c, "dev-c", [net2], [k_a.snow_id])
                 tok_d = await _register_hub_device(session, base, k_d, "dev-d", [], [k_b.snow_id])
 
                 ws_a = await session.ws_connect(ws_url)
@@ -244,8 +244,8 @@ class TestM47BChunkedRelayDataPlane(unittest.IsolatedAsyncioTestCase):
             net_id = "SNW-NET-55667788"
 
             async with aiohttp.ClientSession() as session:
-                tok_a = await _register_hub_device(session, f"http://127.0.0.1:{port}", k_a, "peer-a", [net_id])
-                tok_b = await _register_hub_device(session, f"http://127.0.0.1:{port}", k_b, "peer-b", [net_id])
+                tok_a = await _register_hub_device(session, f"http://127.0.0.1:{port}", k_a, "peer-a", [net_id], [k_b.snow_id])
+                tok_b = await _register_hub_device(session, f"http://127.0.0.1:{port}", k_b, "peer-b", [net_id], [k_a.snow_id])
 
                 received_files: list[tuple[str, dict, Path]] = []
                 rx_saved_dir = root / "rx_saved"
@@ -441,7 +441,7 @@ class TestM47BConsentEngineAndSchemaV9(unittest.IsolatedAsyncioTestCase):
             db.insert_paired_device("dev-c", "PC-C", "windows", "peer", "h2", network_id="SNW-NET-AAAA0001")
             db.add_network_membership("SNW-NET-AAAA0001", "dev-c", role="member")
 
-            # Test 'all_members' unanimous + subset overlapping formation (dev-b is offline!)
+            # Test unified per-member consent + subset overlapping formation (dev-b is offline!)
             prop = db.create_network_membership_proposal(
                 target_network_id="SNW-NET-AAAA0001",
                 candidate_device_id="dev-x",
@@ -449,20 +449,28 @@ class TestM47BConsentEngineAndSchemaV9(unittest.IsolatedAsyncioTestCase):
                 candidate_device_name="PhoneX",
                 candidate_snow_id="SNW-XXXX-9999",
             )
+            self.assertIn("dev-x", prop["required_voter_ids"])
             v1 = db.cast_membership_vote(
                 prop["proposal_id"],
                 "dev-a",
                 "approve",
-                online_member_ids=["dev-a", "dev-c"],
+                online_member_ids=["dev-a", "dev-c", "dev-x"],
+            )
+            self.assertEqual("PENDING", v1["status"])
+            v1b = db.cast_membership_vote(
+                prop["proposal_id"],
+                "dev-x",
+                "approve",
+                online_member_ids=["dev-a", "dev-c", "dev-x"],
             )
             # Offline dev-b did NOT count as approval -> still pending for online dev-c!
-            self.assertEqual("PENDING", v1["status"])
+            self.assertEqual("PENDING", v1b["status"])
 
             v2 = db.cast_membership_vote(
                 prop["proposal_id"],
                 "dev-c",
                 "approve",
-                online_member_ids=["dev-a", "dev-c"],
+                online_member_ids=["dev-a", "dev-c", "dev-x"],
                 finalize=True,
             )
             self.assertEqual("APPROVED_SUBSET", v2["status"])
@@ -478,29 +486,33 @@ class TestM47BConsentEngineAndSchemaV9(unittest.IsolatedAsyncioTestCase):
                 candidate_device_id="dev-x",
                 sponsor_device_id="dev-a",
             )
-            db.cast_membership_vote(prop_dup["proposal_id"], "dev-a", "approve", online_member_ids=["dev-a", "dev-c"])
-            v_dup2 = db.cast_membership_vote(prop_dup["proposal_id"], "dev-c", "approve", online_member_ids=["dev-a", "dev-c"], finalize=True)
+            db.cast_membership_vote(prop_dup["proposal_id"], "dev-a", "approve", online_member_ids=["dev-a", "dev-c", "dev-x"])
+            db.cast_membership_vote(prop_dup["proposal_id"], "dev-x", "approve", online_member_ids=["dev-a", "dev-c", "dev-x"])
+            v_dup2 = db.cast_membership_vote(prop_dup["proposal_id"], "dev-c", "approve", online_member_ids=["dev-a", "dev-c", "dev-x"], finalize=True)
             self.assertEqual(sub_net, v_dup2["resulting_network_id"])
 
-            # Policy 'owner_only': single owner approval admits dev-y into SNW-NET-AAAA0001
+            # Unified consent (no owner_only bypass): all members + candidate dev-y must approve to admit into SNW-NET-AAAA0001
             db.set_network_approval_policy("SNW-NET-AAAA0001", "owner_only")
             prop2 = db.create_network_membership_proposal(
                 target_network_id="SNW-NET-AAAA0001",
                 candidate_device_id="dev-y",
                 sponsor_device_id="dev-b",
             )
-            v_owner = db.cast_membership_vote(prop2["proposal_id"], "dev-a", "approve")
-            self.assertEqual("APPROVED_FULL", v_owner["status"])
+            v_a = db.cast_membership_vote(prop2["proposal_id"], "dev-a", "approve")
+            self.assertEqual("PENDING", v_a["status"])
+            db.cast_membership_vote(prop2["proposal_id"], "dev-b", "approve")
+            db.cast_membership_vote(prop2["proposal_id"], "dev-c", "approve")
+            v_full = db.cast_membership_vote(prop2["proposal_id"], "dev-y", "approve")
+            self.assertEqual("APPROVED_FULL", v_full["status"])
             self.assertIn("dev-y", next(n["member_ids"] for n in db.list_networks() if n["network_id"] == "SNW-NET-AAAA0001"))
 
-            # All-reject on member vote keeps pair link separate without network membership
-            db.set_network_approval_policy("SNW-NET-AAAA0001", "all_members")
+            # Candidate decline immediately rejects without joining SNW-NET-AAAA0001
             prop3 = db.create_network_membership_proposal(
                 target_network_id="SNW-NET-AAAA0001",
                 candidate_device_id="dev-z",
                 sponsor_device_id="dev-a",
             )
-            v_rej = db.cast_membership_vote(prop3["proposal_id"], "dev-a", "reject", finalize=True)
+            v_rej = db.cast_membership_vote(prop3["proposal_id"], "dev-z", "reject")
             self.assertEqual("REJECTED", v_rej["status"])
             self.assertEqual([], db.get_device_network_ids("dev-z"))
 

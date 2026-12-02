@@ -41,7 +41,9 @@ data class RelayMcpForwarderState(
     val registeredSnowId: String = "",
     val mcpEndpointUrl: String = "",
     val sessionGeneration: Long = 0L,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val hubConnected: Boolean = connected,
+    val mcpHealthy: Boolean = connected
 )
 
 /**
@@ -66,9 +68,9 @@ class AndroidMcpRelayForwarder(
     private val maxConcurrentForwards: Int = 16,
     private val maxForwardBodyBytes: Int = 256 * 1024,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build(),
     private val webSocketFactory: ((Request, WebSocketListener) -> WebSocket)? = null,
@@ -79,7 +81,7 @@ class AndroidMcpRelayForwarder(
     companion object {
         private const val TAG = "AndroidMcpRelayFwd"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-        private val ALLOWED_METHODS = setOf("GET", "POST", "DELETE")
+        private val ALLOWED_METHODS = setOf("GET", "POST", "DELETE", "OPTIONS", "HEAD")
         private val HOP_BY_HOP_HEADERS = setOf(
             "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
             "te", "trailers", "transfer-encoding", "upgrade", "content-length"
@@ -386,7 +388,12 @@ class AndroidMcpRelayForwarder(
         startHeartbeatLoop(ws, gen)
 
         val endpointUrl = "$cleanHub/u/${devKey.snowId}/mcp"
-        SafeLog.i(TAG, "Android Native MCP tunnel connected at $endpointUrl (gen=$gen)")
+        val discoveryOk = runCatching {
+            responder.oauthManager.handleWellKnownProtectedResource(
+                McpHttpRequest(method = "GET", subpath = "/.well-known/oauth-protected-resource")
+            ).status == 200
+        }.getOrDefault(false)
+        SafeLog.i(TAG, "Android Native MCP tunnel connected at $endpointUrl (gen=$gen, healthy=$discoveryOk)")
         emitState(
             RelayMcpForwarderState(
                 enabled = true,
@@ -394,7 +401,9 @@ class AndroidMcpRelayForwarder(
                 registeredSnowId = devKey.snowId,
                 mcpEndpointUrl = endpointUrl,
                 sessionGeneration = gen,
-                lastError = null
+                lastError = if (discoveryOk) null else "MCP OAuth discovery unavailable",
+                hubConnected = true,
+                mcpHealthy = discoveryOk && endpointUrl.isNotBlank()
             )
         )
     }

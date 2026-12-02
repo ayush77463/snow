@@ -306,6 +306,66 @@ class NetworkKeyIdentity:
         )
         return self.sign_message(msg)
 
+    def sign_network_attestation(
+        self,
+        *,
+        snow_id: str,
+        network_id: Optional[str] = None,
+        challenge_id: str = "",
+        nonce: str = "",
+    ) -> str:
+        """Sign an Ed25519 network-key membership attestation binding a device snow_id to this network."""
+        msg = canonical_network_attestation_message(
+            network_id=network_id or self.network_id,
+            snow_id=snow_id,
+            challenge_id=challenge_id,
+            nonce=nonce,
+        )
+        return self.sign_message(msg)
+
+
+def canonical_network_attestation_message(
+    *,
+    network_id: str,
+    snow_id: str,
+    challenge_id: str = "",
+    nonce: str = "",
+) -> bytes:
+    """Build canonical Ed25519 payload proving a device snow_id is authorized for network_id."""
+    clean_nid = str(network_id or "").strip().upper()
+    clean_snow = str(snow_id or "").strip().upper()
+    clean_cid = str(challenge_id or "").strip()
+    clean_nonce = str(nonce or "").strip()
+    return f"snow-net-attest-v1|{clean_nid}|{clean_snow}|{clean_cid}|{clean_nonce}".encode("utf-8")
+
+
+def verify_network_attestation(
+    *,
+    network_id: str,
+    network_public_key_b64: str,
+    snow_id: str,
+    signature_b64: str,
+    challenge_id: str = "",
+    nonce: str = "",
+) -> bool:
+    """Verify that network_public_key_b64 owns network_id and signed attestation for snow_id."""
+    try:
+        clean_nid = str(network_id or "").strip().upper()
+        if not is_valid_network_id(clean_nid):
+            return False
+        raw_pub = decode_ed25519_pubkey(network_public_key_b64)
+        if derive_network_id_from_pubkey(raw_pub) != clean_nid:
+            return False
+        msg = canonical_network_attestation_message(
+            network_id=clean_nid,
+            snow_id=snow_id,
+            challenge_id=challenge_id,
+            nonce=nonce,
+        )
+        return verify_ed25519_signature(network_public_key_b64, msg, signature_b64)
+    except Exception:
+        return False
+
 
 def _apply_restrictive_permissions(path: Path) -> None:
     """Apply owner-only file permissions where supported."""

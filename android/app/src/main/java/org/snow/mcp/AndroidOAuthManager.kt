@@ -9,6 +9,8 @@ import org.snow.security.EncryptedPayload
 import org.snow.security.KeyStoreManager
 import org.snow.security.SafeLog
 import org.snow.security.SecretKeyProvider
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
@@ -20,6 +22,11 @@ import java.util.ArrayDeque
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 /**
  * Normalized HTTP request envelope delivered by Render Hub WebSocket tunnel
@@ -191,6 +198,9 @@ class AndroidOAuthManager(
         private const val SCHEMA_VERSION = 1
 
         const val MAX_BODY_BYTES = 16 * 1024
+        const val MAX_CIMD_BODY_BYTES = 64 * 1024
+        const val CIMD_CACHE_TTL_MS = 600_000L
+        const val MAX_CIMD_REDIRECTS = 2
         const val MAX_REGISTERED_CLIENTS = 64
         const val MAX_PENDING_CONSENTS = 32
         const val AUTH_CODE_TTL_MS = 120_000L
@@ -198,7 +208,10 @@ class AndroidOAuthManager(
         const val ACCESS_TOKEN_TTL_MS = 3_600_000L
         const val REFRESH_TOKEN_TTL_MS = 30L * 24L * 3600_000L
 
-        val SUPPORTED_SCOPES = linkedSetOf("snow:read", "snow:write", "snow:execute", "snow:mesh")
+        val SUPPORTED_SCOPES = linkedSetOf(
+            "snow:mcp", "read", "write", "claudeai", "mcp",
+            "snow:read", "snow:write", "snow:execute", "snow:mesh"
+        )
         private val CODE_CHALLENGE_REGEX = Regex("^[A-Za-z0-9_-]{43,128}$")
         private val CODE_VERIFIER_REGEX = Regex("^[A-Za-z0-9._~-]{43,128}$")
         private val SNOW_ID_REGEX = Regex("^SNW-[A-Z0-9]{4}-[A-Z0-9]{4}$")
@@ -283,6 +296,33 @@ class AndroidOAuthManager(
             return if (encoded.isEmpty()) baseRedirectUri else "$baseRedirectUri$sep$encoded"
         }
 
+        fun isRestrictedInetAddress(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return true
+            }
+            val bytes = addr.address
+            if (addr is Inet4Address && bytes.size == 4) {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16
+                if (b0 == 0 || b0 == 10 || b0 == 127) return true
+                if (b0 == 100 && b1 in 64..127) return true
+                if (b0 == 169 && b1 == 254) return true
+                if (b0 == 172 && b1 in 16..31) return true
+                if (b0 == 192 && b1 == 168) return true
+            } else if (addr is Inet6Address && bytes.size == 16) {
+                val b0 = bytes[0].toInt() and 0xFF
+                // fc00::/7 Unique Local IPv6
+                if ((b0 and 0xFE) == 0xFC) return true
+            }
+            return false
+        }
+
         fun isRestrictedHostOrIp(rawHost: String): Boolean {
             val clean = rawHost.trim().trimStart('[').trimEnd(']').lowercase(Locale.ROOT)
             if (clean.isEmpty()) return true
@@ -293,11 +333,7 @@ class AndroidOAuthManager(
             if (!looksIp) return false
             return try {
                 val addr = InetAddress.getByName(clean)
-                addr.isAnyLocalAddress ||
-                    addr.isLoopbackAddress ||
-                    addr.isLinkLocalAddress ||
-                    addr.isSiteLocalAddress ||
-                    addr.isMulticastAddress
+                isRestrictedInetAddress(addr)
             } catch (_: Exception) {
                 true
             }
@@ -414,6 +450,9 @@ class AndroidOAuthManager(
     private val keyStoreManager = KeyStoreManager(keyProvider)
 
     private val clients = linkedMapOf<String, RegisteredClient>()
+    private val cimdCache = ConcurrentHashMap<String, CachedCimdEntry>()
+    internal var dnsResolverOverride: ((String) -> List<InetAddress>)? = null
+    internal var cimdHttpFetcherOverride: ((String) -> CimdHttpResponse)? = null
     private val pendingConsents = linkedMapOf<String, PendingConsentRequest>()
     private val authCodes = linkedMapOf<String, AuthCodeRecord>()
     private val accessTokens = linkedMapOf<String, AccessTokenRecord>()
@@ -463,8 +502,231 @@ class AndroidOAuthManager(
         }
     }
 
+    data class CimdHttpResponse(
+        val statusCode: Int,
+        val contentType: String = "application/json",
+        val body: ByteArray = ByteArray(0),
+        val locationHeader: String? = null
+    )
+
+    private data class CachedCimdEntry(
+        val client: RegisteredClient,
+        val fetchedAtMs: Long
+    )
+
+    private fun resolvePublicDnsIps(host: String): Result<List<InetAddress>> {
+        val addrs = try {
+            dnsResolverOverride?.invoke(host) ?: InetAddress.getAllByName(host).toList()
+        } catch (e: Exception) {
+            return Result.failure(IllegalArgumentException("DNS resolution failed for '$host': ${e.message}"))
+        }
+        if (addrs.isEmpty()) {
+            return Result.failure(IllegalArgumentException("No IP addresses resolved for '$host'."))
+        }
+        for (addr in addrs) {
+            if (isRestrictedInetAddress(addr)) {
+                val ip = addr.hostAddress ?: "restricted"
+                SafeLog.w(TAG, "CIMD SSRF blocked: host '$host' resolved to restricted IP [$ip]")
+                return Result.failure(SecurityException("SSRF blocked: restricted IP [$ip] for '$host'."))
+            }
+        }
+        return Result.success(addrs)
+    }
+
+    private fun fetchCimdDocumentSafe(
+        clientIdUrl: String,
+        redirectsRemaining: Int = MAX_CIMD_REDIRECTS
+    ): Pair<RegisteredClient?, String?> {
+        val parsed = try {
+            URI(clientIdUrl.trim())
+        } catch (_: Exception) {
+            return null to "Malformed CIMD URL."
+        }
+        if (!parsed.isAbsolute ||
+            !parsed.scheme.equals("https", ignoreCase = true) ||
+            !parsed.rawUserInfo.isNullOrEmpty() ||
+            !parsed.fragment.isNullOrEmpty()
+        ) {
+            return null to "CIMD client_id MUST be a strict HTTPS URL without userinfo or fragment."
+        }
+        val hostname = parsed.host?.trim()?.trimStart('[')?.trimEnd(']')
+        if (hostname.isNullOrEmpty() || isRestrictedHostOrIp(hostname)) {
+            return null to "CIMD host '$hostname' is missing or restricted."
+        }
+        val validatedIps = resolvePublicDnsIps(hostname).getOrElse { err ->
+            return null to (err.message ?: "SSRF/DNS validation failed.")
+        }
+
+        val httpResp = try {
+            val override = cimdHttpFetcherOverride
+            if (override != null) {
+                override.invoke(clientIdUrl)
+            } else {
+                val pinnedClient = OkHttpClient.Builder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(5, TimeUnit.SECONDS)
+                    .writeTimeout(5, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .dns(object : Dns {
+                        override fun lookup(h: String): List<InetAddress> {
+                            return if (h.equals(hostname, ignoreCase = true)) validatedIps
+                            else throw SecurityException("Unexpected DNS lookup for '$h'")
+                        }
+                    })
+                    .build()
+                val req = Request.Builder()
+                    .url(clientIdUrl)
+                    .addHeader("Accept", "application/json")
+                    .addHeader("User-Agent", "SNOW-Android-CIMD/1.0")
+                    .get()
+                    .build()
+                pinnedClient.newCall(req).execute().use { r ->
+                    val ct = r.header("Content-Type").orEmpty()
+                    val loc = r.header("Location")
+                    val bytes = r.body?.byteStream()?.use { stream ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > MAX_CIMD_BODY_BYTES) {
+                                return null to "CIMD document exceeds 64 KiB cap."
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: ByteArray(0)
+                    CimdHttpResponse(r.code, ct, bytes, loc)
+                }
+            }
+        } catch (e: Exception) {
+            return null to "Failed fetching CIMD document: ${e.message}"
+        }
+
+        if (httpResp.statusCode in listOf(301, 302, 303, 307, 308)) {
+            val loc = httpResp.locationHeader?.trim().orEmpty()
+            if (loc.isEmpty()) return null to "CIMD redirect missing Location header."
+            if (redirectsRemaining <= 0) return null to "Exceeded maximum CIMD redirects ($MAX_CIMD_REDIRECTS)."
+            val targetUrl = try {
+                parsed.resolve(loc).toString()
+            } catch (_: Exception) {
+                return null to "Invalid CIMD redirect target."
+            }
+            if (!targetUrl.startsWith("https://", ignoreCase = true)) {
+                return null to "Insecure CIMD redirect to non-HTTPS URL."
+            }
+            return fetchCimdDocumentSafe(targetUrl, redirectsRemaining - 1)
+        }
+
+        if (httpResp.statusCode != 200) {
+            return null to "CIMD endpoint returned HTTP ${httpResp.statusCode}."
+        }
+        if (!httpResp.contentType.lowercase(Locale.ROOT).contains("json")) {
+            return null to "Invalid Content-Type for CIMD: '${httpResp.contentType}'."
+        }
+        if (httpResp.body.size > MAX_CIMD_BODY_BYTES) {
+            return null to "CIMD document exceeds 64 KiB cap."
+        }
+        val doc = try {
+            JSONObject(String(httpResp.body, StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            return null to "Malformed JSON in CIMD document."
+        }
+        if (doc.optString("client_id", "") != clientIdUrl) {
+            return null to "CIMD client_id does not match requested URL."
+        }
+        val authMethod = doc.optString("token_endpoint_auth_method", "none").trim()
+        if (authMethod.isNotEmpty() && authMethod != "none") {
+            return null to "Only public PKCE ('none') CIMD clients are supported."
+        }
+        val urisArr = doc.optJSONArray("redirect_uris")
+            ?: return null to "CIMD document missing redirect_uris array."
+        if (urisArr.length() == 0 || urisArr.length() > 8) {
+            return null to "CIMD redirect_uris must contain 1 to 8 entries."
+        }
+        val validUris = mutableListOf<String>()
+        for (i in 0 until urisArr.length()) {
+            val u = urisArr.optString(i, "").trim()
+            if (!validateRedirectUri(u)) {
+                return null to "CIMD contains invalid/restricted redirect_uri at index $i."
+            }
+            if (u !in validUris) validUris.add(u)
+        }
+        val scopes = parseRequestedScopes(doc.optString("scope", "snow:mcp"))
+            ?: return null to "CIMD contains unsupported scopes."
+        val cName = doc.optString("client_name", "").trim()
+            .filter { it.code in 32..126 }.take(100).ifBlank { hostname }
+        val regClient = RegisteredClient(
+            clientId = clientIdUrl,
+            clientName = cName,
+            redirectUris = validUris,
+            scopes = scopes.toList(),
+            createdAtMs = clockMs()
+        )
+        return regClient to null
+    }
+
+    private fun resolveClientForAuth(clientId: String): Pair<RegisteredClient?, String?> {
+        val now = clockMs()
+        synchronized(lock) {
+            clients[clientId]?.let { existing ->
+                if (existing.revoked) return null to "Unknown or revoked client_id."
+                // Refresh cached CIMD entry if expired
+                val cached = cimdCache[clientId]
+                if (cached == null || (now - cached.fetchedAtMs) <= CIMD_CACHE_TTL_MS) {
+                    return existing to null
+                }
+            }
+        }
+        if (clientId.startsWith("https://", ignoreCase = true)) {
+            val cached = cimdCache[clientId]
+            if (cached != null && (now - cached.fetchedAtMs) <= CIMD_CACHE_TTL_MS && !cached.client.revoked) {
+                synchronized(lock) {
+                    if (clients[clientId]?.revoked == true) return null to "Unknown or revoked client_id."
+                    clients[clientId] = cached.client
+                }
+                return cached.client to null
+            }
+            val (fetched, err) = fetchCimdDocumentSafe(clientId)
+            if (fetched == null) {
+                return null to (err ?: "Invalid CIMD client_id.")
+            }
+            synchronized(lock) {
+                val existing = clients[clientId]
+                if (existing?.revoked == true) return null to "Client has been revoked."
+                val merged = if (existing != null) {
+                    existing.copy(
+                        clientName = fetched.clientName,
+                        redirectUris = fetched.redirectUris,
+                        scopes = fetched.scopes
+                    )
+                } else {
+                    fetched
+                }
+                clients[clientId] = merged
+                cimdCache[clientId] = CachedCimdEntry(merged, clockMs())
+                persistStateLocked()
+                return merged to null
+            }
+        }
+        return null to "Unknown or revoked client_id."
+    }
+
+    private fun isResourceEquivalent(requested: String, canonicalResource: String): Boolean {
+        val reqClean = requested.trim().trimEnd('/')
+        val resClean = canonicalResource.trim().trimEnd('/')
+        if (reqClean == resClean) return true
+        // Allow canonical issuer base `/u/<SNOW_ID>` interchangeably with `/u/<SNOW_ID>/mcp`
+        val issuerFromRes = if (resClean.endsWith("/mcp")) resClean.removeSuffix("/mcp") else "$resClean/mcp"
+        return reqClean == issuerFromRes
+    }
+
     private fun clearMemoryLocked() {
         clients.clear()
+        cimdCache.clear()
         pendingConsents.clear()
         authCodes.clear()
         accessTokens.clear()
@@ -695,7 +957,7 @@ class AndroidOAuthManager(
             put("grant_types_supported", JSONArray(listOf("authorization_code", "refresh_token")))
             put("code_challenge_methods_supported", JSONArray(listOf("S256")))
             put("token_endpoint_auth_methods_supported", JSONArray(listOf("none")))
-            put("client_id_metadata_document_supported", false)
+            put("client_id_metadata_document_supported", true)
         }
         return McpHttpResponse.json(200, payload)
     }
@@ -723,11 +985,9 @@ class AndroidOAuthManager(
 
         val rawName = root.optString("client_name", "").trim()
         val clientName = rawName.filter { it.code in 32..126 }.take(100).trim()
-        if (clientName.isEmpty()) {
-            return errorJson(400, "invalid_client_metadata", "'client_name' is required.")
-        }
+            .ifEmpty { "AI Assistant Client" }
 
-        val authMethod = root.optString("token_endpoint_auth_method", "none").trim()
+        val authMethod = root.optString("token_endpoint_auth_method", "").trim().ifEmpty { "none" }
         if (authMethod != "none") {
             return errorJson(400, "invalid_client_metadata", "Only public PKCE clients ('none') are supported.")
         }
@@ -748,7 +1008,7 @@ class AndroidOAuthManager(
             }
         }
 
-        val requestedScopes = parseRequestedScopes(root.optString("scope", "snow:read"))
+        val requestedScopes = parseRequestedScopes(root.optString("scope", "").trim().ifEmpty { "snow:mcp" })
             ?: return errorJson(400, "invalid_scope", "Requested scope contains unsupported values.")
 
         val grantTypesArr = root.optJSONArray("grant_types")
@@ -834,9 +1094,10 @@ class AndroidOAuthManager(
         val rawScope = params["scope"]?.trim().takeUnless { it.isNullOrEmpty() } ?: "snow:read"
         val rawResource = params["resource"]?.trim().takeUnless { it.isNullOrEmpty() }
 
-        val client = synchronized(lock) {
-            clients[clientId]?.takeIf { !it.revoked }
-        } ?: return errorJson(400, "invalid_client", "Unknown or revoked client_id.")
+        val (client, clientErr) = resolveClientForAuth(clientId)
+        if (client == null) {
+            return errorJson(400, "invalid_client", clientErr ?: "Unknown or revoked client_id.")
+        }
 
         if (redirectUri.isEmpty() || redirectUri !in client.redirectUris) {
             return errorJson(400, "invalid_request", "redirect_uri is missing or not an exact registered URI.")
@@ -855,7 +1116,7 @@ class AndroidOAuthManager(
 
         val boundResource = if (rawResource != null) {
             val normalizedReqRes = rawResource.trimEnd('/')
-            if (normalizedReqRes != canonicalResource) {
+            if (!isResourceEquivalent(normalizedReqRes, canonicalResource)) {
                 return errorJson(
                     400,
                     "invalid_target",
@@ -1210,7 +1471,7 @@ class AndroidOAuthManager(
             if (rec.clientId != clientId || rec.redirectUri != redirectUri) {
                 return errorJson(400, "invalid_grant", "client_id or redirect_uri mismatch.")
             }
-            if (requestedResource != null && requestedResource != rec.resource) {
+            if (requestedResource != null && !isResourceEquivalent(requestedResource, rec.resource)) {
                 return errorJson(400, "invalid_target", "resource parameter mismatch.")
             }
             if (!constantTimeEquals(computedChallenge, rec.codeChallenge)) {
@@ -1273,7 +1534,7 @@ class AndroidOAuthManager(
             if (now > rec.expiresAtMs || rec.clientId != clientId) {
                 return errorJson(400, "invalid_grant", "Refresh token expired or client mismatch.")
             }
-            if (requestedResource != null && requestedResource != rec.resource) {
+            if (requestedResource != null && !isResourceEquivalent(requestedResource, rec.resource)) {
                 return errorJson(400, "invalid_target", "resource parameter mismatch.")
             }
 
@@ -1387,7 +1648,7 @@ class AndroidOAuthManager(
                     httpStatus = 401
                 )
             }
-            if (rec.resource.trimEnd('/') != normalizedExpected) {
+            if (rec.resource.trimEnd('/') != normalizedExpected && !isResourceEquivalent(rec.resource, normalizedExpected)) {
                 return TokenValidationResult(
                     valid = false,
                     errorCode = "invalid_token",
@@ -1532,9 +1793,25 @@ class AndroidOAuthManager(
 
     private fun parseRequestedScopes(rawScope: String): Set<String>? {
         val tokens = rawScope.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return setOf("snow:read")
-        if (tokens.any { it !in SUPPORTED_SCOPES }) return null
-        return tokens.toCollection(linkedSetOf())
+        if (tokens.isEmpty()) return setOf("snow:mcp", "snow:read", "snow:write", "snow:execute", "snow:mesh")
+        val normalized = linkedSetOf<String>()
+        for (rawTok in tokens) {
+            val tok = rawTok.trim().lowercase(Locale.ROOT)
+            if (tok !in SUPPORTED_SCOPES) return null
+            when (tok) {
+                "read" -> normalized.add("snow:read")
+                "write" -> normalized.add("snow:write")
+                "snow:mcp", "mcp", "claudeai" -> {
+                    normalized.add("snow:mcp")
+                    normalized.add("snow:read")
+                    normalized.add("snow:write")
+                    normalized.add("snow:execute")
+                    normalized.add("snow:mesh")
+                }
+                else -> normalized.add(tok)
+            }
+        }
+        return normalized
     }
 
     private fun parseBodyParams(req: McpHttpRequest): Map<String, String> {

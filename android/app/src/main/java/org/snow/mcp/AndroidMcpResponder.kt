@@ -67,7 +67,7 @@ data class McpAuditEntry(
  * - Secret-redacted audit logging: never logs raw bearer tokens, clipboard text, or file contents.
  */
 class AndroidMcpResponder(
-    private val oauthManager: AndroidOAuthManager,
+    internal val oauthManager: AndroidOAuthManager,
     private val localDeviceIdProvider: () -> String,
     private val localSnowIdProvider: () -> String,
     private val localDeviceNameProvider: () -> String = { android.os.Build.MODEL ?: "Android" },
@@ -254,49 +254,100 @@ class AndroidMcpResponder(
 
     fun recentAuditEntries(): List<McpAuditEntry> = synchronized(auditLog) { auditLog.toList() }
 
+    private fun corsHeaders(): Map<String, String> = mapOf(
+        "Access-Control-Allow-Origin" to "*",
+        "Access-Control-Allow-Methods" to "GET, POST, DELETE, OPTIONS, HEAD",
+        "Access-Control-Allow-Headers" to "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Accept, Origin"
+    )
+
+    private fun withCors(resp: McpHttpResponse, isHead: Boolean = false): McpHttpResponse {
+        val mergedHeaders = LinkedHashMap<String, String>(corsHeaders()).apply {
+            putAll(resp.headers)
+        }
+        return resp.copy(
+            headers = mergedHeaders,
+            body = if (isHead) ByteArray(0) else resp.body
+        )
+    }
+
     suspend fun handleForwardedHttp(req: McpHttpRequest): McpHttpResponse {
+        val method = req.method.uppercase(Locale.ROOT)
+        if (method == "OPTIONS") {
+            return McpHttpResponse(
+                status = 204,
+                headers = corsHeaders(),
+                body = ByteArray(0)
+            )
+        }
         val path = normalizeSubpath(req.subpath)
-        return when {
-            path == "/.well-known/oauth-protected-resource" ||
-                path == "/.well-known/oauth-protected-resource/mcp" -> {
-                if (!req.method.equals("GET", ignoreCase = true)) {
+        val snowId = localSnowIdProvider().trim().uppercase(Locale.ROOT)
+        val isHead = method == "HEAD"
+        val protectedResourceRoutes = setOf(
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp"
+        ) + if (snowId.isNotEmpty()) {
+            setOf(
+                "/.well-known/oauth-protected-resource/u/$snowId",
+                "/.well-known/oauth-protected-resource/u/$snowId/mcp"
+            )
+        } else emptySet()
+        val authServerRoutes = setOf(
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/openid-configuration"
+        ) + if (snowId.isNotEmpty()) {
+            setOf(
+                "/.well-known/oauth-authorization-server/u/$snowId",
+                "/.well-known/oauth-authorization-server/u/$snowId/mcp",
+                "/.well-known/openid-configuration/u/$snowId"
+            )
+        } else emptySet()
+
+        val resp = when {
+            path in protectedResourceRoutes || path.startsWith("/.well-known/oauth-protected-resource/") -> {
+                if (method != "GET" && method != "HEAD") {
                     methodNotAllowed()
                 } else {
                     oauthManager.handleWellKnownProtectedResource(req)
                 }
             }
-            path == "/.well-known/oauth-authorization-server" -> {
-                if (!req.method.equals("GET", ignoreCase = true)) {
+            path in authServerRoutes ||
+                path.startsWith("/.well-known/oauth-authorization-server/") ||
+                path.startsWith("/.well-known/openid-configuration/") -> {
+                if (method != "GET" && method != "HEAD") {
                     methodNotAllowed()
                 } else {
                     oauthManager.handleWellKnownAuthorizationServer(req)
                 }
             }
             path == "/oauth/register" -> {
-                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed() else oauthManager.handleRegister(req)
+                if (method != "POST") methodNotAllowed() else oauthManager.handleRegister(req)
             }
             path == "/oauth/authorize" -> {
-                if (!req.method.equals("GET", true) && !req.method.equals("POST", true)) {
+                if (method != "GET" && method != "POST") {
                     methodNotAllowed()
                 } else {
                     oauthManager.handleAuthorize(req)
                 }
             }
             path == "/oauth/status" -> {
-                if (!req.method.equals("GET", ignoreCase = true)) methodNotAllowed() else oauthManager.handleAuthorizeStatus(req)
+                if (method != "GET" && method != "HEAD") methodNotAllowed() else oauthManager.handleAuthorizeStatus(req)
             }
             path == "/oauth/token" -> {
-                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed() else oauthManager.handleToken(req)
+                if (method != "POST") methodNotAllowed() else oauthManager.handleToken(req)
             }
             path == "/oauth/revoke" -> {
-                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed() else oauthManager.handleRevoke(req)
+                if (method != "POST") methodNotAllowed() else oauthManager.handleRevoke(req)
             }
-            path == "/mcp" -> handleMcpEndpoint(req)
+            path == "/mcp" -> {
+                if (isHead) McpHttpResponse.json(200, JSONObject().put("status", "ok"))
+                else handleMcpEndpoint(req)
+            }
             else -> McpHttpResponse.json(
                 404,
                 JSONObject().put("error", "not_found").put("error_description", "Unknown MCP/OAuth path.")
             )
         }
+        return withCors(resp, isHead = isHead)
     }
 
     private suspend fun handleMcpEndpoint(req: McpHttpRequest): McpHttpResponse {
@@ -495,7 +546,7 @@ class AndroidMcpResponder(
                 "serverInfo",
                 JSONObject()
                     .put("name", "SNOW Android Native MCP")
-                    .put("version", "7.1.0")
+                    .put("version", "7.1.1")
                     .put("device_snow_id", localSnowIdProvider())
             )
         return jsonRpcResultResponse(rpcId, result) to newSessionId

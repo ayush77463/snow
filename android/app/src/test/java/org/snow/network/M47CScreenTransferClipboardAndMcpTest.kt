@@ -486,7 +486,7 @@ class M47CScreenTransferClipboardAndMcpTest {
 
         val initResp = post(JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize").put("params", JSONObject().put("protocolVersion", "2025-11-25")))
         val initJson = JSONObject(initResp.body.toString(Charsets.UTF_8)).getJSONObject("result")
-        assertEquals("7.1.0", initJson.getJSONObject("serverInfo").getString("version"))
+        assertEquals("7.1.1", initJson.getJSONObject("serverInfo").getString("version"))
         val sess = initResp.headers["Mcp-Session-Id"]!!
 
         val toolsJson = JSONObject(post(JSONObject().put("jsonrpc", "2.0").put("id", 2).put("method", "tools/list"), sess).body.toString(Charsets.UTF_8))
@@ -1166,6 +1166,7 @@ class M47CScreenTransferClipboardAndMcpTest {
                     .addHeader("X-Snow-Device-Id", "sender-a")
                     .addHeader("X-Snow-Sender-Name", "1080p Host")
                     .addHeader("X-Snow-Session-Id", "sess-1080p")
+                    .addHeader("X-Snow-Target-Device-Ids", "viewer-b")
                     .addHeader("X-Snow-Frame-Seq", "42")
                     .post(oneMibFrame.toRequestBody("image/jpeg".toMediaType()))
                     .build()

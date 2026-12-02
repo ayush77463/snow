@@ -73,7 +73,7 @@ open class FileTransferClient(
 
     companion object {
         const val TAG = "FileTransferClient"
-        const val CHUNK_SIZE = 64 * 1024 // 64 KiB bounded streaming chunks
+        const val CHUNK_SIZE = 256 * 1024 // 256 KiB high-throughput streaming chunks
         const val DEFAULT_MAX_RELAY_TRANSFER_BYTES = 100L * 1024L * 1024L // 100 MiB relay cap
         const val MAX_SCREEN_FRAME_BYTES = 1_572_864 // 1.5 MiB local 1080p frame cap
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
@@ -543,7 +543,7 @@ open class FileTransferClient(
                                 }
                                 sink.write(buffer, 0, bytesRead)
                                 totalWritten += bytesRead
-                                val percent = if (fileSize > 0L) ((totalWritten * 100L) / fileSize).toInt().coerceIn(0, 100) else 100
+                                val percent = if (fileSize > 0L) ((totalWritten * 99L) / fileSize).toInt().coerceIn(0, 99) else 99
                                 onProgress?.invoke(
                                     TransferProgress(
                                         transferId = transferId,
@@ -587,6 +587,16 @@ open class FileTransferClient(
                             val respRoute = json.optString("transport", "").takeIf { it.isNotBlank() }
                             val respBadge = json.optString("transport_badge", "").takeIf { it.isNotBlank() }
                             val finalRoute = resolveSocketRouteAndBadge(activeHost, respRoute, respBadge)
+                            onProgress?.invoke(
+                                TransferProgress(
+                                    transferId = transferId,
+                                    bytesTransferred = fileSize,
+                                    totalBytes = fileSize,
+                                    percent = 100,
+                                    transportRoute = finalRoute.first.wireName,
+                                    routeBadge = finalRoute.second
+                                )
+                            )
                             SafeLog.i(TAG, "Upload completed successfully via ${finalRoute.second}. Verified SHA-256: $verifiedHash")
                             TransferResult.Success(
                                 transferId = transferId,
@@ -745,7 +755,7 @@ open class FileTransferClient(
                             }
                             sink.write(buffer, 0, bytesRead)
                             totalWritten += bytesRead
-                            val percent = if (fileSize > 0L) ((totalWritten * 100L) / fileSize).toInt().coerceIn(0, 100) else 100
+                            val percent = if (fileSize > 0L) ((totalWritten * 99L) / fileSize).toInt().coerceIn(0, 99) else 99
                             onProgress?.invoke(
                                 TransferProgress(
                                     transferId = transferId,
@@ -789,6 +799,16 @@ open class FileTransferClient(
                         val respRoute = json.optString("transport", "").takeIf { it.isNotBlank() }
                         val respBadge = json.optString("transport_badge", "").takeIf { it.isNotBlank() }
                         val finalRoute = resolveSocketRouteAndBadge(activeHost, respRoute, respBadge)
+                        onProgress?.invoke(
+                            TransferProgress(
+                                transferId = transferId,
+                                bytesTransferred = fileSize,
+                                totalBytes = fileSize,
+                                percent = 100,
+                                transportRoute = finalRoute.first.wireName,
+                                routeBadge = finalRoute.second
+                            )
+                        )
                         TransferResult.Success(
                             transferId = transferId,
                             sha256 = verifiedHash,
@@ -986,7 +1006,7 @@ open class FileTransferClient(
                                 }
                                 output.write(buffer, 0, bytesRead)
                                 downloaded += bytesRead
-                                val percent = if (totalExpected > 0L) ((downloaded * 100L) / totalExpected).toInt().coerceIn(0, 100) else 100
+                                val percent = if (totalExpected > 0L) ((downloaded * 99L) / totalExpected).toInt().coerceIn(0, 99) else 99
                                 onProgress?.invoke(
                                     TransferProgress(
                                         transferId = transferId,
@@ -1033,6 +1053,16 @@ open class FileTransferClient(
                         partFile.delete()
                     }
 
+                    onProgress?.invoke(
+                        TransferProgress(
+                            transferId = transferId,
+                            bytesTransferred = destinationFile.length(),
+                            totalBytes = destinationFile.length(),
+                            percent = 100,
+                            transportRoute = activeRoute.wireName,
+                            routeBadge = activeBadge
+                        )
+                    )
                     SafeLog.i(TAG, "Download completed via $activeBadge: ${destinationFile.name}")
                     return@withContext TransferResult.Success(
                         transferId = transferId,

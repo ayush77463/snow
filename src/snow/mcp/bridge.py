@@ -1298,12 +1298,136 @@ class SnowMcpBridge:
                 "characters_synced": len(clip_text),
                 "message": f"Successfully synchronized {len(clip_text)} characters from Android to Windows.",
             }
+        elif clean_dir == "both":
+            # Universal fan-out: sync Windows clipboard to ALL authorized connected peers (and pull from phone fallback if empty)
+            clip_res = await self.windows_clipboard_get()
+            clip_text = (clip_res.get("data") or {}).get("text", "") if clip_res.get("success") else ""
+
+            dev_list_res = await self.list_devices()
+            all_devs = (
+                dev_list_res.get("devices")
+                or (dev_list_res.get("data") or {}).get("devices")
+                or []
+            )
+            connected_peers = [
+                d for d in all_devs
+                if isinstance(d, dict)
+                and d.get("is_connected")
+                and not d.get("is_local")
+                and str(d.get("device_id") or "") not in ("local", "desktop-core")
+                and str(d.get("permission_profile") or "full_control").lower() not in ("not_allowed", "files_only")
+            ]
+
+            if clip_text:
+                if device_id and not connected_peers:
+                    push_res = await self.android_clipboard_push(text=clip_text, device_id=device_id)
+                    if push_res.get("success"):
+                        return {
+                            "success": True,
+                            "status": "SUCCESS",
+                            "direction": "both",
+                            "peers_synced": [device_id],
+                            "characters_synced": len(clip_text),
+                            "message": f"Synchronized {len(clip_text)} characters universally.",
+                        }
+                    return {
+                        "success": False,
+                        "status": push_res.get("status", "SYNC_FAILED"),
+                        "direction": "both",
+                        "error": push_res.get("error") or "Failed syncing clipboard.",
+                    }
+
+                target_ids = (
+                    [d["device_id"] for d in connected_peers if d.get("device_id")]
+                    or ([device_id] if device_id else [])
+                )
+                if not target_ids:
+                    return {
+                        "success": False,
+                        "status": "DEVICE_OFFLINE",
+                        "direction": "both",
+                        "error": "No connected authorized peer devices found for clipboard sync.",
+                    }
+                results = await asyncio.gather(
+                    *(self.android_clipboard_push(text=clip_text, device_id=tid) for tid in target_ids),
+                    return_exceptions=True,
+                )
+                synced_ids = [
+                    tid for tid, r in zip(target_ids, results)
+                    if isinstance(r, dict) and r.get("success")
+                ]
+                if synced_ids:
+                    return {
+                        "success": True,
+                        "status": "SUCCESS",
+                        "direction": "both",
+                        "peers_synced": synced_ids,
+                        "characters_synced": len(clip_text),
+                        "message": f"Synchronized {len(clip_text)} characters to {len(synced_ids)} peer(s).",
+                    }
+                first_err = next(
+                    (
+                        r.get("error") for r in results
+                        if isinstance(r, dict) and r.get("error")
+                    ),
+                    "Failed syncing clipboard to connected peers.",
+                )
+                return {
+                    "success": False,
+                    "status": "SYNC_FAILED",
+                    "direction": "both",
+                    "error": first_err,
+                }
+
+            # Windows clipboard empty: fallback to pulling from connected peer if available
+            pull_target = device_id or (connected_peers[0]["device_id"] if connected_peers else None)
+            if not pull_target:
+                return {
+                    "success": True,
+                    "status": "EMPTY_CLIPBOARD",
+                    "direction": "both",
+                    "characters_synced": 0,
+                    "message": "Windows clipboard is empty and no peer device is connected.",
+                }
+            pull_res = await self.send_device_request(pull_target, "clipboard_pull", {})
+            if not pull_res.get("success"):
+                return {
+                    "success": False,
+                    "status": pull_res.get("status", "CLIPBOARD_PULL_FAILED"),
+                    "direction": "both",
+                    "error": pull_res.get("error") or "Failed pulling clipboard from peer.",
+                }
+            pulled_text = (pull_res.get("data") or {}).get("text", "")
+            if not pulled_text:
+                return {
+                    "success": True,
+                    "status": "EMPTY_CLIPBOARD",
+                    "direction": "both",
+                    "characters_synced": 0,
+                    "message": "Both clipboards are empty.",
+                }
+            set_res = await self.windows_clipboard_set(text=pulled_text)
+            if not set_res.get("success"):
+                return {
+                    "success": False,
+                    "status": "WINDOWS_CLIPBOARD_WRITE_FAILED",
+                    "direction": "both",
+                    "error": set_res.get("error") or "Failed updating Windows clipboard.",
+                }
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "direction": "both",
+                "peers_synced": [pull_target],
+                "characters_synced": len(pulled_text),
+                "message": f"Synchronized {len(pulled_text)} characters from peer to Windows.",
+            }
         else:
             return {
                 "success": False,
                 "status": "INVALID_ARGUMENT",
                 "direction": direction,
-                "error": f"Invalid direction '{direction}'. Must be 'laptop_to_phone' or 'phone_to_laptop'.",
+                "error": f"Invalid direction '{direction}'. Must be 'laptop_to_phone', 'phone_to_laptop', or 'both'.",
             }
 
     async def transfer_file(

@@ -269,8 +269,11 @@ class Milestone3BSection1IdentityTrustTest {
                         webSocket.send(JsonSerialization.toJson(reqMsg))
                     }
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        replyRef.set(JsonSerialization.fromJson(text))
-                        latch.countDown()
+                        val parsed = JsonSerialization.fromJson(text)
+                        if (parsed.type == MessageType.RESPONSE || parsed.type == MessageType.ERROR) {
+                            replyRef.compareAndSet(null, parsed)
+                            latch.countDown()
+                        }
                     }
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         latch.countDown()
@@ -308,7 +311,10 @@ class Milestone3BSection1IdentityTrustTest {
         )
         assertEquals(MessageType.RESPONSE, pairOk.type)
         val tokenA = pairOk.payload?.get("auth_token") as String
-        assertEquals("SNW-NET-11223344", pairOk.payload?.get("network_id"))
+        assertEquals("SNW-NET-11223344", pairOk.payload?.get("host_network_id"))
+        assertEquals("CONSENT_PENDING", pairOk.payload?.get("network_action"))
+        assertNull(pairOk.payload?.get("network_id"))
+        assertNotNull(pairOk.payload?.get("membership_proposal_id"))
 
         // Replaying the same handshake_token must be rejected
         val replayErr = exchangePairOrAuth(
@@ -384,8 +390,11 @@ class Milestone3BSection1IdentityTrustTest {
                         webSocket.send(JsonSerialization.toJson(reqMsg))
                     }
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        replyRef.set(JsonSerialization.fromJson(text))
-                        latch.countDown()
+                        val parsed = JsonSerialization.fromJson(text)
+                        if (parsed.type == MessageType.RESPONSE || parsed.type == MessageType.ERROR) {
+                            replyRef.compareAndSet(null, parsed)
+                            latch.countDown()
+                        }
                     }
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         latch.countDown()

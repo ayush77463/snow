@@ -698,6 +698,8 @@ fun SnowApp(
                                     }
                                 }
                             },
+                            isRelayConfigured = repository.isRemoteRelayEnabled() &&
+                                repository.getEffectiveRelayEndpointForHub().isNotBlank(),
                             onGenerateFederationCode = {
                                 if (isGeneratingFederationCode) return@DevicesScreen
                                 isGeneratingFederationCode = true
@@ -899,6 +901,7 @@ fun SnowApp(
                     }
                     SnowTab.SETTINGS -> {
                         val livePermanentSnowId by repository.permanentDeviceSnowId.collectAsState()
+                        val mcpTunState by repository.androidMcpTunnelState.collectAsState()
                         SettingsScreen(
                             currentThemeMode = themeMode,
                             onThemeModeChanged = { mode ->
@@ -970,8 +973,10 @@ fun SnowApp(
                             onRestoreDeviceIdentity = { rawInput, pass -> repository.restoreDeviceIdentityFromRecovery(rawInput, pass, true) },
                             androidRemoteMcpEnabled = repository.androidRemoteMcpEnabled.collectAsState().value,
                             onToggleAndroidRemoteMcp = { enabled -> repository.setAndroidRemoteMcpEnabled(enabled) },
-                            androidMcpConnected = repository.androidMcpTunnelState.collectAsState().value.connected,
-                            androidMcpError = repository.androidMcpTunnelState.collectAsState().value.lastError,
+                            androidMcpConnected = mcpTunState.connected,
+                            androidMcpError = mcpTunState.lastError,
+                            androidMcpHubConnected = mcpTunState.hubConnected,
+                            androidMcpHealthy = mcpTunState.mcpHealthy,
                             authorizedOAuthClients = repository.authorizedOAuthClients.collectAsState().value,
                             onRevokeOAuthClient = { cid -> repository.revokeAuthorizedOAuthClient(cid) },
                             pairedPeersCount = savedDevices.size,
@@ -992,7 +997,7 @@ fun SnowApp(
                                 repository.checkAppUpdate { info ->
                                     isCheckingUpdate = false
                                     updateInfo = info
-                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.0 • Up to date"
+                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.1 • Up to date"
                                 }
                             },
                             updateStatusText = appUpdateStatusText,

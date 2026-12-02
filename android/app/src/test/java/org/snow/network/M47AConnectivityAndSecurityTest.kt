@@ -570,8 +570,8 @@ class M47AConnectivityAndSecurityTest {
             val pairFlow = PairingFlow(DeviceIdentity("4b8b8e21-2222-4222-8222-222222222222", "Peer Phone", "2026-01-01T00:00:00Z"))
             val parsed = pairFlow.handlePairingResponse(pairRespRef.get(), "8b8b8e21-3333-4333-8333-333333333333") as PairingState.Paired
             assertEquals("peer", parsed.trustTier)
-            assertEquals("FORMED", parsed.networkAction)
-            assertNotNull(parsed.peerNetworkId)
+            assertEquals("CONSENT_PENDING", parsed.networkAction)
+            assertEquals("direct_peer", parsed.relationship)
         } finally {
             clientRelay.disconnect()
             hostRelay.disconnect()

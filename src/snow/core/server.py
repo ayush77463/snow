@@ -147,6 +147,8 @@ class SnowCoreServer:
             capability_engine=self.capability_engine,
             db_manager=self.db_manager,
             wake_grace_period=getattr(self.config, "device_connect_grace_period", 6.0),
+            local_device_id=self.device_identity.device_id,
+            ensure_relay_cb=self._ensure_relay_for_remote,
         )
         self.capability_engine.session_router = self.session_router
 
@@ -191,6 +193,7 @@ class SnowCoreServer:
         self.screen_stream_manager: Optional[Any] = None
         self._peer_https_session: Optional[Any] = None
         self._screen_push_in_flight: set[str] = set()
+        self._screen_relay_push_in_flight: set[str] = set()
         self._relay_autostart_task: Optional[asyncio.Task[Any]] = None
         self._relay_connecting: bool = False
         self._relay_last_error: Optional[str] = None
@@ -200,6 +203,39 @@ class SnowCoreServer:
         self._resync_task: Optional[asyncio.Task[Any]] = None
         self._is_paused: bool = False
         self._paused_state: dict[str, Any] = {}
+
+    async def _ensure_relay_for_remote(self) -> Any:
+        """Ensure outbound E2E Relay client is connected before Make-Before-Break Remote switch."""
+        rc = getattr(self, "relay_client", None)
+        if rc is not None and getattr(rc, "_is_connected", False):
+            return rc
+        if getattr(self, "relay_enabled", False) and (getattr(self, "relay_url", "") or "").strip():
+            await self.configure_relay(enabled=True)
+            return getattr(self, "relay_client", None)
+        return None
+
+    def _is_peer_remote_pinned(self, device_id: str) -> bool:
+        """Return True when a peer has an active unilateral/bilateral Remote pin."""
+        router = getattr(self, "session_router", None)
+        if router is not None and hasattr(router, "get_device_transport_state"):
+            try:
+                st = router.get_device_transport_state(device_id)
+                if str(st.get("effective_mode") or "").lower() == "remote_relay":
+                    return True
+                if str(st.get("active_transport") or "").lower() == "remote_relay":
+                    return True
+            except Exception:
+                pass
+        ws_srv = getattr(self, "ws_server", None)
+        db = getattr(ws_srv, "db_manager", None) if ws_srv is not None else None
+        if db is not None and hasattr(db, "get_setting"):
+            try:
+                mode_raw = str(db.get_setting(f"device_connection_mode:{device_id}") or "").strip().lower()
+                ov_raw = str(db.get_setting(f"device_transport_override:{device_id}") or "").strip().lower()
+                return mode_raw in ("remote", "remote_relay", "remote_only") or ov_raw in ("remote", "remote_relay")
+            except Exception:
+                pass
+        return False
 
     def _usb_status_for_device(self, device_id: str) -> dict[str, Any]:
         """Lightweight in-memory USB status snapshot for SessionRouter candidate refresh."""
@@ -302,8 +338,9 @@ class SnowCoreServer:
             tunnels = getattr(rc, "_tunnels", {}) or {}
             peer_clients = getattr(self, "peer_clients", {}) or {}
             for tid in targets:
+                remote_pinned = self._is_peer_remote_pinned(tid)
                 peer_client = peer_clients.get(tid)
-                if peer_client is not None and getattr(peer_client, "is_connected", False):
+                if (not remote_pinned) and peer_client is not None and getattr(peer_client, "is_connected", False):
                     continue
                 has_local_wss = False
                 if local_sessions and conn_mgr:
@@ -311,7 +348,7 @@ class SnowCoreServer:
                     if sess and getattr(sess, "connection_id", None):
                         conn = conn_mgr.get(sess.connection_id)
                         has_local_wss = bool(conn and getattr(conn, "is_active", False))
-                if has_local_wss:
+                if (not remote_pinned) and has_local_wss:
                     continue
                 tun = tunnels.get(tid)
                 if tun is not None and getattr(tun, "handshake_done", False):
@@ -960,39 +997,56 @@ class SnowCoreServer:
         )
 
     async def _on_pc_screen_state_change(self, status_meta: dict[str, Any]) -> None:
-        """Broadcast metadata-only PC screen stream start/stop events across WSS and E2E Relay."""
+        """Broadcast metadata-only PC screen stream start/stop events across WSS and E2E Relay concurrently."""
         ev_type = "STREAM_AVAILABLE" if status_meta.get("state") == "STREAMING" else "STREAM_STOPPED"
         targets = list(status_meta.get("target_device_ids") or [])
+        http_srv = getattr(self, "http_transfer_server", None)
+        cfg = getattr(self, "config", None)
         transfer_port = (
-            getattr(self.http_transfer_server, "bound_port", None)
-            or getattr(self.config, "transfer_port", 8766)
+            getattr(http_srv, "bound_port", None)
+            or (getattr(cfg, "transfer_port", 8766) if cfg else 8766)
         )
         payload = {
             **status_meta,
             "transfer_port": transfer_port,
         }
-        if getattr(self, "ws_server", None):
-            await self.ws_server.broadcast_screen_stream_event(
-                ev_type,
-                payload,
-                target_device_ids=targets if targets else None,
+        ws_srv = getattr(self, "ws_server", None)
+        tasks: list[Any] = []
+        if ws_srv is not None:
+            tasks.append(
+                ws_srv.broadcast_screen_stream_event(
+                    ev_type,
+                    payload,
+                    target_device_ids=targets if targets else None,
+                )
             )
-        if self.relay_enabled and self.relay_client and getattr(self.relay_client, "_is_connected", False):
-            for tid in targets:
-                if tid in getattr(self.relay_client, "_tunnels", {}):
-                    try:
-                        await self.relay_client.send_message(
-                            tid,
+        relay_cli = getattr(self, "relay_client", None)
+        if getattr(self, "relay_enabled", False) and relay_cli and getattr(relay_cli, "_is_connected", False):
+            async def _send_relay_ev(target_id: str) -> None:
+                try:
+                    await asyncio.wait_for(
+                        relay_cli.send_message(
+                            target_id,
                             SnowMessage.create_request(
                                 action="screen_stream_event",
                                 data={"event_type": ev_type, **payload},
                             ),
-                        )
-                    except Exception as exc:
-                        logger.debug("Relay screen event notify failed for [%s]: %s", tid, exc)
+                        ),
+                        timeout=2.0,
+                    )
+                except Exception as exc:
+                    logger.debug("Relay screen event notify failed for [%s]: %s", target_id, exc)
+
+            tunnels = getattr(relay_cli, "_tunnels", {}) or {}
+            relay_targets = targets if targets else list(tunnels.keys())
+            for tid in relay_targets:
+                if tid in tunnels:
+                    tasks.append(_send_relay_ev(tid))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _on_pc_screen_frame_ready(self, meta: dict[str, Any], jpeg_bytes: bytes) -> None:
-        """Deliver bounded PC JPEG frames to E2E Relay and peer PC HTTPS targets (WSS stays media-free)."""
+        """Deliver bounded PC JPEG frames concurrently to E2E Relay and peer PC HTTPS targets (WSS stays media-free)."""
         targets = list(meta.get("target_device_ids") or [])
         if not targets:
             return
@@ -1004,15 +1058,29 @@ class SnowCoreServer:
         if in_flight is None:
             in_flight = set()
             self._screen_push_in_flight = in_flight
-        local_sessions = getattr(self.ws_server, "session_manager", None) if getattr(self, "ws_server", None) else None
+        relay_in_flight = getattr(self, "_screen_relay_push_in_flight", None)
+        if relay_in_flight is None:
+            relay_in_flight = set()
+            self._screen_relay_push_in_flight = relay_in_flight
+
+        ws_srv = getattr(self, "ws_server", None)
+        db_mgr = getattr(ws_srv, "db_manager", None) if ws_srv is not None else None
+        local_sessions = getattr(ws_srv, "session_manager", None) if ws_srv else None
+        conn_mgr = getattr(ws_srv, "connection_manager", None) if ws_srv else None
+        peer_clients = getattr(self, "peer_clients", None) or {}
+        relay_enabled = bool(getattr(self, "relay_enabled", False))
+        relay_cli = getattr(self, "relay_client", None)
+
         for tid in targets:
             # Verify Full Control permission remains intact on every delivery cycle
-            saved = self.db_manager.get_setting(f"device_profile:{tid}") if self.db_manager else None
+            saved = db_mgr.get_setting(f"device_profile:{tid}") if db_mgr else None
             if saved is not None and str(saved).strip().lower() != "full_control":
                 continue
-            # If peer PC connected via outbound SnowPeerClient, push over its HTTPS transfer server
-            peer_client = getattr(self, "peer_clients", {}).get(tid)
-            if peer_client is not None and getattr(peer_client, "is_connected", False):
+            remote_pinned = self._is_peer_remote_pinned(tid)
+
+            # If peer PC connected via outbound SnowPeerClient (and NOT pinned Remote), push over HTTPS transfer server
+            peer_client = peer_clients.get(tid)
+            if (not remote_pinned) and peer_client is not None and getattr(peer_client, "is_connected", False):
                 if tid in in_flight:
                     continue
                 in_flight.add(tid)
@@ -1033,17 +1101,20 @@ class SnowCoreServer:
                 except Exception:
                     in_flight.discard(tid)
                 continue
-            # If target has no local inbound WSS connection and E2E Relay tunnel is active, push over E2E Relay media plane
+
+            # Check whether peer has active local WSS unless explicitly pinned to Remote Relay
             has_local_wss = False
-            if local_sessions:
+            if local_sessions and conn_mgr:
                 sess = local_sessions.get_session_by_device(tid)
-                conn_mgr = getattr(self.ws_server, "connection_manager", None)
-                if sess and sess.connection_id and conn_mgr:
+                if sess and getattr(sess, "connection_id", None):
                     c = conn_mgr.get(sess.connection_id)
                     has_local_wss = bool(c and getattr(c, "is_active", False))
-            if (not has_local_wss) and self.relay_enabled and self.relay_client and getattr(self.relay_client, "_is_connected", False):
-                tun = getattr(self.relay_client, "_tunnels", {}).get(tid)
+
+            if (not has_local_wss or remote_pinned) and relay_enabled and relay_cli and getattr(relay_cli, "_is_connected", False):
+                tun = getattr(relay_cli, "_tunnels", {}).get(tid)
                 if tun is not None and getattr(tun, "handshake_done", False):
+                    if tid in relay_in_flight:
+                        continue
                     now_mono = time.monotonic()
                     last_sent = self._last_relay_screen_sent_at.get(tid, 0.0)
                     if (now_mono - last_sent) < 0.20:  # Throttle remote relay stream cleanly to <= 5 FPS
@@ -1053,11 +1124,24 @@ class SnowCoreServer:
                         continue
                     self._last_relay_screen_sent_at[tid] = now_mono
                     relay_fps = min(float(clean_meta.get("fps") or 5.0), 5.0)
-                    await self.relay_client.send_screen_frame(
-                        tid,
-                        {**clean_meta, "fps": relay_fps, "route_badge": "Remote • Uses Data"},
-                        bytes(payload_bytes),
-                    )
+                    relay_in_flight.add(tid)
+
+                    async def _push_relay_with_guard(
+                        _tid: str = tid,
+                        _meta: dict[str, Any] = {**clean_meta, "fps": relay_fps, "route_badge": "Remote • Uses Data"},
+                        _bytes: bytes = bytes(payload_bytes),
+                    ) -> None:
+                        try:
+                            await relay_cli.send_screen_frame(_tid, _meta, _bytes)
+                        except Exception as exc:
+                            logger.debug("Relay screen frame push failed for [%s]: %s", _tid, exc)
+                        finally:
+                            relay_in_flight.discard(_tid)
+
+                    try:
+                        asyncio.create_task(_push_relay_with_guard())
+                    except Exception:
+                        relay_in_flight.discard(tid)
 
     async def _push_frame_to_peer_https(self, target_id: str, peer_client: Any, meta: dict[str, Any], jpeg_bytes: bytes) -> None:
         """Push bounded JPEG frame to a connected peer PC's authenticated HTTPS transfer server."""
@@ -1160,6 +1244,20 @@ class SnowCoreServer:
 
         db = getattr(self, "db_manager", None)
         found: set[str] = set()
+        local_dev_id = (
+            str(getattr(self.device_identity, "device_id", "") or "").strip()
+            if getattr(self, "device_identity", None)
+            else ""
+        )
+        if db is not None and local_dev_id and hasattr(db, "list_device_networks"):
+            try:
+                for net in db.list_device_networks(local_dev_id) or []:
+                    cand = str((net or {}).get("network_id") or "").strip().upper()
+                    status = str((net or {}).get("status") or "ACTIVE").strip().upper()
+                    if is_valid_network_id(cand) and status == "ACTIVE":
+                        found.add(cand)
+            except Exception:
+                pass
         if db is not None and hasattr(db, "list_networks"):
             try:
                 for net in db.list_networks() or []:
@@ -2118,6 +2216,24 @@ class SnowCoreServer:
                     sess_body["network_ids"] = all_net_ids
                 if paired_snow_ids:
                     sess_body["peer_snow_ids"] = paired_snow_ids
+                # Optional cryptographic ownership attestation if this host owns network_key.json
+                try:
+                    from snow.security.identity import load_or_create_network_key_identity
+                    db_raw = getattr(self.db_manager, "db_path", None) if getattr(self, "db_manager", None) else None
+                    if isinstance(db_raw, (str, Path)) and str(db_raw) and str(db_raw) != ":memory:":
+                        net_key_file = Path(db_raw).parent / "network_key.json"
+                        if net_key_file.is_file():
+                            nk = load_or_create_network_key_identity(data_dir=Path(db_raw).parent)
+                            if nk.network_id and (nk.network_id == shared_net_id or nk.network_id in all_net_ids):
+                                sess_body["network_public_key"] = nk.public_key_b64
+                                sess_body["network_attestation"] = nk.sign_network_attestation(
+                                    snow_id=canonical_snow,
+                                    network_id=nk.network_id,
+                                    challenge_id=str(ch_data["challenge_id"]),
+                                    nonce=str(ch_data.get("nonce") or ""),
+                                )
+                except Exception:
+                    pass
                 async with sess.post(
                     f"{base}/v1/hub/session",
                     json=sess_body,
@@ -2896,8 +3012,13 @@ class SnowCoreServer:
             "desktop_exec",
             "windows_lock_screen",
             "snow_windows_lock_screen",
+            "networks_list",
+            "network_proposals_list",
+            "network_proposal_create",
+            "network_proposal_vote",
             "network_membership_proposal",
             "network_membership_vote",
+            "transport_mode_sync",
         }:
             rel_resp = await self.ws_server.dispatch_relay_request(source_id=source_id, message=req)
             if rel_resp is not None:

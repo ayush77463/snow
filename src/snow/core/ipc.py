@@ -693,8 +693,19 @@ class SnowIpcServer:
                 }, now_authed
 
             try:
+                from snow.security.identity import load_or_create_device_identity
+                local_dev_id = getattr(getattr(self.core_server, "device_identity", None), "device_id", None)
+                if not local_dev_id:
+                    local_dev_id = load_or_create_device_identity().device_id
+
                 if op == "networks_list":
-                    nets = db_mgr.list_networks(status=payload.get("status", "ACTIVE")) if hasattr(db_mgr, "list_networks") else []
+                    req_status = str(payload.get("status") or "ACTIVE").strip().upper()
+                    if req_status == "ACTIVE" and hasattr(db_mgr, "list_device_networks"):
+                        nets = db_mgr.list_device_networks(local_dev_id)
+                        if not nets and hasattr(db_mgr, "list_networks"):
+                            nets = db_mgr.list_networks(status=req_status)
+                    else:
+                        nets = db_mgr.list_networks(status=req_status) if hasattr(db_mgr, "list_networks") else []
                     return {
                         "version": IPC_PROTOCOL_VERSION,
                         "request_id": request_id,
@@ -705,7 +716,7 @@ class SnowIpcServer:
 
                 if op == "network_policy_update":
                     net_id = str(payload.get("network_id") or "").strip().upper()
-                    policy = str(payload.get("approval_policy") or "").strip().lower()
+                    policy = str(payload.get("approval_policy") or "all_members").strip().lower()
                     updated = db_mgr.set_network_approval_policy(net_id, policy)
                     return {
                         "version": IPC_PROTOCOL_VERSION,
@@ -725,27 +736,27 @@ class SnowIpcServer:
                         "data": {"proposals": props},
                     }, now_authed
 
-                from snow.security.identity import load_or_create_device_identity
-                local_dev_id = getattr(getattr(self.core_server, "device_identity", None), "device_id", None)
-                if not local_dev_id:
-                    local_dev_id = load_or_create_device_identity().device_id
+                ws_srv = getattr(self.core_server, "ws_server", None) if self.core_server else None
 
                 if op == "network_proposal_create":
                     net_id = str(payload.get("target_network_id") or payload.get("network_id") or "").strip().upper()
+                    src_net_id = str(payload.get("source_network_id") or "").strip().upper() or None
                     cand_id = str(payload.get("candidate_device_id") or "").strip()
                     cand_name = str(payload.get("candidate_device_name") or cand_id).strip()
                     cand_snow = str(payload.get("candidate_snow_id") or "").strip().upper()
                     action_type = str(payload.get("action_type") or "join_network").strip().lower()
-                    voters = payload.get("required_voter_ids")
+                    # Never trust caller-supplied required_voter_ids; DB derives voters authoritatively.
                     prop = db_mgr.create_network_membership_proposal(
                         target_network_id=net_id,
-                        candidate_device_id=cand_id,
+                        candidate_device_id=cand_id or local_dev_id,
                         candidate_device_name=cand_name,
                         candidate_snow_id=cand_snow,
-                        sponsor_device_id=str(payload.get("sponsor_device_id") or local_dev_id),
+                        sponsor_device_id=local_dev_id,
                         action_type=action_type,
-                        required_voter_ids=voters,
+                        source_network_id=src_net_id,
                     )
+                    if ws_srv is not None and hasattr(ws_srv, "broadcast_network_proposal_event"):
+                        asyncio.create_task(ws_srv.broadcast_network_proposal_event("CREATED", prop))
                     return {
                         "version": IPC_PROTOCOL_VERSION,
                         "request_id": request_id,
@@ -754,23 +765,30 @@ class SnowIpcServer:
                         "data": {"proposal": prop},
                     }, now_authed
 
-                # network_proposal_vote
+                # network_proposal_vote — bind voter strictly to authenticated local host device_id
                 prop_id = str(payload.get("proposal_id") or "").strip()
                 decision = str(payload.get("decision") or "").strip().lower()
-                voter_id = str(payload.get("voter_device_id") or local_dev_id).strip()
-                online_ids = payload.get("online_member_ids")
-                if online_ids is None and getattr(self.core_server, "node_registry", None) is not None:
-                    online_ids = [
-                        n.device_id for n in self.core_server.node_registry.list_nodes()
-                        if getattr(n, "is_connected", False)
-                    ] + [local_dev_id]
+                voter_id = local_dev_id
+                if ws_srv is not None and hasattr(ws_srv, "_compute_server_online_member_ids"):
+                    online_ids = ws_srv._compute_server_online_member_ids(extra_verified_ids=[local_dev_id])
+                else:
+                    online_set = {local_dev_id}
+                    reg = getattr(self.core_server, "node_registry", None) if self.core_server else None
+                    if reg is not None:
+                        for n in reg.list_nodes() or []:
+                            if getattr(n, "is_connected", False) and getattr(n, "device_id", None):
+                                online_set.add(n.device_id)
+                    online_ids = sorted(online_set)
                 prop = db_mgr.cast_membership_vote(
                     proposal_id=prop_id,
                     voter_device_id=voter_id,
                     decision=decision,
                     online_member_ids=online_ids,
-                    finalize=bool(payload.get("finalize", False)),
+                    finalize=False,
                 )
+                if ws_srv is not None and hasattr(ws_srv, "broadcast_network_proposal_event"):
+                    evt = "UPDATED" if prop.get("status") == "PENDING" else "RESOLVED"
+                    asyncio.create_task(ws_srv.broadcast_network_proposal_event(evt, prop))
                 if prop.get("status") in ("APPROVED_FULL", "APPROVED_SUBSET"):
                     resync_fn = getattr(self.core_server, "_trigger_relay_resync_safe", None) or getattr(
                         self.core_server, "resync_relay_group_membership", None
@@ -1125,7 +1143,7 @@ class SnowIpcServer:
                     "error": "Missing required 'device_id' or 'connection_mode' in payload.",
                 }, now_authed
 
-            from snow.network.transport import VALID_TRANSPORT_MODES, normalize_transport_mode
+            from snow.network.transport import VALID_TRANSPORT_MODES, normalize_transport_mode, ui_transport_mode
             from snow.security.db import VALID_CONNECTION_MODES
 
             norm_mode = normalize_transport_mode(str(raw_mode))
@@ -1163,6 +1181,7 @@ class SnowIpcServer:
                             "device_id": device_id,
                             "connection_mode": res.get("mode", norm_mode),
                             "mode": res.get("mode", norm_mode),
+                            "ui_mode": res.get("ui_mode") or ui_transport_mode(res.get("mode", norm_mode)),
                             "active_transport": res.get("active_transport"),
                             "transport_badge": res.get("transport_badge"),
                             "transport_state": res.get("transport_state"),

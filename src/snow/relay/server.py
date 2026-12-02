@@ -111,14 +111,16 @@ class _NetworkHostEntry:
     lan_endpoints: List[str] = field(default_factory=list)
     device_name: str = ""
     cert_fingerprint: str = ""
+    mcp_ws: Optional[web.WebSocketResponse] = None
+    data_ws: Optional[web.WebSocketResponse] = None
 
     def is_online(self, now: Optional[float] = None) -> bool:
         t = now if now is not None else time.time()
-        return (
-            self.ws is not None
-            and not self.ws.closed
-            and t <= self.lease_expires_at
+        live_ws = any(
+            sock is not None and not sock.closed
+            for sock in (self.mcp_ws, self.data_ws, self.ws)
         )
+        return live_ws and t <= self.lease_expires_at
 
 
 @dataclass
@@ -247,6 +249,8 @@ class SnowRelayServer:
         self._hub_sessions: Dict[str, Dict[str, Any]] = {}
         self._device_key_bindings: Dict[str, Dict[str, Any]] = {}
         self._network_coordinators: Dict[str, _NetworkCoordinatorState] = {}
+        self._network_authorities: Dict[str, Dict[str, Any]] = {}
+        self._rendezvous_bridges: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._rendezvous_openings: Dict[str, Dict[str, Any]] = {}
         self._bootstrap_sessions: Dict[str, Dict[str, Any]] = {}
         self._hub_challenge_limiter = _BoundedIpRateLimiter(max_requests=30, window_seconds=60.0)
@@ -475,6 +479,172 @@ class SnowRelayServer:
                 return None, f"Invalid snow_id format in peer_snow_ids: '{cand}'."
         return normalize_peer_snow_ids(raw_val, self_snow_id=self_snow_id), None
 
+    @staticmethod
+    def _verify_network_attestation_sig(
+        *,
+        network_id: str,
+        network_public_key_b64: str,
+        snow_id: str,
+        signature_b64: str,
+        challenge_id: str = "",
+        nonce: str = "",
+    ) -> bool:
+        """Verify Ed25519 network-key ownership attestation for a member snow_id."""
+        try:
+            clean_nid = str(network_id or "").strip().upper()
+            clean_snow = str(snow_id or "").strip().upper()
+            if not is_valid_network_id(clean_nid) or not is_valid_snow_id(clean_snow):
+                return False
+            raw_pub = decode_ed25519_pubkey(network_public_key_b64)
+            if derive_network_id_from_pubkey(raw_pub) != clean_nid:
+                return False
+            msg = f"snow-net-attest-v1|{clean_nid}|{clean_snow}|{str(challenge_id or '').strip()}|{str(nonce or '').strip()}".encode("utf-8")
+            return verify_ed25519_signature(network_public_key_b64, msg, signature_b64)
+        except Exception:
+            return False
+
+    def _is_device_authorized_for_network_unlocked(
+        self,
+        nid: str,
+        snow_id: str,
+        now: float,
+        *,
+        network_pubkey_b64: str = "",
+        network_attestation: str = "",
+        has_attestation_hint: bool = False,
+        challenge_id: str = "",
+        nonce: str = "",
+        at_session_stage: bool = False,
+    ) -> Tuple[bool, bool, str]:
+        """Validate whether device snow_id is authorized to claim SNW-NET-XXXXXXXX.
+
+        Returns (allowed, requires_attestation_at_session, error_message).
+        """
+        clean_nid = str(nid or "").strip().upper()
+        clean_snow = str(snow_id or "").strip().upper()
+        if not is_valid_network_id(clean_nid):
+            return False, False, f"Invalid network_id '{nid}'."
+
+        if network_pubkey_b64 and network_attestation:
+            if self._verify_network_attestation_sig(
+                network_id=clean_nid,
+                network_public_key_b64=network_pubkey_b64,
+                snow_id=clean_snow,
+                signature_b64=network_attestation,
+                challenge_id=challenge_id,
+                nonce=nonce,
+            ):
+                return True, False, ""
+            return False, False, f"Invalid Ed25519 network_attestation for '{clean_nid}'."
+
+        if (not at_session_stage) and network_pubkey_b64 and has_attestation_hint:
+            try:
+                if derive_network_id_from_pubkey(decode_ed25519_pubkey(network_pubkey_b64)) == clean_nid:
+                    return True, True, ""
+            except Exception:
+                return False, False, f"Invalid network_public_key for '{clean_nid}'."
+
+        auth = self._network_authorities.get(clean_nid)
+        if auth is None:
+            return True, False, ""
+        # Check if authority record expired AND has zero live coordinators/routes
+        if now > float(auth.get("expires_at", 0.0)):
+            has_live_coord = bool(self._network_coordinators.get(clean_nid) and self._network_coordinators[clean_nid].hosts)
+            has_live_route = any(
+                clean_nid in (set(r.get("network_ids") or []) | {str(r.get("network_id") or "").upper()})
+                and any(
+                    r.get(k) is not None and not r[k].closed
+                    for k in ("ws", "mcp_ws", "data_ws")
+                )
+                for r in self._snow_routes.values()
+            )
+            if not has_live_coord and not has_live_route:
+                return True, False, ""
+
+        if clean_snow in (auth.get("authorized_snow_ids") or set()):
+            return True, False, ""
+        if clean_snow in (auth.get("vouched_peer_snow_ids") or set()):
+            return True, False, ""
+        if clean_snow in (auth.get("bootstrap_snow_ids") or set()):
+            return True, False, ""
+        return False, False, f"Unauthorized network_id claim for '{clean_nid}': device is not an authorized or vouched member."
+
+    def _record_network_authority_unlocked(
+        self,
+        nid: str,
+        snow_id: str,
+        peer_snow_ids: List[str],
+        now: float,
+        ttl: float,
+        *,
+        network_pubkey_b64: str = "",
+        attested: bool = False,
+    ) -> None:
+        """Persist verified network authority membership and vouched peer SNOW IDs."""
+        clean_nid = str(nid or "").strip().upper()
+        clean_snow = str(snow_id or "").strip().upper()
+        if not is_valid_network_id(clean_nid):
+            return
+        auth = self._network_authorities.get(clean_nid)
+        if auth is None or (now > float(auth.get("expires_at", 0.0)) and not (auth.get("authorized_snow_ids"))):
+            auth = {
+                "network_id": clean_nid,
+                "authorized_snow_ids": set(),
+                "vouchers_by_snow": {},
+                "vouched_peer_snow_ids": set(),
+                "bootstrap_snow_ids": set(),
+                "network_public_key": "",
+                "attested": False,
+                "expires_at": now + max(ttl, 3600.0),
+            }
+            self._network_authorities[clean_nid] = auth
+        if clean_snow and is_valid_snow_id(clean_snow):
+            auth["authorized_snow_ids"].add(clean_snow)
+            auth["vouchers_by_snow"][clean_snow] = {
+                str(p).strip().upper() for p in (peer_snow_ids or []) if is_valid_snow_id(p)
+            }
+        vouched: Set[str] = set()
+        for plist in auth["vouchers_by_snow"].values():
+            vouched.update(plist)
+        auth["vouched_peer_snow_ids"] = vouched
+        if network_pubkey_b64:
+            auth["network_public_key"] = network_pubkey_b64
+        if attested:
+            auth["attested"] = True
+        auth["expires_at"] = max(float(auth.get("expires_at", 0.0)), now + max(ttl, 3600.0))
+
+    def _lookup_relay_target_ws(
+        self,
+        source_device_id: str,
+        target_device_id: str,
+        bootstrap_allowed_target: Optional[str] = None,
+    ) -> Tuple[Optional[Any], str]:
+        """Resolve destination WebSocket for relay_frame/binary supporting rendezvous cross-network bridges."""
+        now = time.time()
+        if bootstrap_allowed_target:
+            if target_device_id != bootstrap_allowed_target:
+                return None, "Bootstrap tunnel is restricted to the authorized onboarding host."
+            bridge = self._rendezvous_bridges.get((target_device_id, source_device_id))
+            if bridge and now <= float(bridge.get("expires_at", 0.0)):
+                tgt = self.registry._devices.get(target_device_id)
+                if tgt and not tgt.is_revoked and tgt.ws_session is not None and not tgt.ws_session.closed:
+                    return tgt.ws_session, ""
+                # Fallback to coordinator / snow_routes ws if host registered under different socket
+                for route in self._snow_routes.values():
+                    if route.get("device_id") == target_device_id:
+                        cand_ws = route.get("data_ws") or route.get("ws")
+                        if cand_ws is not None and not cand_ws.closed:
+                            return cand_ws, ""
+            return self.registry.get_peer_session(source_device_id, target_device_id)
+
+        bridge = self._rendezvous_bridges.get((source_device_id, target_device_id))
+        if bridge and now <= float(bridge.get("expires_at", 0.0)):
+            b_ws = bridge.get("ws")
+            if b_ws is not None and not b_ws.closed:
+                return b_ws, ""
+
+        return self.registry.get_peer_session(source_device_id, target_device_id)
+
     def _prune_hub_stores_unlocked(self, now: Optional[float] = None) -> None:
         t = now if now is not None else time.time()
         expired_ch = [cid for cid, c in self._hub_challenges.items() if t > float(c.get("expires_at", 0.0))]
@@ -543,6 +713,20 @@ class SnowRelayServer:
         while len(self._bootstrap_sessions) >= self.config.max_hub_sessions:
             oldest = next(iter(self._bootstrap_sessions))
             self._bootstrap_sessions.pop(oldest, None)
+
+        expired_bridges = [
+            bk for bk, bv in self._rendezvous_bridges.items()
+            if t > float(bv.get("expires_at", 0.0)) or (bv.get("ws") is not None and bv["ws"].closed)
+        ]
+        for bk in expired_bridges:
+            self._rendezvous_bridges.pop(bk, None)
+
+        expired_auths = [
+            nid for nid, av in self._network_authorities.items()
+            if t > float(av.get("expires_at", 0.0)) and nid not in self._network_coordinators
+        ]
+        for nid in expired_auths:
+            self._network_authorities.pop(nid, None)
 
     async def _read_bounded_hub_json(self, request: web.Request) -> Tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
         raw_ct = request.headers.get("Content-Type", "")
@@ -675,6 +859,11 @@ class SnowRelayServer:
         else:
             return web.json_response({"success": False, "error": "Identity verification failed."}, status=403, headers={"Cache-Control": "no-store"})
 
+        net_pub_opt = str(body.get("network_public_key") or "").strip()
+        net_attest_opt = str(body.get("network_attestation") or "").strip()
+        has_net_attest_hint = bool(body.get("has_network_attestation") or net_attest_opt)
+        requires_net_attestation = False
+
         async with self._hub_lock:
             self._prune_hub_stores_unlocked(now)
             if auth_kind == "device" and self._has_key_collision_unlocked(raw_snow_id, canonical_pub, now):
@@ -683,6 +872,25 @@ class SnowRelayServer:
                     status=409,
                     headers={"Cache-Control": "no-store"},
                 )
+            if auth_kind == "device" and parsed_net_ids:
+                for nid in parsed_net_ids:
+                    ok_net, req_attest, net_err = self._is_device_authorized_for_network_unlocked(
+                        nid,
+                        raw_snow_id,
+                        now,
+                        network_pubkey_b64=net_pub_opt,
+                        network_attestation=net_attest_opt,
+                        has_attestation_hint=has_net_attest_hint,
+                        at_session_stage=False,
+                    )
+                    if not ok_net:
+                        return web.json_response(
+                            {"success": False, "error": net_err or f"Unauthorized network_id '{nid}'."},
+                            status=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    if req_attest:
+                        requires_net_attestation = True
             self._hub_challenges[challenge_id] = {
                 "challenge_id": challenge_id,
                 "kind": auth_kind,
@@ -691,6 +899,8 @@ class SnowRelayServer:
                 "network_ids_explicit": raw_net_ids_present,
                 "peer_snow_ids": parsed_peer_ids,
                 "peer_snow_ids_explicit": raw_peer_ids_present,
+                "network_public_key": net_pub_opt,
+                "requires_net_attestation": requires_net_attestation,
                 "snow_id": raw_snow_id,
                 "public_key_b64": canonical_pub,
                 "device_id": device_id,
@@ -834,9 +1044,16 @@ class SnowRelayServer:
         ttl = int(max(60.0, self.config.hub_session_ttl_seconds))
         raw_token = f"shs1_{secrets.token_urlsafe(32)}"
         tok_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+        effective_net_ids = list(challenge.get("network_ids") or ([raw_net_id] if raw_net_id else []))
+        effective_peer_ids = list(challenge.get("peer_snow_ids") or [])
+        sess_net_pub = str(body.get("network_public_key") or challenge.get("network_public_key") or "").strip()
+        sess_net_attest = str(body.get("network_attestation") or "").strip()
+        req_attest = bool(challenge.get("requires_net_attestation", False))
+
         async with self._hub_lock:
             self._prune_hub_stores_unlocked(now)
             next_gen = 1
+            attested_nets: Set[str] = set()
             if auth_kind == "device":
                 if self._has_key_collision_unlocked(snow_id, canonical_pub, now):
                     return web.json_response(
@@ -844,6 +1061,38 @@ class SnowRelayServer:
                         status=409,
                         headers={"Cache-Control": "no-store"},
                     )
+                for nid in effective_net_ids:
+                    if req_attest and not (sess_net_pub and sess_net_attest):
+                        return web.json_response(
+                            {"success": False, "error": f"Missing Ed25519 network_attestation for '{nid}'."},
+                            status=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    ok_net, _, net_err = self._is_device_authorized_for_network_unlocked(
+                        nid,
+                        snow_id,
+                        now,
+                        network_pubkey_b64=sess_net_pub,
+                        network_attestation=sess_net_attest,
+                        challenge_id=challenge_id,
+                        nonce=str(challenge["nonce"]),
+                        at_session_stage=True,
+                    )
+                    if not ok_net:
+                        return web.json_response(
+                            {"success": False, "error": net_err or f"Unauthorized claim for network '{nid}'."},
+                            status=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    if sess_net_pub and sess_net_attest and self._verify_network_attestation_sig(
+                        network_id=nid,
+                        network_public_key_b64=sess_net_pub,
+                        snow_id=snow_id,
+                        signature_b64=sess_net_attest,
+                        challenge_id=challenge_id,
+                        nonce=str(challenge["nonce"]),
+                    ):
+                        attested_nets.add(nid)
                 prev_binding = self._device_key_bindings.get(snow_id)
                 prev_route = self._snow_routes.get(snow_id)
                 prev_gen = max(
@@ -858,8 +1107,27 @@ class SnowRelayServer:
                     "session_generation": next_gen,
                     "expires_at": now + ttl,
                 }
-            effective_net_ids = list(challenge.get("network_ids") or ([raw_net_id] if raw_net_id else []))
-            effective_peer_ids = list(challenge.get("peer_snow_ids") or [])
+                for nid in effective_net_ids:
+                    is_att = nid in attested_nets
+                    self._record_network_authority_unlocked(
+                        nid,
+                        snow_id,
+                        effective_peer_ids,
+                        now,
+                        ttl,
+                        network_pubkey_b64=sess_net_pub if is_att else "",
+                        attested=is_att,
+                    )
+            else:
+                self._record_network_authority_unlocked(
+                    raw_net_id,
+                    snow_id,
+                    effective_peer_ids,
+                    now,
+                    ttl,
+                    network_pubkey_b64=canonical_pub,
+                    attested=True,
+                )
             self._hub_sessions[tok_hash] = {
                 "token_hash": tok_hash,
                 "auth_kind": auth_kind,
@@ -1273,12 +1541,19 @@ class SnowRelayServer:
                         "host_device_id": entry["host_device_id"],
                         "host_snow_id": entry.get("host_snow_id") or "",
                         "client_device_id": client_device_id,
+                        "client_snow_id": str(body.get("client_snow_id") or "").strip().upper(),
                         "mode": entry["mode"],
                         "rendezvous_id": entry["rendezvous_id"],
                         "created_at": now,
                         "expires_at": now + bootstrap_ttl,
                         "revoked": False,
                     }
+                    join_client_snow = str(body.get("client_snow_id") or "").strip().upper()
+                    join_net = str(entry.get("network_id") or "").strip().upper()
+                    if is_valid_network_id(join_net) and is_valid_snow_id(join_client_snow):
+                        auth_rec = self._network_authorities.get(join_net)
+                        if auth_rec is not None:
+                            auth_rec.setdefault("bootstrap_snow_ids", set()).add(join_client_snow)
                     break
                 else:
                     entry["failed_attempts"] = int(entry.get("failed_attempts", 0)) + 1
@@ -1434,12 +1709,26 @@ class SnowRelayServer:
         # 0. Canonical Network ID lookup (SNW-NET-XXXXXXXX) across coordinator hosts, routes, and open rendezvous slots
         if is_network_lookup:
             now_net = time.time()
+            net_auth = self._network_authorities.get(raw_snow_id)
             online_members: list[dict[str, Any]] = []
             seen_member_ids: Set[str] = set()
+
+            def _member_authorized(member_snow: str) -> bool:
+                ms = str(member_snow or "").strip().upper()
+                if net_auth is None or not ms:
+                    return True
+                return (
+                    ms in (net_auth.get("authorized_snow_ids") or set())
+                    or ms in (net_auth.get("vouched_peer_snow_ids") or set())
+                    or ms in (net_auth.get("bootstrap_snow_ids") or set())
+                )
+
             coord = self._network_coordinators.get(raw_snow_id)
             if coord is not None:
                 for h in coord.hosts.values():
                     if not h.is_online(now_net):
+                        continue
+                    if not _member_authorized(h.snow_id):
                         continue
                     key = (h.device_id or h.snow_id or "").strip().lower()
                     if key and key in seen_member_ids:
@@ -1467,6 +1756,8 @@ class SnowRelayServer:
                 r_nets.update(str(x).strip().upper() for x in (r.get("network_ids") or []) if str(x or "").strip())
                 r_nets.update(str(x).strip().upper() for x in (r.get("group_ids") or []) if str(x or "").strip())
                 if raw_snow_id not in r_nets:
+                    continue
+                if not _member_authorized(str(r.get("snow_id") or sid)):
                     continue
                 ws = r.get("ws")
                 data_ws = r.get("data_ws")
@@ -1697,13 +1988,15 @@ class SnowRelayServer:
                 if did != coord.primary_device_id:
                     candidates.append(h)
             for h in candidates:
-                if h.network_id == network_id and h.is_online(now) and h.mcp_tunnel and h.ws is not None:
+                h_mcp_ws = h.mcp_ws or (h.ws if h.mcp_tunnel else None)
+                if h.network_id == network_id and h.is_online(now) and h.mcp_tunnel and h_mcp_ws is not None and not h_mcp_ws.closed:
                     return (
                         network_id,
                         {
                             "network_id": network_id,
                             "device_id": h.device_id,
-                            "ws": h.ws,
+                            "ws": h_mcp_ws,
+                            "mcp_ws": h_mcp_ws,
                             "mcp_tunnel": True,
                             "epoch": coord.epoch,
                         },
@@ -1721,7 +2014,7 @@ class SnowRelayServer:
 
             if is_valid_snow_id(path_target):
                 route = self._snow_routes.get(path_target)
-                ws = route.get("ws") if route else None
+                ws = (route.get("mcp_ws") or route.get("ws")) if route else None
                 if not route or not route.get("mcp_tunnel") or ws is None or ws.closed:
                     return None, None, f"Remote MCP tunnel for '{path_target}' is offline.", 503
                 return path_target, route, "", 200
@@ -1739,14 +2032,14 @@ class SnowRelayServer:
             if is_valid_network_id(header_or_query_id):
                 return self._resolve_network_mcp_candidate(header_or_query_id)
             route = self._snow_routes.get(header_or_query_id)
-            ws = route.get("ws") if route else None
+            ws = (route.get("mcp_ws") or route.get("ws")) if route else None
             if not route or not route.get("mcp_tunnel") or ws is None or ws.closed:
                 return None, None, f"Remote MCP tunnel for '{header_or_query_id}' is offline.", 503
             return header_or_query_id, route, "", 200
 
         if self.config.default_snow_id:
             route = self._snow_routes.get(self.config.default_snow_id)
-            ws = route.get("ws") if route else None
+            ws = (route.get("mcp_ws") or route.get("ws")) if route else None
             if not route or not route.get("mcp_tunnel") or ws is None or ws.closed:
                 return None, None, "Configured default SNOW MCP tunnel is offline.", 503
             return self.config.default_snow_id, route, "", 200
@@ -1754,7 +2047,7 @@ class SnowRelayServer:
         active_routes = [
             (sid, r)
             for sid, r in self._snow_routes.items()
-            if r.get("mcp_tunnel") and r.get("ws") is not None and not r["ws"].closed
+            if r.get("mcp_tunnel") and ((r.get("mcp_ws") or r.get("ws")) is not None) and not (r.get("mcp_ws") or r.get("ws")).closed
         ]
         if len(active_routes) == 1:
             sid, route = active_routes[0]
@@ -1769,7 +2062,7 @@ class SnowRelayServer:
         if not route or not target_route_id:
             return web.json_response({"error": err_msg}, status=err_status)
 
-        ws = route["ws"]
+        ws = route.get("mcp_ws") or route["ws"]
         target_device_id = str(route["device_id"])
 
         body_bytes = await request.read()
@@ -2085,6 +2378,12 @@ class SnowRelayServer:
                 host_snow = str(bs_sess.get("host_snow_id") or "").strip().upper()
                 group_id = bs_net or f"dev_{host_snow}"
                 bootstrap_allowed_target = str(bs_sess["host_device_id"])
+                self._rendezvous_bridges[(bootstrap_allowed_target, device_id)] = {
+                    "ws": ws,
+                    "host_device_id": bootstrap_allowed_target,
+                    "client_device_id": device_id,
+                    "expires_at": float(bs_sess.get("expires_at") or (time.time() + 120.0)),
+                }
             else:
                 is_valid, claimed_dev, claimed_grp, err_msg = verify_relay_ticket(ticket, self.config.shared_secret)
                 if not is_valid or not claimed_dev or not claimed_grp:
@@ -2119,15 +2418,24 @@ class SnowRelayServer:
             cur_reg = self.registry._devices.get(device_id)
             effective_groups = reg_group_ids or ({group_id} if group_id else set())
             preserve_data_reg = bool(
-                is_mcp_tunnel
-                and auth_mode == "ed25519_device"
-                and cur_reg is not None
-                and cur_reg.ws_session is not None
-                and not cur_reg.ws_session.closed
-                and cur_reg.ws_session is not ws
+                (
+                    is_mcp_tunnel
+                    and auth_mode == "ed25519_device"
+                    and cur_reg is not None
+                    and cur_reg.ws_session is not None
+                    and not cur_reg.ws_session.closed
+                    and cur_reg.ws_session is not ws
+                )
+                or (
+                    bootstrap_allowed_target is not None
+                    and cur_reg is not None
+                    and cur_reg.ws_session is not None
+                    and not cur_reg.ws_session.closed
+                    and cur_reg.ws_session is not ws
+                )
             )
             if preserve_data_reg:
-                if cur_reg is not None and effective_groups != cur_reg.group_ids:
+                if (not bootstrap_allowed_target) and cur_reg is not None and effective_groups != cur_reg.group_ids:
                     reg_ok, reg_err = self.registry.register(
                         device_id,
                         group_id,
@@ -2137,6 +2445,7 @@ class SnowRelayServer:
                     if not reg_ok:
                         await ws.close(code=4003, message=reg_err.encode("utf-8"))
                         return ws
+                ws_registered = not bool(bootstrap_allowed_target)
             else:
                 reg_ok, reg_err = self.registry.register(
                     device_id,
@@ -2147,7 +2456,7 @@ class SnowRelayServer:
                 if not reg_ok:
                     await ws.close(code=4003, message=reg_err.encode("utf-8"))
                     return ws
-            ws_registered = True
+                ws_registered = True
 
             now = time.time()
             raw_endpoints = hello_data.get("lan_endpoints") or []
@@ -2191,19 +2500,36 @@ class SnowRelayServer:
 
                 for cid in target_coord_nets:
                     coord = self._network_coordinators[cid]
+                    prev_entry = coord.hosts.get(device_id)
+                    prev_mcp_ws = (
+                        prev_entry.mcp_ws or (prev_entry.ws if prev_entry.mcp_tunnel else None)
+                        if prev_entry is not None
+                        else None
+                    )
+                    prev_data_ws = (
+                        prev_entry.data_ws or (prev_entry.ws if not prev_entry.mcp_tunnel else None)
+                        if prev_entry is not None
+                        else None
+                    )
+                    c_mcp_ws = ws if is_mcp_tunnel else prev_mcp_ws
+                    c_data_ws = ws if not is_mcp_tunnel else prev_data_ws
+                    c_mcp_live = bool(c_mcp_ws is not None and not c_mcp_ws.closed)
+                    c_data_live = bool(c_data_ws is not None and not c_data_ws.closed)
                     entry = _NetworkHostEntry(
                         network_id=cid,
                         device_id=device_id,
                         snow_id=raw_hello_snow_id,
-                        ws=ws,
-                        mcp_tunnel=bool(hello_data.get("mcp_tunnel", False)),
+                        ws=c_mcp_ws if c_mcp_live else (c_data_ws if c_data_live else ws),
+                        mcp_tunnel=c_mcp_live,
                         priority=priority,
-                        connected_at=now,
+                        connected_at=prev_entry.connected_at if prev_entry is not None else now,
                         last_heartbeat=now,
                         lease_expires_at=now + self.config.host_lease_seconds,
-                        lan_endpoints=clean_endpoints,
-                        device_name=str(hello_data.get("device_name") or "")[:128],
-                        cert_fingerprint=str(hello_data.get("cert_fingerprint") or "")[:128],
+                        lan_endpoints=clean_endpoints or (list(prev_entry.lan_endpoints) if prev_entry is not None else []),
+                        device_name=str(hello_data.get("device_name") or (prev_entry.device_name if prev_entry else "") or "")[:128],
+                        cert_fingerprint=str(hello_data.get("cert_fingerprint") or (prev_entry.cert_fingerprint if prev_entry else "") or "")[:128],
+                        mcp_ws=c_mcp_ws if c_mcp_live else None,
+                        data_ws=c_data_ws if c_data_live else None,
                     )
                     coord.hosts[device_id] = entry
                     c_primary, c_changed = coord.elect_primary(now)
@@ -2431,8 +2757,8 @@ class SnowRelayServer:
                             await ws.send_json({"type": "relay_error", "error_code": "QUOTA_EXCEEDED", "message": q_err})
                             continue
 
-                        # Lookup target session
-                        target_ws, route_err = self.registry.get_peer_session(device_id, target_id)
+                        # Lookup target session (supports cross-network rendezvous bootstrap bridge)
+                        target_ws, route_err = self._lookup_relay_target_ws(device_id, target_id, bootstrap_allowed_target)
                         if not target_ws or target_ws.closed:
                             await ws.send_json({
                                 "type": "relay_error",
@@ -2481,7 +2807,7 @@ class SnowRelayServer:
                         await ws.send_json({"type": "relay_error", "error_code": "QUOTA_EXCEEDED", "message": q_err})
                         continue
 
-                    target_ws, route_err = self.registry.get_peer_session(device_id, target_id)
+                    target_ws, route_err = self._lookup_relay_target_ws(device_id, target_id, bootstrap_allowed_target)
                     if not target_ws or target_ws.closed:
                         await ws.send_json({
                             "type": "relay_error",
@@ -2501,21 +2827,12 @@ class SnowRelayServer:
 
         finally:
             self._active_sockets.discard(ws)
+            if bootstrap_allowed_target and device_id:
+                b_key = (bootstrap_allowed_target, device_id)
+                cur_bridge = self._rendezvous_bridges.get(b_key)
+                if cur_bridge is not None and cur_bridge.get("ws") is ws:
+                    self._rendezvous_bridges.pop(b_key, None)
             if device_id and ws_registered:
-                cur_reg = self.registry._devices.get(device_id)
-                if cur_reg is not None and cur_reg.ws_session is ws:
-                    self.registry.mark_dormant(device_id)
-                for cid in (coord_network_ids or ([authed_network_id] if authed_network_id else [])):
-                    if cid and cid in self._network_coordinators:
-                        coord = self._network_coordinators[cid]
-                        removed = coord.hosts.get(device_id)
-                        if removed and removed.ws is ws:
-                            coord.hosts.pop(device_id, None)
-                            _, changed = coord.elect_primary(time.time())
-                            if not coord.hosts:
-                                self._network_coordinators.pop(cid, None)
-                            elif changed:
-                                await self._broadcast_coordinator_update(coord)
                 sid = self._device_snow_ids.get(device_id)
                 route = self._snow_routes.get(sid) if sid else None
                 if route is not None:
@@ -2537,6 +2854,54 @@ class SnowRelayServer:
                             route["ws"] = None
                             route["mcp_tunnel"] = False
                     route["last_seen"] = time.time()
+
+                cur_reg = self.registry._devices.get(device_id)
+                if cur_reg is not None and cur_reg.ws_session is ws:
+                    surviving_ws = None
+                    if route is not None:
+                        cand_data = route.get("data_ws")
+                        cand_mcp = route.get("mcp_ws")
+                        if cand_data is not None and not cand_data.closed and cand_data is not ws:
+                            surviving_ws = cand_data
+                        elif cand_mcp is not None and not cand_mcp.closed and cand_mcp is not ws:
+                            surviving_ws = cand_mcp
+                    if surviving_ws is not None:
+                        self.registry.register(
+                            device_id,
+                            cur_reg.group_id,
+                            surviving_ws,
+                            group_ids=cur_reg.group_ids,
+                        )
+                    else:
+                        self.registry.mark_dormant(device_id)
+
+                for cid in (coord_network_ids or ([authed_network_id] if authed_network_id else [])):
+                    if cid and cid in self._network_coordinators:
+                        coord = self._network_coordinators[cid]
+                        h_entry = coord.hosts.get(device_id)
+                        if h_entry:
+                            if h_entry.mcp_ws is ws:
+                                h_entry.mcp_ws = None
+                            if h_entry.data_ws is ws:
+                                h_entry.data_ws = None
+                            rem_c_mcp = h_entry.mcp_ws
+                            rem_c_data = h_entry.data_ws
+                            mcp_ok = rem_c_mcp is not None and not rem_c_mcp.closed
+                            data_ok = rem_c_data is not None and not rem_c_data.closed
+                            if mcp_ok:
+                                h_entry.ws = rem_c_mcp
+                                h_entry.mcp_tunnel = True
+                            elif data_ok:
+                                h_entry.ws = rem_c_data
+                                h_entry.mcp_tunnel = False
+                            elif h_entry.ws is ws:
+                                coord.hosts.pop(device_id, None)
+                            _, changed = coord.elect_primary(time.time())
+                            if not coord.hosts:
+                                self._network_coordinators.pop(cid, None)
+                            elif changed:
+                                await self._broadcast_coordinator_update(coord)
+
                 mcp_still_live = bool(route and route.get("mcp_ws") is not None and not route["mcp_ws"].closed)
                 if not mcp_still_live:
                     for req_id, (owner_dev, fut) in list(self._pending_http_forwards.items()):

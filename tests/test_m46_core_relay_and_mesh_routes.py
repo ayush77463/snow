@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import tempfile
 import time
+from typing import Any, Optional
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
@@ -317,30 +318,38 @@ class TestM46AlwaysOnRelayAndMesh(unittest.IsolatedAsyncioTestCase):
                 import aiohttp
 
                 async with aiohttp.ClientSession() as http_cli:
-                    async def _auth_device(dk, dev_id: str, net_id: str = "") -> str:
+                    async def _auth_device(dk, dev_id: str, net_id: str = "", peer_snow_ids: Optional[list[str]] = None) -> str:
+                        ch_payload: dict[str, Any] = {
+                            "auth_kind": "device",
+                            "network_id": net_id,
+                            "public_key": dk.public_key_b64,
+                            "device_id": dev_id,
+                            "snow_id": dk.snow_id,
+                        }
+                        if peer_snow_ids is not None:
+                            ch_payload["peer_snow_ids"] = peer_snow_ids
                         async with http_cli.post(
                             f"{base_http}/v1/hub/challenge",
-                            json={
-                                "auth_kind": "device",
-                                "network_id": net_id,
-                                "public_key": dk.public_key_b64,
-                                "device_id": dev_id,
-                                "snow_id": dk.snow_id,
-                            },
+                            json=ch_payload,
                         ) as r1:
                             self.assertEqual(r1.status, 200)
                             ch = await r1.json()
-                        sig = dk.sign_device_hub_challenge(ch, device_id=dev_id, network_id=net_id)
+                        sig = dk.sign_device_hub_challenge(
+                            ch, device_id=dev_id, network_id=net_id, peer_snow_ids=peer_snow_ids
+                        )
+                        sess_payload: dict[str, Any] = {
+                            "challenge_id": ch["challenge_id"],
+                            "network_id": net_id,
+                            "public_key": dk.public_key_b64,
+                            "signature": sig,
+                            "device_id": dev_id,
+                            "snow_id": dk.snow_id,
+                        }
+                        if peer_snow_ids is not None:
+                            sess_payload["peer_snow_ids"] = peer_snow_ids
                         async with http_cli.post(
                             f"{base_http}/v1/hub/session",
-                            json={
-                                "challenge_id": ch["challenge_id"],
-                                "network_id": net_id,
-                                "public_key": dk.public_key_b64,
-                                "signature": sig,
-                                "device_id": dev_id,
-                                "snow_id": dk.snow_id,
-                            },
+                            json=sess_payload,
                         ) as r2:
                             self.assertEqual(r2.status, 200)
                             return (await r2.json())["token"]
@@ -477,8 +486,8 @@ class TestM46AlwaysOnRelayAndMesh(unittest.IsolatedAsyncioTestCase):
 
                     # Paired devices with auth_kind="device" + shared network_id map to same group_id and allow dual mcp_tunnel + data tunnel
                     shared_net = "SNW-NET-AABB4646"
-                    tok_a_shared = await _auth_device(dev_a_key, "dev-a", shared_net)
-                    tok_b_shared = await _auth_device(dev_b_key, "dev-b", shared_net)
+                    tok_a_shared = await _auth_device(dev_a_key, "dev-a", shared_net, peer_snow_ids=[dev_b_key.snow_id])
+                    tok_b_shared = await _auth_device(dev_b_key, "dev-b", shared_net, peer_snow_ids=[dev_a_key.snow_id])
 
                     cli_a = RelayTunnelClient(
                         relay_url=base_ws,

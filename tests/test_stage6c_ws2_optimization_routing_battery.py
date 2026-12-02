@@ -78,7 +78,10 @@ class TestStage6CWS2OptimizationAndRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chosen_remote["id"], "r1")
         self.assertEqual(chosen_remote["transport_badge"], "Remote • Uses Data")
 
-        self.assertIsNone(evaluate_preferred_route(candidates[:1], connection_mode="local_only"))
+        self.assertIsNone(evaluate_preferred_route(candidates[:1], connection_mode="wifi_lan"))
+        legacy_auto = evaluate_preferred_route(candidates[:1], connection_mode="local_only")
+        assert legacy_auto is not None
+        self.assertEqual(legacy_auto["id"], "r1")
         self.assertLess(classify_route_priority("usb_adb", "127.0.0.1"), classify_route_priority("wifi_lan", "192.168.1.5"))
         self.assertLess(classify_route_priority("wifi_lan", "192.168.1.5"), classify_route_priority("remote_relay", "10.0.0.1"))
 

@@ -1153,6 +1153,21 @@ class SnowHttpTransferServer:
         if requester_id and not self._is_screen_authorized(requester_id):
             return web.json_response({"error": "PERMISSION_DENIED"}, status=403)
         device_id = request.query.get("sender_id") or request.query.get("device_id")
+        # Fail-closed target ACL check before serving frames or renewing viewer lease
+        is_remote_req = bool(
+            requester_id and requester_id not in ("local_dashboard_proxy", "local_dashboard", "anonymous")
+        )
+        if is_remote_req:
+            if device_id:
+                sess_acl = self._screen_sessions.get(device_id)
+                if sess_acl and sess_acl.get("state") == "STREAMING" and not self._is_requester_allowed_for_session(sess_acl, requester_id):
+                    return web.json_response({"error": "PERMISSION_DENIED"}, status=403)
+            else:
+                streaming_sessions = [s for s in self._screen_sessions.values() if s.get("state") == "STREAMING"]
+                if streaming_sessions and not any(
+                    self._is_requester_allowed_for_session(s, requester_id) for s in streaming_sessions
+                ):
+                    return web.json_response({"error": "PERMISSION_DENIED"}, status=403)
         # Renew active viewer lease if local Windows screen streamer is streaming to this viewer
         mgr = getattr(self, "screen_stream_manager", None)
         if mgr is not None and (not device_id or device_id == mgr.sender_device_id):
@@ -1388,7 +1403,7 @@ class SnowHttpTransferServer:
                 return 2
             return 1
 
-        version_name = getattr(self.config, "version", "7.1.0") or "7.1.0"
+        version_name = getattr(self.config, "version", "7.1.1") or "7.1.1"
         cfg_match = _re.search(r"(\d+)\.(\d+)\.(\d+)", version_name)
         if cfg_match:
             version_code = _infer_android_version_code(

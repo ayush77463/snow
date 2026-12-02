@@ -1125,11 +1125,14 @@ class SnowWebServer:
 
             if not is_local:
                 from snow.network.router import classify_transport_badge
+                from snow.network.transport import ui_transport_mode
+                eff_mode = dev.get("effective_mode") or dev.get("connection_mode") or "auto"
+                dev["ui_mode"] = ui_transport_mode(eff_mode)
                 if not dev.get("transport_badge"):
                     dev["transport_badge"] = classify_transport_badge(
                         transport=dev.get("active_transport") or dev.get("transport"),
                         host=dev.get("remote_address") or dev.get("host"),
-                        connection_mode=dev.get("effective_mode") or dev.get("connection_mode"),
+                        connection_mode=eff_mode,
                     )
 
             if not is_local and dev.get("is_connected") and (
@@ -1214,11 +1217,26 @@ class SnowWebServer:
             except Exception as disc_err:
                 logger.debug("Non-fatal discovery list enrichment skipped: %s", disc_err)
 
+        relay_configured = False
+        try:
+            from snow.core.config import resolve_default_hub_url
+            cap_eng = getattr(getattr(self, "bridge", None), "capability_engine", None)
+            db_cfg = getattr(self, "db_manager", None) or getattr(cap_eng, "db_manager", None)
+            relay_url_val = str(
+                (db_cfg.get_setting("remote_relay_url", "") if db_cfg and hasattr(db_cfg, "get_setting") else "")
+                or resolve_default_hub_url(db_manager=db_cfg)
+                or ""
+            ).strip()
+            relay_configured = bool(relay_url_val)
+        except Exception:
+            relay_configured = False
+
         return web.json_response({
             "success": res.get("success", False),
             "status": res.get("status", "SUCCESS"),
             "devices": devices,
             "discovered_peers": discovered_peers,
+            "relay_configured": relay_configured,
             "data": res.get("data", {}),
             "error": res.get("error"),
         })
@@ -2024,6 +2042,8 @@ class SnowWebServer:
         if not isinstance(res, dict):
             return web.json_response({"success": False, "error": "Unexpected bridge response."}, status=500)
         if res.get("success"):
+            from snow.network.transport import ui_transport_mode
+            res.setdefault("ui_mode", ui_transport_mode(res.get("mode") or norm_mode))
             return web.json_response(res, status=200)
         status_name = str(res.get("status") or "").upper()
         http_code = (
@@ -2552,7 +2572,17 @@ class SnowWebServer:
                 if ipc_res.get("success") and isinstance(ipc_res.get("data"), dict):
                     return web.json_response({"success": True, "networks": ipc_res["data"].get("networks", [])})
             db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
-            nets = db_mgr.list_networks(status="ACTIVE") if db_mgr and hasattr(db_mgr, "list_networks") else []
+            nets = []
+            if db_mgr:
+                try:
+                    from snow.security.identity import load_or_create_device_identity
+                    local_id = load_or_create_device_identity().device_id
+                    if hasattr(db_mgr, "list_device_networks"):
+                        nets = db_mgr.list_device_networks(local_id)
+                except Exception:
+                    nets = []
+                if not nets and hasattr(db_mgr, "list_networks"):
+                    nets = db_mgr.list_networks(status="ACTIVE")
             return web.json_response({"success": True, "networks": nets})
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
@@ -2598,14 +2628,19 @@ class SnowWebServer:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
 
     async def handle_api_network_proposals_create(self, request: web.Request) -> web.Response:
-        """Create a generalized network admission or peer-invite consent proposal."""
+        """Create a generalized network admission, formation, merge, or peer-invite consent proposal."""
         try:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
         try:
+            # Strip caller-supplied voter/finalization fields before forwarding.
+            clean_body = {
+                k: v for k, v in (body or {}).items()
+                if k not in ("required_voter_ids", "sponsor_device_id", "online_member_ids", "finalize")
+            }
             if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
-                ipc_res = await self.bridge.call("network_proposal_create", payload=body, timeout=4.0)
+                ipc_res = await self.bridge.call("network_proposal_create", payload=clean_body, timeout=4.0)
                 if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
                     if not ipc_res.get("success"):
                         return web.json_response({"success": False, "error": ipc_res.get("error", "Create failed.")}, status=400)
@@ -2614,20 +2649,20 @@ class SnowWebServer:
             db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
             local_id = load_or_create_device_identity().device_id
             prop = db_mgr.create_network_membership_proposal(
-                target_network_id=str(body.get("target_network_id") or body.get("network_id") or "").strip().upper(),
-                candidate_device_id=str(body.get("candidate_device_id") or "").strip(),
-                candidate_device_name=str(body.get("candidate_device_name") or ""),
-                candidate_snow_id=str(body.get("candidate_snow_id") or ""),
-                sponsor_device_id=str(body.get("sponsor_device_id") or local_id),
-                action_type=str(body.get("action_type") or "join_network"),
-                required_voter_ids=body.get("required_voter_ids"),
+                target_network_id=str(clean_body.get("target_network_id") or clean_body.get("network_id") or "").strip().upper(),
+                source_network_id=str(clean_body.get("source_network_id") or "").strip().upper() or None,
+                candidate_device_id=str(clean_body.get("candidate_device_id") or local_id).strip(),
+                candidate_device_name=str(clean_body.get("candidate_device_name") or ""),
+                candidate_snow_id=str(clean_body.get("candidate_snow_id") or ""),
+                sponsor_device_id=local_id,
+                action_type=str(clean_body.get("action_type") or "join_network"),
             )
             return web.json_response({"success": True, "proposal": prop})
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)
 
     async def handle_api_network_proposals_vote(self, request: web.Request) -> web.Response:
-        """Cast an explicit member/owner consent vote on a network membership proposal."""
+        """Cast an explicit local owner consent vote on a network proposal."""
         try:
             body = await request.json()
         except Exception:
@@ -2637,8 +2672,9 @@ class SnowWebServer:
         if not prop_id or not decision:
             return web.json_response({"success": False, "error": "proposal_id and decision required."}, status=400)
         try:
+            clean_vote = {"proposal_id": prop_id, "decision": decision}
             if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
-                ipc_res = await self.bridge.call("network_proposal_vote", payload=body, timeout=5.0)
+                ipc_res = await self.bridge.call("network_proposal_vote", payload=clean_vote, timeout=5.0)
                 if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
                     if not ipc_res.get("success"):
                         err_st = 403 if ipc_res.get("status") == "POLICY_DENIED" else 400
@@ -2649,10 +2685,10 @@ class SnowWebServer:
             local_id = load_or_create_device_identity().device_id
             prop = db_mgr.cast_membership_vote(
                 proposal_id=prop_id,
-                voter_device_id=str(body.get("voter_device_id") or local_id),
+                voter_device_id=local_id,
                 decision=decision,
-                online_member_ids=body.get("online_member_ids"),
-                finalize=bool(body.get("finalize", False)),
+                online_member_ids=[local_id],
+                finalize=False,
             )
             return web.json_response({"success": True, "proposal": prop})
         except PermissionError as pex:
@@ -5587,7 +5623,7 @@ class SnowWebServer:
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.0"},
+                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.1"},
                 },
             }
             if proc.stdin is None or proc.stdout is None:

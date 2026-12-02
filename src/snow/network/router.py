@@ -14,6 +14,7 @@ Routing Tiers:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from pathlib import Path
 import time
@@ -50,6 +51,7 @@ from snow.network.transport import (
     sanitize_transport_error,
     transport_badge_for,
     transport_priority_for,
+    ui_transport_mode,
 )
 
 logger = logging.getLogger(__name__)
@@ -674,6 +676,8 @@ class SessionRouter:
         relay_client: Optional[Any] = None,
         relay_enabled: bool = False,
         usb_status_provider: Optional[Any] = None,
+        local_device_id: Optional[str] = None,
+        ensure_relay_cb: Optional[Any] = None,
     ) -> None:
         self.node_registry = node_registry
         self.ws_server = ws_server
@@ -685,6 +689,8 @@ class SessionRouter:
         self.relay_client = relay_client
         self.relay_enabled = relay_enabled
         self.usb_status_provider = usb_status_provider
+        self.local_device_id = local_device_id
+        self.ensure_relay_cb = ensure_relay_cb
 
         # Active outbound peer client sessions: device_id -> SnowPeerClient
         self._outbound_clients: dict[str, SnowPeerClient] = {}
@@ -786,7 +792,7 @@ class SessionRouter:
         device_id: str,
         paired_rec: Optional[Any] = None,
     ) -> str:
-        """Resolve effective transport mode, honoring M4.3 manual single-route overrides safely."""
+        """Resolve effective transport mode, honoring M4.3 manual single-route overrides and bilateral sync."""
         if paired_rec is None and self.db_manager is not None and hasattr(self.db_manager, "get_paired_device"):
             try:
                 paired_rec = self.db_manager.get_paired_device(device_id)
@@ -798,6 +804,15 @@ class SessionRouter:
                 norm_override = normalize_transport_mode(override) if override else None
                 if norm_override and norm_override in MANUAL_SINGLE_TRANSPORT_MODES:
                     return norm_override
+                if override == "":
+                    conn_setting = self.db_manager.get_setting(f"device_connection_mode:{device_id}")
+                    if isinstance(conn_setting, str) and conn_setting.strip():
+                        return normalize_transport_mode(conn_setting) or "auto"
+                conn_setting = self.db_manager.get_setting(f"device_connection_mode:{device_id}")
+                if isinstance(conn_setting, str) and conn_setting.strip():
+                    norm_conn = normalize_transport_mode(conn_setting)
+                    if norm_conn:
+                        return norm_conn
             except Exception:
                 pass
         raw_conn = getattr(paired_rec, "connection_mode", "auto") if paired_rec else "auto"
@@ -1020,15 +1035,17 @@ class SessionRouter:
                 pass
 
         # Remote Relay readiness
+        eff_mode = self._resolve_effective_transport_mode(clean_id)
         relay_ok = bool(self.relay_enabled and self.relay_client and getattr(self.relay_client, "_is_connected", False))
         if relay_ok:
-            if not cmap[TransportType.REMOTE_RELAY].is_usable():
+            want_relay_active = (eff_mode == "remote_relay") or (self._active_route_type.get(clean_id) == TransportType.REMOTE_RELAY)
+            if not cmap[TransportType.REMOTE_RELAY].is_usable() or (want_relay_active and self._active_route_type.get(clean_id) != TransportType.REMOTE_RELAY):
                 self.mark_route_verified(
                     clean_id,
                     TransportType.REMOTE_RELAY,
                     host="relay",
                     port=443,
-                    is_active=False,
+                    is_active=want_relay_active,
                     direction="relay",
                 )
         elif cmap[TransportType.REMOTE_RELAY].verified:
@@ -1063,6 +1080,45 @@ class SessionRouter:
             if not relay_ok:
                 self.mark_route_unavailable(clean_id, ttype, "Remote relay is not connected.")
                 return False, cmap[ttype], None
+            if verify_ping:
+                dial_timeout = min(timeout if timeout is not None else max(self.direct_dial_timeout, 5.0), 8.0)
+                tunnels = getattr(self.relay_client, "_tunnels", None)
+                tun = tunnels.get(clean_id) if isinstance(tunnels, dict) else None
+                init_fn = getattr(self.relay_client, "initiate_e2e_tunnel", None)
+                if (tun is None or not getattr(tun, "handshake_done", False)) and inspect.iscoroutinefunction(init_fn):
+                    try:
+                        hs_ok = await init_fn(clean_id, timeout=dial_timeout)
+                    except Exception as hs_exc:
+                        self.mark_route_unavailable(clean_id, ttype, f"E2E relay TLS handshake failed: {hs_exc}")
+                        return False, cmap[ttype], None
+                    if not hs_ok:
+                        self.mark_route_unavailable(clean_id, ttype, "E2E relay TLS handshake failed.")
+                        return False, cmap[ttype], None
+                send_fn = getattr(self.relay_client, "send_message", None)
+                recv_fn = getattr(self.relay_client, "receive_message", None)
+                if inspect.iscoroutinefunction(send_fn) and inspect.iscoroutinefunction(recv_fn):
+                    try:
+                        ping_msg = SnowMessage.create_request(action="ping", data={})
+                        sent_ok = await send_fn(clean_id, ping_msg)
+                        if not sent_ok:
+                            self.mark_route_unavailable(clean_id, ttype, "E2E relay ping send failed.")
+                            return False, cmap[ttype], None
+                        ping_resp = None
+                        deadline = time.monotonic() + min(dial_timeout, 4.0)
+                        while time.monotonic() < deadline:
+                            rem = max(0.1, deadline - time.monotonic())
+                            cand_resp = await recv_fn(clean_id, timeout=rem)
+                            if cand_resp is None:
+                                break
+                            if getattr(cand_resp, "correlation_id", None) in (None, "", ping_msg.id):
+                                ping_resp = cand_resp
+                                break
+                        if ping_resp is None or getattr(ping_resp, "type", None) == MessageType.ERROR:
+                            self.mark_route_unavailable(clean_id, ttype, "E2E relay readiness ping failed.")
+                            return False, cmap[ttype], None
+                    except Exception as ping_exc:
+                        self.mark_route_unavailable(clean_id, ttype, f"E2E relay ping failed: {ping_exc}")
+                        return False, cmap[ttype], None
             verified = self.mark_route_verified(clean_id, ttype, host="relay", port=443, direction="relay")
             return True, verified, None
 
@@ -1248,6 +1304,108 @@ class SessionRouter:
             "error": "No fallback route is currently reachable.",
         }
 
+    async def _send_transport_mode_sync(
+        self,
+        peer_id: str,
+        ui_mode: str,
+        *,
+        prefer_relay: bool = False,
+    ) -> bool:
+        """Best-effort bilateral transport_mode_sync notification over the active link."""
+        clean_id = (peer_id or "").strip()
+        if not clean_id:
+            return False
+        local_id = (
+            self.local_device_id
+            or (getattr(getattr(self.ws_server, "device_identity", None), "device_id", None) if self.ws_server else None)
+            or "desktop-core"
+        )
+        sync_msg = SnowMessage.create_request(
+            action="transport_mode_sync",
+            data={
+                "device_id": local_id,
+                "target_device_id": clean_id,
+                "mode": ui_mode,
+            },
+        )
+        # 1. Prefer verified E2E Relay when switching to remote or when relay is active
+        if prefer_relay and self.relay_enabled and self.relay_client is not None:
+            send_fn = getattr(self.relay_client, "send_message", None)
+            if callable(send_fn):
+                try:
+                    ok = await asyncio.wait_for(send_fn(clean_id, sync_msg), timeout=2.0)
+                    if ok:
+                        return True
+                except Exception as exc:
+                    logger.debug("Relay transport_mode_sync send failed for [%s]: %s", clean_id, exc)
+        # 2. Active outbound SnowPeerClient
+        out_client = self._outbound_clients.get(clean_id)
+        if out_client is not None and getattr(out_client, "is_connected", False):
+            send_out = getattr(out_client, "send_message", None)
+            if callable(send_out):
+                try:
+                    await asyncio.wait_for(send_out(sync_msg, timeout=2.0), timeout=2.2)
+                    return True
+                except Exception as exc:
+                    logger.debug("Outbound transport_mode_sync send failed for [%s]: %s", clean_id, exc)
+        # 3. Active inbound WSS session
+        if self.ws_server is not None and getattr(self.ws_server, "session_manager", None) and getattr(self.ws_server, "connection_manager", None):
+            try:
+                sess = self.ws_server.session_manager.get_session_by_device(clean_id)
+                conn_id = getattr(sess, "connection_id", None) if sess else None
+                conn = self.ws_server.connection_manager.get(conn_id) if isinstance(conn_id, str) and conn_id else None
+                ws = getattr(conn, "websocket", None) if conn else None
+                if conn and getattr(conn, "is_active", False) and ws is not None and callable(getattr(ws, "send", None)):
+                    await asyncio.wait_for(ws.send(sync_msg.to_json()), timeout=2.0)
+                    return True
+            except Exception as exc:
+                logger.debug("Inbound WSS transport_mode_sync send failed for [%s]: %s", clean_id, exc)
+        # 4. Fallback to Relay if not tried first
+        if not prefer_relay and self.relay_enabled and self.relay_client is not None:
+            send_fn = getattr(self.relay_client, "send_message", None)
+            if callable(send_fn):
+                try:
+                    ok = await asyncio.wait_for(send_fn(clean_id, sync_msg), timeout=2.0)
+                    if ok:
+                        return True
+                except Exception as exc:
+                    logger.debug("Relay fallback transport_mode_sync send failed for [%s]: %s", clean_id, exc)
+        return False
+
+    async def _close_local_direct_links_for_peer(self, device_id: str, reason: str = "Switched to Remote Relay") -> None:
+        """Close/bypass local direct WSS and outbound clients when peer is pinned to remote_relay."""
+        clean_id = (device_id or "").strip()
+        if not clean_id:
+            return
+        old_out = self._outbound_clients.pop(clean_id, None)
+        self._outbound_transports.pop(clean_id, None)
+        if old_out is not None:
+            await self._retire_client_safely(old_out, drain_grace=0.3)
+
+        if self.ws_server is not None:
+            sess_mgr = getattr(self.ws_server, "session_manager", None)
+            conn_mgr = getattr(self.ws_server, "connection_manager", None)
+            if sess_mgr is not None and conn_mgr is not None:
+                try:
+                    sess = sess_mgr.get_session_by_device(clean_id)
+                    conn_id = getattr(sess, "connection_id", None) if sess else None
+                    if isinstance(conn_id, str) and conn_id:
+                        conn = conn_mgr.unregister(conn_id) if callable(getattr(conn_mgr, "unregister", None)) else conn_mgr.get(conn_id)
+                        ws = getattr(conn, "websocket", None) if conn else None
+                        if ws is not None and callable(getattr(ws, "close", None)):
+                            res_close = ws.close(code=1000, reason=reason)
+                            if asyncio.iscoroutine(res_close) or hasattr(res_close, "__await__"):
+                                await asyncio.wait_for(res_close, timeout=1.0)
+                        if callable(getattr(sess_mgr, "revoke_device_sessions", None)):
+                            sess_mgr.revoke_device_sessions(clean_id)
+                except Exception as exc:
+                    logger.debug("Non-fatal local WSS close during remote switch for [%s]: %s", clean_id, exc)
+
+        cmap = self._ensure_candidate_map(clean_id)
+        for tt in (TransportType.USB, TransportType.HOTSPOT, TransportType.WIFI_LAN):
+            if cmap[tt].state == RouteStatus.ACTIVE:
+                cmap[tt].state = RouteStatus.VERIFIED_AVAILABLE if cmap[tt].is_usable() else RouteStatus.DISCOVERED
+
     async def set_manual_transport_mode(
         self,
         device_id: str,
@@ -1255,7 +1413,7 @@ class SessionRouter:
         *,
         allow_probe: bool = True,
     ) -> dict[str, Any]:
-        """Set Auto/policy/manual transport mode; fails closed if selected manual route is unverified."""
+        """Set Auto/manual 5-mode transport policy with Make-Before-Break and bilateral transport_mode_sync."""
         clean_id = (device_id or "").strip()
         norm_mode = normalize_transport_mode(mode)
         if not clean_id or not norm_mode:
@@ -1274,21 +1432,38 @@ class SessionRouter:
 
         prev_mode = self._resolve_effective_transport_mode(clean_id, paired_rec)
         prev_active = self._active_route_type.get(clean_id)
+        ui_mode = ui_transport_mode(norm_mode)
 
         if norm_mode in MANUAL_SINGLE_TRANSPORT_MODES:
             target_tt = TransportType(norm_mode)
             self._switching_devices.add(clean_id)
             try:
+                if target_tt == TransportType.REMOTE_RELAY and allow_probe:
+                    if not (self.relay_enabled and self.relay_client and getattr(self.relay_client, "_is_connected", False)):
+                        ensure_cb = getattr(self, "ensure_relay_cb", None)
+                        if callable(ensure_cb):
+                            try:
+                                await ensure_cb()
+                            except Exception as exc:
+                                logger.debug("ensure_relay_cb failed during remote switch: %s", exc)
+
                 cmap = self.refresh_transport_candidates(clean_id)
                 cand = cmap[target_tt]
                 standby_client: Optional[SnowPeerClient] = None
-                if not cand.is_usable() and allow_probe:
+                if target_tt == TransportType.REMOTE_RELAY:
+                    if allow_probe:
+                        ok, cand, standby_client = await self.probe_candidate_route(
+                            clean_id, target_tt, verify_ping=True, force=True
+                        )
+                    else:
+                        ok = cand.is_usable()
+                elif not cand.is_usable() and allow_probe:
                     ok, cand, standby_client = await self.probe_candidate_route(
                         clean_id, target_tt, verify_ping=True, force=True
                     )
                 else:
                     ok = cand.is_usable()
-                    if ok and allow_probe and target_tt != TransportType.REMOTE_RELAY:
+                    if ok and allow_probe:
                         ok, cand, standby_client = await self.probe_candidate_route(
                             clean_id, target_tt, host=cand.host, port=cand.port, verify_ping=False, force=True
                         )
@@ -1300,10 +1475,18 @@ class SessionRouter:
                         "error": cand.last_failure_reason or f"Route '{target_tt.value}' is not verified or reachable.",
                         "device_id": clean_id,
                         "requested_mode": norm_mode,
+                        "ui_mode": ui_mode,
                         "mode": prev_mode,
                         "active_transport": prev_active.value if prev_active else None,
                         "transport_state": self.get_device_transport_state(clean_id),
                     }
+
+                # Notify peer bilaterally before closing/replacing local sockets
+                await self._send_transport_mode_sync(
+                    clean_id,
+                    ui_mode,
+                    prefer_relay=(target_tt == TransportType.REMOTE_RELAY),
+                )
 
                 async with self._get_device_lock(clean_id):
                     if standby_client is not None:
@@ -1320,10 +1503,22 @@ class SessionRouter:
                         is_active=True,
                         direction=cand.direction or "manual",
                     )
+                    if target_tt == TransportType.REMOTE_RELAY:
+                        await self._close_local_direct_links_for_peer(clean_id)
                     if self.db_manager:
                         db_conn_mode = "remote_only" if target_tt == TransportType.REMOTE_RELAY else "local_only"
                         self.db_manager.update_device_connection_mode(clean_id, db_conn_mode)
-                        self.db_manager.set_setting(f"device_transport_override:{clean_id}", norm_mode)
+                        if hasattr(self.db_manager, "set_setting"):
+                            self.db_manager.set_setting(f"device_transport_override:{clean_id}", norm_mode)
+                            self.db_manager.set_setting(f"device_connection_mode:{clean_id}", ui_mode)
+                    node = self.node_registry.get_node(clean_id) if hasattr(self.node_registry, "get_node") else None
+                    if node is not None:
+                        node.transport = target_tt.value
+                        node.connection_mode = "remote_only" if target_tt == TransportType.REMOTE_RELAY else "auto"
+                        if target_tt == TransportType.REMOTE_RELAY:
+                            node.reachability_state = ReachabilityState.ONLINE_RELAYED
+                        else:
+                            node.reachability_state = ReachabilityState.CONNECTED_SESSION
                     self._last_switch_reason[clean_id] = f"Manual switch to {target_tt.value}"
             finally:
                 self._switching_devices.discard(clean_id)
@@ -1333,65 +1528,56 @@ class SessionRouter:
                 "status": "MODE_UPDATED",
                 "device_id": clean_id,
                 "mode": norm_mode,
+                "ui_mode": ui_mode,
                 "active_transport": target_tt.value,
                 "transport_badge": transport_badge_for(target_tt),
                 "transport_state": self.get_device_transport_state(clean_id),
             }
 
-        # Policy / Auto modes: "auto", "local_only", "remote_only"
-        if norm_mode == "remote_only":
-            ok, cand, _ = await self.probe_candidate_route(clean_id, TransportType.REMOTE_RELAY, verify_ping=False, force=True)
-            if not ok:
-                return {
-                    "success": False,
-                    "status": "ROUTE_UNAVAILABLE",
-                    "error": cand.last_failure_reason or "Remote relay is unavailable.",
-                    "device_id": clean_id,
-                    "mode": prev_mode,
-                    "transport_state": self.get_device_transport_state(clean_id),
-                }
-
+        # Auto mode: restore local-first priority (USB > Hotspot > Wi-Fi > Remote Relay)
         if self.db_manager:
-            self.db_manager.update_device_connection_mode(clean_id, norm_mode)
-            self.db_manager.set_setting(f"device_transport_override:{clean_id}", "")
+            self.db_manager.update_device_connection_mode(clean_id, "auto")
+            if hasattr(self.db_manager, "set_setting"):
+                self.db_manager.set_setting(f"device_transport_override:{clean_id}", "")
+                self.db_manager.set_setting(f"device_connection_mode:{clean_id}", "auto")
 
-        # Immediately re-evaluate highest priority eligible route when switching to auto or local_only
-        if norm_mode in ("auto", "local_only"):
-            cmap = self.refresh_transport_candidates(clean_id)
-            candidates_order = [
-                tt for tt in TRANSPORT_PRIORITY_ORDER
-                if not (norm_mode == "local_only" and tt == TransportType.REMOTE_RELAY)
-            ]
-            for cand_tt in candidates_order:
-                c = cmap[cand_tt]
-                if c.state in (RouteStatus.DISCOVERED, RouteStatus.CANDIDATE, RouteStatus.VERIFIED_AVAILABLE, RouteStatus.ACTIVE) or (
-                    cand_tt == TransportType.REMOTE_RELAY and c.is_usable()
-                ):
-                    if not allow_probe and c.is_usable():
-                        ok, verified_c, standby_c = True, c, None
-                    elif not allow_probe:
-                        continue
-                    else:
-                        ok, verified_c, standby_c = await self.probe_candidate_route(
-                            clean_id, cand_tt, host=c.host, port=c.port, verify_ping=False, force=True
+        await self._send_transport_mode_sync(clean_id, "auto", prefer_relay=False)
+
+        cmap = self.refresh_transport_candidates(clean_id)
+        for cand_tt in TRANSPORT_PRIORITY_ORDER:
+            c = cmap[cand_tt]
+            if c.state in (RouteStatus.DISCOVERED, RouteStatus.CANDIDATE, RouteStatus.VERIFIED_AVAILABLE, RouteStatus.ACTIVE) or (
+                cand_tt == TransportType.REMOTE_RELAY and c.is_usable()
+            ):
+                if not allow_probe and c.is_usable():
+                    ok, verified_c, standby_c = True, c, None
+                elif not allow_probe:
+                    continue
+                else:
+                    ok, verified_c, standby_c = await self.probe_candidate_route(
+                        clean_id, cand_tt, host=c.host, port=c.port, verify_ping=False, force=True
+                    )
+                if ok:
+                    async with self._get_device_lock(clean_id):
+                        if standby_c is not None:
+                            old_client = self._outbound_clients.get(clean_id)
+                            self._outbound_clients[clean_id] = standby_c
+                            self._outbound_transports[clean_id] = cand_tt
+                            if old_client is not None and old_client is not standby_c:
+                                await self._retire_client_safely(old_client)
+                        self.mark_route_verified(
+                            clean_id,
+                            cand_tt,
+                            host=verified_c.host,
+                            port=verified_c.port,
+                            is_active=True,
+                            direction=verified_c.direction or "auto",
                         )
-                    if ok:
-                        async with self._get_device_lock(clean_id):
-                            if standby_c is not None:
-                                old_client = self._outbound_clients.get(clean_id)
-                                self._outbound_clients[clean_id] = standby_c
-                                self._outbound_transports[clean_id] = cand_tt
-                                if old_client is not None and old_client is not standby_c:
-                                    await self._retire_client_safely(old_client)
-                            self.mark_route_verified(
-                                clean_id,
-                                cand_tt,
-                                host=verified_c.host,
-                                port=verified_c.port,
-                                is_active=True,
-                                direction=verified_c.direction or "auto",
-                            )
-                        break
+                        node = self.node_registry.get_node(clean_id) if hasattr(self.node_registry, "get_node") else None
+                        if node is not None:
+                            node.transport = cand_tt.value
+                            node.connection_mode = "auto"
+                    break
 
         self._last_switch_reason[clean_id] = f"Policy mode set to {norm_mode}"
         cur_active = self._active_route_type.get(clean_id)
@@ -1400,7 +1586,9 @@ class SessionRouter:
             "status": "MODE_UPDATED",
             "device_id": clean_id,
             "mode": norm_mode,
+            "ui_mode": ui_mode,
             "active_transport": cur_active.value if cur_active else None,
+            "transport_badge": transport_badge_for(cur_active) if cur_active else None,
             "transport_state": self.get_device_transport_state(clean_id),
         }
 
@@ -1452,6 +1640,9 @@ class SessionRouter:
                     host=getattr(out_client, "host", None)
                 )
 
+        if active_tt is None and mode == "remote_relay" and cmap[TransportType.REMOTE_RELAY].is_usable(now):
+            active_tt = TransportType.REMOTE_RELAY
+
         routes = [
             cmap[tt].to_public_dict(
                 is_active=(active_tt == tt),
@@ -1464,6 +1655,7 @@ class SessionRouter:
         return {
             "device_id": clean_id,
             "mode": mode,
+            "ui_mode": ui_transport_mode(mode),
             "connection_mode": conn_mode or "auto",
             "active_transport": active_tt.value if active_tt else None,
             "active_badge": transport_badge_for(active_tt) if active_tt else None,

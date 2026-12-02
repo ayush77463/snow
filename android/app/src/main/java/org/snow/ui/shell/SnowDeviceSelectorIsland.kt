@@ -243,9 +243,10 @@ fun SnowDeviceSelectorIsland(
                                 val isActive = dev.host == activeDeviceHost || (activeDeviceHost == "127.0.0.1" && dev.host == "127.0.0.1")
                                 val isPhone = dev.isPhone
                                 val transportLabel = when {
+                                    dev.connectionMode in setOf("remote", "remote_relay", "remote_only") ||
+                                        dev.host.contains("relay") || dev.host.contains("tunnel") -> "Remote • Uses Data"
                                     isPhone -> "Direct Peer"
                                     dev.host == "127.0.0.1" || dev.host == "localhost" -> "USB"
-                                    dev.host.contains("relay") || dev.host.contains("tunnel") || dev.connectionMode == "remote_only" -> "Remote"
                                     else -> "Wi-Fi"
                                 }
 

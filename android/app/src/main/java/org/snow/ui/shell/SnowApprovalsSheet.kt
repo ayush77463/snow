@@ -323,7 +323,7 @@ private fun SnowMembershipProposalCard(
                     color = colors.accentCyan
                 )
                 SnowStatusBadge(
-                    text = if (proposal.approvalPolicy == "owner_only") "OWNER VOTE" else "MEMBER VOTE",
+                    text = "MEMBER CONSENT",
                     type = SnowBadgeType.PROCESSING
                 )
             }

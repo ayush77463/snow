@@ -17,9 +17,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
@@ -97,7 +100,8 @@ class AndroidPeerMediaServer(
     private val storageRootDir: File? = null,
     private val perDeviceProfileProvider: ((String) -> String)? = null,
     private val freeSpaceProvider: ((File) -> Long)? = null,
-    val maxTransferSizeBytes: Long = MAX_SUPPORTED_TRANSFER_SIZE_BYTES
+    val maxTransferSizeBytes: Long = MAX_SUPPORTED_TRANSFER_SIZE_BYTES,
+    private val secondaryTokenStorage: TokenStorage? = null
 ) {
     companion object {
         private const val TAG = "AndroidPeerMediaServer"
@@ -107,7 +111,7 @@ class AndroidPeerMediaServer(
         const val MAX_SMALL_JSON_BYTES = 32768
         const val MAX_HEADER_LINE_COUNT = 64
         const val MAX_HEADER_TOTAL_BYTES = 32768
-        const val STREAM_CHUNK_SIZE = 64 * 1024 // 64 KiB
+        const val STREAM_CHUNK_SIZE = 256 * 1024 // 256 KiB high-throughput streaming chunks
         const val MAX_SUPPORTED_TRANSFER_SIZE_BYTES = 16L * 1024L * 1024L * 1024L // 16 GiB
         private val SHA256_HEX_REGEX = Regex("^[a-f0-9]{64}$")
         private val TRANSFER_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{4,128}$")
@@ -135,6 +139,7 @@ class AndroidPeerMediaServer(
     private var clientExecutor: ExecutorService? = null
     private val screenSessions = ConcurrentHashMap<String, PeerScreenSlot>()
     private val transfers = ConcurrentHashMap<String, PeerTransferRecord>()
+    private val revokedDevices = ConcurrentHashMap.newKeySet<String>()
 
     val transfersRoot: File = (storageRootDir ?: File(System.getProperty("java.io.tmpdir"), "snow_peer_transfers"))
         .absoluteFile
@@ -167,9 +172,9 @@ class AndroidPeerMediaServer(
     }
 
     private fun isScreenRecipientAllowed(slot: PeerScreenSlot, requesterDeviceId: String?): Boolean {
-        val req = requesterDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val req = requesterDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         if (slot.senderDeviceId.equals(req, ignoreCase = true)) return true
-        if (slot.targetDeviceIds.isEmpty()) return true
+        if (slot.targetDeviceIds.isEmpty()) return false
         return slot.targetDeviceIds.any {
             it.equals("all", ignoreCase = true) || it.equals(req, ignoreCase = true)
         }
@@ -255,8 +260,9 @@ class AndroidPeerMediaServer(
     fun revokeDevice(deviceId: String) {
         val cleanId = deviceId.trim()
         if (cleanId.isEmpty()) return
+        revokedDevices.add(cleanId.lowercase())
         for (rec in transfers.values) {
-            if (rec.deviceId == cleanId) {
+            if (rec.deviceId.equals(cleanId, ignoreCase = true)) {
                 synchronized(rec.stateLock) {
                     if (!rec.state.isTerminal()) {
                         rec.state = PeerTransferState.CANCELLED
@@ -270,6 +276,13 @@ class AndroidPeerMediaServer(
         setSessionStopped(cleanId)
     }
 
+    fun unrevokeDevice(deviceId: String) {
+        val cleanId = deviceId.trim()
+        if (cleanId.isNotEmpty()) {
+            revokedDevices.remove(cleanId.lowercase())
+        }
+    }
+
     @Synchronized
     fun start(): Boolean {
         if (isRunning.get()) return true
@@ -280,7 +293,13 @@ class AndroidPeerMediaServer(
             srv.bind(InetSocketAddress(requestedPort), 32)
             boundPort = srv.localPort
             serverSocket = srv
-            val executor = Executors.newFixedThreadPool(CLIENT_THREAD_POOL_SIZE) { r ->
+            val executor = ThreadPoolExecutor(
+                4,
+                CLIENT_THREAD_POOL_SIZE,
+                30L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue(32)
+            ) { r ->
                 Thread(r, "SnowPeerMediaConn").apply { isDaemon = true }
             }
             clientExecutor = executor
@@ -292,6 +311,15 @@ class AndroidPeerMediaServer(
                         val sock = srv.accept() as SSLSocket
                         try {
                             executor.execute { handleClient(sock) }
+                        } catch (_: RejectedExecutionException) {
+                            try {
+                                writeJson(
+                                    sock.outputStream,
+                                    503,
+                                    JSONObject().put("error", "Media server busy; retry shortly")
+                                )
+                            } catch (_: Exception) {}
+                            try { sock.close() } catch (_: Exception) {}
                         } catch (_: Exception) {
                             try { sock.close() } catch (_: Exception) {}
                         }
@@ -335,22 +363,31 @@ class AndroidPeerMediaServer(
     internal fun authenticateDevice(headers: Map<String, String>): String? {
         val deviceId = headers["x-snow-device-id"]?.trim() ?: return null
         if (deviceId.isEmpty() || deviceId.length > 128) return null
+        if (revokedDevices.contains(deviceId.lowercase())) return null
         val authHdr = headers["authorization"] ?: return null
         if (!authHdr.startsWith("Bearer ", ignoreCase = true)) return null
         val presented = authHdr.substring(7).trim()
         if (presented.isEmpty()) return null
 
-        val perDeviceStored = tokenStorage.getTokenForDevice(deviceId)
-        if (!perDeviceStored.isNullOrBlank()) {
-            val ok = MessageDigest.isEqual(
-                presented.toByteArray(Charsets.UTF_8),
-                perDeviceStored.toByteArray(Charsets.UTF_8)
-            )
-            return if (ok) deviceId else null
+        val candidateTokens = listOfNotNull(
+            tokenStorage.getTokenForDevice(deviceId),
+            secondaryTokenStorage?.getTokenForDevice(deviceId)
+        )
+        for (stored in candidateTokens) {
+            if (stored.isNotBlank() &&
+                MessageDigest.isEqual(presented.toByteArray(Charsets.UTF_8), stored.toByteArray(Charsets.UTF_8))
+            ) {
+                return deviceId
+            }
+        }
+        if (candidateTokens.isNotEmpty()) {
+            return null
         }
 
         // Only allow custom test validator when no per-device token slots have been provisioned.
-        if (tokenStorage.listStoredDeviceIds().isEmpty() && peerTokenValidator?.invoke(presented) == true) {
+        val noSlots = tokenStorage.listStoredDeviceIds().isEmpty() &&
+            (secondaryTokenStorage?.listStoredDeviceIds()?.isEmpty() != false)
+        if (noSlots && peerTokenValidator?.invoke(presented) == true) {
             return deviceId
         }
         return null
@@ -665,9 +702,6 @@ class AndroidPeerMediaServer(
             if (!TRANSFER_ID_REGEX.matches(requestedTid)) {
                 return writeJson(output, 400, JSONObject().put("error", "Invalid transfer_id format"))
             }
-            if (transfers.containsKey(requestedTid)) {
-                return writeJson(output, 409, JSONObject().put("error", "transfer_id already exists"))
-            }
             requestedTid
         } else {
             UUID.randomUUID().toString()
@@ -683,7 +717,9 @@ class AndroidPeerMediaServer(
             currentOffset = 0L,
             state = PeerTransferState.ACCEPTED
         )
-        transfers[tid] = record
+        if (transfers.putIfAbsent(tid, record) != null) {
+            return writeJson(output, 409, JSONObject().put("error", "transfer_id already exists"))
+        }
         writeJson(
             output,
             200,
@@ -790,7 +826,7 @@ class AndroidPeerMediaServer(
                         abortedByCancel = true
                         break
                     }
-                    if (!isDeviceCurrentlyTrusted(deviceId)) {
+                    if (revokedDevices.contains(deviceId.lowercase())) {
                         abortedByRevocation = true
                         break
                     }
@@ -973,7 +1009,7 @@ class AndroidPeerMediaServer(
             RandomAccessFile(srcFile, "r").use { raf ->
                 raf.seek(start)
                 while (sent < bytesToSend) {
-                    if (rec.state == PeerTransferState.CANCELLED || !isDeviceCurrentlyTrusted(deviceId)) {
+                    if (rec.state == PeerTransferState.CANCELLED || revokedDevices.contains(deviceId.lowercase())) {
                         break
                     }
                     val toRead = minOf(buffer.size.toLong(), bytesToSend - sent).toInt()
@@ -1030,9 +1066,12 @@ class AndroidPeerMediaServer(
     }
 
     private fun isDeviceCurrentlyTrusted(deviceId: String): Boolean {
-        val perDevice = tokenStorage.getTokenForDevice(deviceId)
+        if (revokedDevices.contains(deviceId.trim().lowercase())) return false
+        val perDevice = tokenStorage.getTokenForDevice(deviceId) ?: secondaryTokenStorage?.getTokenForDevice(deviceId)
         if (!perDevice.isNullOrBlank()) return true
-        return tokenStorage.listStoredDeviceIds().isEmpty() && peerTokenValidator != null
+        return tokenStorage.listStoredDeviceIds().isEmpty() &&
+            (secondaryTokenStorage?.listStoredDeviceIds()?.isEmpty() != false) &&
+            peerTokenValidator != null
     }
 
     private fun sanitizeFilename(raw: String): String {

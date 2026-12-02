@@ -67,8 +67,6 @@ VALID_TRANSPORT_MODES: tuple[str, ...] = (
     "hotspot",
     "wifi_lan",
     "remote_relay",
-    "local_only",
-    "remote_only",
 )
 
 MANUAL_SINGLE_TRANSPORT_MODES: frozenset[str] = frozenset(
@@ -162,9 +160,9 @@ def is_hotspot_host_or_hint(
 
 
 def normalize_transport_mode(mode: Optional[str]) -> Optional[str]:
-    """Normalize supported Auto/policy/manual transport mode strings or return None."""
+    """Normalize supported 5-mode transport strings and legacy aliases seamlessly."""
     raw = (mode or "").strip().lower()
-    if not raw or raw == "auto":
+    if not raw or raw == "auto" or raw == "local_only":
         return "auto"
     aliases = {
         "usb_adb": "usb",
@@ -178,11 +176,20 @@ def normalize_transport_mode(mode: Optional[str]) -> Optional[str]:
         "remote": "remote_relay",
         "relay": "remote_relay",
         "remote_relay": "remote_relay",
-        "local_only": "local_only",
-        "remote_only": "remote_only",
+        "remote_only": "remote_relay",
     }
     norm = aliases.get(raw)
     return norm if norm in VALID_TRANSPORT_MODES else None
+
+
+def ui_transport_mode(mode: Optional[str]) -> str:
+    """Return canonical public 5-mode UI token ('auto', 'usb', 'wifi', 'hotspot', 'remote')."""
+    norm = normalize_transport_mode(mode) or "auto"
+    if norm == "wifi_lan":
+        return "wifi"
+    if norm == "remote_relay":
+        return "remote"
+    return norm
 
 
 def normalize_transport_type(

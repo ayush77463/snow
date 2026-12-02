@@ -306,19 +306,19 @@ class TestPhase28ASessionRouterHybridPolicy(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_07_local_only_policy_blocks_remote_relay(self) -> None:
-        """7. 'local_only' policy rejects relay fallback and returns REMOTE_DISABLED_BY_POLICY."""
-        self.db.update_device_connection_mode(self.target_id, "local_only")
+        """7. Pinned local transport ('wifi_lan') fails closed without relay fallback; legacy 'local_only' maps to 'auto'."""
+        self.db.set_setting(f"device_connection_mode:{self.target_id}", "wifi_lan")
 
         # SessionRouter dispatch when local connection is unreachable
         res = await self.router.route_request("android_battery", target=self.target_id)
         self.assertFalse(res.get("success"))
-        self.assertEqual(res.get("status"), "REMOTE_DISABLED_BY_POLICY")
-        self.assertEqual(res.get("connection_mode"), "local_only")
-        self.assertIn("disabled by policy", res.get("error", "").lower())
+        self.assertEqual(res.get("status"), "MANUAL_ROUTE_UNAVAILABLE")
+        self.assertEqual(res.get("connection_mode"), "wifi_lan")
+        self.assertIn("unavailable", res.get("error", "").lower())
         self.assertNotIn("remote_relay_tunnel", res.get("attempted_transports", []))
 
     async def test_08_remote_only_policy_bypasses_local_tiers(self) -> None:
-        """8. 'remote_only' policy skips local tiers and goes directly to relay."""
+        """8. 'remote_only'/'remote_relay' policy skips local tiers and goes directly to relay."""
         self.db.update_device_connection_mode(self.target_id, "remote_only")
 
         # Relay disabled on router: must fail immediately with RELAY_UNAVAILABLE
@@ -326,7 +326,7 @@ class TestPhase28ASessionRouterHybridPolicy(unittest.IsolatedAsyncioTestCase):
         res = await self.router.route_request("android_battery", target=self.target_id)
         self.assertFalse(res.get("success"))
         self.assertEqual(res.get("status"), "RELAY_UNAVAILABLE")
-        self.assertEqual(res.get("connection_mode"), "remote_only")
+        self.assertEqual(res.get("connection_mode"), "remote_relay")
         self.assertIn("remote_relay_tunnel", res.get("attempted_transports", []))
         self.assertNotIn("active_inbound_wss", res.get("attempted_transports", []))
         self.assertNotIn("outbound_direct", res.get("attempted_transports", []))
@@ -425,13 +425,22 @@ class TestPhase28AWebControlsAndSecurity(unittest.IsolatedAsyncioTestCase):
             client.session.cookie_jar.update_cookies({"snow_session": self.session_token})
             resp = await client.post(
                 "/api/devices/connection-mode",
-                json={"device_id": self.dev_id, "connection_mode": "local_only"},
+                json={"device_id": self.dev_id, "connection_mode": "wifi_lan"},
                 headers={"X-CSRF-Token": self.csrf_token},
             )
             self.assertEqual(resp.status, 200)
             data = await resp.json()
             self.assertTrue(data.get("success"))
-            self.assertEqual(data.get("data", {}).get("connection_mode"), "local_only")
+            self.assertEqual(data.get("data", {}).get("connection_mode"), "wifi_lan")
+            self.assertEqual(data.get("ui_mode"), "wifi")
+            legacy_resp = await client.post(
+                "/api/devices/connection-mode",
+                json={"device_id": self.dev_id, "connection_mode": "local_only"},
+                headers={"X-CSRF-Token": self.csrf_token},
+            )
+            self.assertEqual(legacy_resp.status, 200)
+            legacy_data = await legacy_resp.json()
+            self.assertEqual(legacy_data.get("data", {}).get("connection_mode"), "auto")
         finally:
             await client.close()
 

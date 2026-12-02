@@ -106,7 +106,10 @@ class AndroidPeerHostServer(
     private val pinDetailedVerifier: ((String) -> PinVerificationResult)? = null,
     private val onNetworkNegotiated: ((NetworkNegotiationOutcome) -> Unit)? = null,
     private val mergeDecisionHandler: ((txId: String, decision: String, actingDeviceId: String) -> NetworkMergeCommandResult)? = null,
-    private val perDeviceProfileProvider: ((String) -> String?)? = null
+    private val perDeviceProfileProvider: ((String) -> String?)? = null,
+    private val secondaryTokenStorage: TokenStorage? = null,
+    private val consentEngine: NetworkConsentEngine? = null,
+    private val onlineDeviceIdsProvider: (() -> Set<String>)? = null
 ) {
     companion object {
         private const val TAG = "AndroidPeerHostServer"
@@ -141,38 +144,81 @@ class AndroidPeerHostServer(
     @Volatile
     var onInboundClipboardUpdate: ((callerDeviceId: String, action: String, data: Map<String, Any?>) -> Unit)? = null
 
+    @Volatile
+    var onProposalEvent: ((eventName: String, proposalMap: Map<String, Any?>) -> Unit)? = null
+
+    @Volatile
+    var onTransportModeSync: ((fromDeviceId: String, targetDeviceId: String, mode: String, data: Map<String, Any?>) -> Unit)? = null
+
     private val isRunning = AtomicBoolean(false)
     private var wsServer: WebSocketServer? = null
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pendingOutgoingRequests = ConcurrentHashMap<String, (org.snow.protocol.SnowMessage) -> Unit>()
+    private val fallbackConsentEngine by lazy { NetworkConsentEngine(localDeviceId) }
     @Volatile
     private var dynamicHostNetworkId: String? = hostNetworkId?.trim()?.uppercase()?.takeIf {
         AndroidPeerHostManager.isValidCanonicalNetworkId(it)
     }
-    private data class InMemoryMergeProposal(
-        val txId: String,
-        val sourceNetworkId: String,
-        val targetNetworkId: String,
-        val survivingNetworkId: String,
-        val sourceOwnerDeviceId: String,
-        val targetOwnerDeviceId: String,
-        var sourceApproved: Boolean = false,
-        var targetApproved: Boolean = false,
-        var status: String = "PENDING"
-    )
-    private val fallbackMergeProposals = ConcurrentHashMap<String, InMemoryMergeProposal>()
-    private val mergeRandom = SecureRandom()
 
+    internal fun activeConsentEngine(): NetworkConsentEngine {
+        val eng = consentEngine ?: fallbackConsentEngine
+        currentHostNetworkId()?.let { net ->
+            eng.seedNetwork(net, ownerDeviceId = localDeviceId, memberDeviceIds = listOf(localDeviceId))
+        }
+        return eng
+    }
+
+    private fun getLiveOnlineDeviceIds(): Set<String> {
+        val out = linkedSetOf<String>()
+        if (localDeviceId.isNotBlank()) out.add(localDeviceId)
+        listAuthenticatedPeerDeviceIds().forEach { if (it.isNotBlank()) out.add(it) }
+        onlineDeviceIdsProvider?.invoke()?.forEach { if (it.isNotBlank()) out.add(it) }
+        return out
+    }
+
+    fun broadcastProposalEvent(eventName: String, proposal: NetworkConsentEngine.ConsentProposal) {
+        val propMap = proposal.toMap()
+        val eligible = (proposal.requiredVoterIds + proposal.sponsorDeviceId).toSet()
+        val eventMsg = JsonSerialization.toJson(
+            SnowMessage.createRequest(
+                action = "network_proposal_event",
+                data = mapOf(
+                    "event" to eventName,
+                    "proposal" to propMap
+                )
+            )
+        )
+        wsServer?.connections?.forEach { ws ->
+            if (!ws.isOpen) return@forEach
+            val sess = ws.getAttachment<PeerSession>() ?: return@forEach
+            val peerId = sess.peerDeviceId?.trim() ?: return@forEach
+            if (sess.isAuthenticated && peerId in eligible) {
+                try {
+                    ws.send(eventMsg)
+                } catch (_: Throwable) {}
+            }
+        }
+        try {
+            onProposalEvent?.invoke(eventName, propMap)
+        } catch (_: Exception) {}
+    }
+
+    fun disconnectPeerSession(peerDeviceId: String, reason: String = "Switched to E2E Relay") {
+        val clean = peerDeviceId.trim()
+        if (clean.isEmpty()) return
+        wsServer?.connections?.forEach { ws ->
+            val sess = ws.getAttachment<PeerSession>() ?: return@forEach
+            if (sess.isAuthenticated && sess.peerDeviceId.equals(clean, ignoreCase = true)) {
+                try {
+                    ws.close(1000, reason)
+                } catch (_: Throwable) {}
+            }
+        }
+    }
     private fun currentHostNetworkId(): String? {
         val provided = hostNetworkIdProvider?.invoke()?.trim()?.uppercase()
         if (AndroidPeerHostManager.isValidCanonicalNetworkId(provided)) return provided
         return dynamicHostNetworkId?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
-    }
-
-    private fun nextMergeTxId(): String {
-        val bytes = ByteArray(6)
-        mergeRandom.nextBytes(bytes)
-        return "mrg-" + bytes.joinToString("") { "%02x".format(it) }
     }
 
     var boundPort: Int = requestedPort
@@ -447,6 +493,7 @@ class AndroidPeerHostServer(
 
         val newToken = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "")
         tokenStorage.saveTokenForDevice(peerId, newToken)
+        secondaryTokenStorage?.saveTokenForDevice(peerId, newToken)
         val newSessionId = UUID.randomUUID().toString()
         val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
         val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
@@ -459,22 +506,23 @@ class AndroidPeerHostServer(
             ?: (data["peer_port"] as? Number)?.toInt()
             ?: if (peerType == "windows" || peerType == "pc" || peerType == "desktop") 8765 else AndroidPeerHostManager.DEFAULT_HOST_PORT
 
+        val engine = activeConsentEngine()
         val hostNetId = currentHostNetworkId()
         val rawClientNet = (data["client_network_id"] as? String)?.trim()?.uppercase()
         val clientNetId = rawClientNet?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
         val decision = (data["network_decision"] as? String)?.trim()?.lowercase()
         val pairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase() ?: "join_network"
-        val reqTxId = (data["merge_tx_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
         // Never honor client-supplied host_owner_approved or trust_tier in incoming pair_request.
         val assignedTier = "peer"
 
-        var relationship = "member"
-        var netAction = "FORMED"
+        var relationship = "direct_peer"
+        var netAction = "CONSENT_PENDING"
         var networkConflict = false
         var outMergeTxId: String? = null
-        var respNetworkId: String?
-        var effectiveHostNetworkId = hostNetId
-        var pairedNetId: String?
+        var respNetworkId: String? = null
+        val effectiveHostNetworkId = hostNetId
+        var pairedNetId: String? = null
+        var createdProposal: NetworkConsentEngine.ConsentProposal? = null
 
         if (pairingMode == "pair_only") {
             relationship = "direct_peer"
@@ -483,35 +531,74 @@ class AndroidPeerHostServer(
             respNetworkId = null
             pairedNetId = null
         } else if (hostNetId == null && clientNetId == null) {
-            val formedId = AndroidPeerHostManager.generateCanonicalNetworkId()
-            effectiveHostNetworkId = formedId
-            dynamicHostNetworkId = formedId
-            respNetworkId = formedId
-            pairedNetId = formedId
-            netAction = "FORMED"
+            // Standalone A + Standalone B -> direct peer until BOTH approve form_network proposal
+            val prop = engine.createOrReuseProposal(
+                proposalType = "form_network",
+                targetNetworkId = null,
+                sourceNetworkId = null,
+                candidateDeviceId = peerId,
+                candidateName = peerName,
+                candidateSnowId = peerSnowId,
+                sponsorDeviceId = localDeviceId,
+                sponsorName = android.os.Build.MODEL ?: "Android Peer"
+            )
+            createdProposal = prop
+            outMergeTxId = prop.proposalId
+            relationship = "direct_peer"
+            netAction = "CONSENT_PENDING"
+            networkConflict = false
+            respNetworkId = null
+            pairedNetId = null
         } else if (hostNetId != null && clientNetId == null) {
-            respNetworkId = hostNetId
-            pairedNetId = hostNetId
-            netAction = "JOINED"
+            // Existing hostNetId + Standalone candidate C -> notify ALL existing members + candidate C;
+            // never silently JOINED!
+            engine.seedNetwork(hostNetId, ownerDeviceId = localDeviceId, memberDeviceIds = listOf(localDeviceId))
+            val prop = engine.createOrReuseProposal(
+                proposalType = if (pairingMode == "invite_peers") "invite_peers" else "join_network",
+                targetNetworkId = hostNetId,
+                sourceNetworkId = null,
+                candidateDeviceId = peerId,
+                candidateName = peerName,
+                candidateSnowId = peerSnowId,
+                sponsorDeviceId = localDeviceId,
+                sponsorName = android.os.Build.MODEL ?: "Android Peer"
+            )
+            createdProposal = prop
+            outMergeTxId = prop.proposalId
+            relationship = "direct_peer"
+            netAction = "CONSENT_PENDING"
+            networkConflict = false
+            respNetworkId = null
+            pairedNetId = null
         } else if (hostNetId == null && clientNetId != null) {
-            effectiveHostNetworkId = clientNetId
-            dynamicHostNetworkId = clientNetId
-            respNetworkId = clientNetId
-            pairedNetId = clientNetId
-            netAction = "ADOPTED"
+            // Standalone host + Existing candidate network CD -> never silently ADOPTED!
+            engine.seedNetwork(clientNetId, ownerDeviceId = peerId, memberDeviceIds = listOf(peerId))
+            val prop = engine.createOrReuseProposal(
+                proposalType = "invite_peers",
+                targetNetworkId = clientNetId,
+                sourceNetworkId = null,
+                candidateDeviceId = localDeviceId,
+                candidateName = android.os.Build.MODEL ?: "Android Peer",
+                candidateSnowId = hostSnowId,
+                sponsorDeviceId = peerId,
+                sponsorName = peerName
+            )
+            createdProposal = prop
+            outMergeTxId = prop.proposalId
+            relationship = "direct_peer"
+            netAction = "CONSENT_PENDING"
+            networkConflict = false
+            respNetworkId = null
+            pairedNetId = null
         } else if (hostNetId == clientNetId) {
+            engine.seedNetwork(hostNetId!!, ownerDeviceId = localDeviceId, memberDeviceIds = listOf(localDeviceId, peerId))
+            relationship = "member"
             respNetworkId = hostNetId
             pairedNetId = hostNetId
             netAction = "SAME_NETWORK"
         } else {
             val safeHostNet = hostNetId!!
             val safeClientNet = clientNetId!!
-            val survivingCandidate = (data["surviving_network_id"] as? String)?.trim()?.uppercase()
-            val surviving = if (survivingCandidate == safeHostNet || survivingCandidate == safeClientNet) {
-                survivingCandidate!!
-            } else {
-                safeHostNet
-            }
             if (decision == "keep_separate") {
                 relationship = "external_network"
                 netAction = "KEEP_SEPARATE"
@@ -519,22 +606,25 @@ class AndroidPeerHostServer(
                 respNetworkId = safeHostNet
                 pairedNetId = safeClientNet
             } else {
-                val txId = reqTxId ?: nextMergeTxId()
-                outMergeTxId = txId
+                engine.seedNetwork(safeHostNet, ownerDeviceId = localDeviceId, memberDeviceIds = listOf(localDeviceId))
+                engine.seedNetwork(safeClientNet, ownerDeviceId = peerId, memberDeviceIds = listOf(peerId))
+                val prop = engine.createOrReuseProposal(
+                    proposalType = "merge_network",
+                    targetNetworkId = safeHostNet,
+                    sourceNetworkId = safeClientNet,
+                    candidateDeviceId = peerId,
+                    candidateName = peerName,
+                    candidateSnowId = peerSnowId,
+                    sponsorDeviceId = localDeviceId,
+                    sponsorName = android.os.Build.MODEL ?: "Android Peer"
+                )
+                createdProposal = prop
+                outMergeTxId = prop.proposalId
                 relationship = "external_network"
                 networkConflict = true
                 netAction = "DECISION_REQUIRED"
                 respNetworkId = safeHostNet
                 pairedNetId = safeClientNet
-
-                fallbackMergeProposals[txId] ?: InMemoryMergeProposal(
-                    txId = txId,
-                    sourceNetworkId = safeHostNet,
-                    targetNetworkId = safeClientNet,
-                    survivingNetworkId = surviving,
-                    sourceOwnerDeviceId = localDeviceId,
-                    targetOwnerDeviceId = peerId
-                ).also { fallbackMergeProposals[txId] = it }
             }
         }
 
@@ -573,6 +663,10 @@ class AndroidPeerHostServer(
         if (!hostNetId.isNullOrBlank()) respPayload["host_network_id"] = hostNetId
         if (!clientNetId.isNullOrBlank()) respPayload["client_network_id"] = clientNetId
         if (!outMergeTxId.isNullOrBlank()) respPayload["merge_tx_id"] = outMergeTxId
+        if (createdProposal != null) {
+            respPayload["membership_proposal_id"] = createdProposal.proposalId
+            respPayload["proposal"] = createdProposal.toMap()
+        }
 
         val resolvedNetId = respNetworkId ?: pairedNetId ?: effectiveHostNetworkId ?: hostNetId
         val result = PairExecutionResult(
@@ -588,6 +682,9 @@ class AndroidPeerHostServer(
             resolvedNetworkId = resolvedNetId
         )
         onBeforeNotifyPeerAuthenticated?.invoke(result)
+        if (createdProposal != null) {
+            broadcastProposalEvent("proposal_created", createdProposal)
+        }
         try {
             onPeerAuthenticated?.invoke(
                 PeerAuthEvent(
@@ -695,33 +792,43 @@ class AndroidPeerHostServer(
             val presentedToken = data["auth_token"] as? String
             val rawPeerId = (data["device_id"] as? String)?.trim()
             val storedDeviceIds = tokenStorage.listStoredDeviceIds()
+            val secDeviceIds = secondaryTokenStorage?.listStoredDeviceIds() ?: emptyList()
             val peerId = if (!rawPeerId.isNullOrBlank()) {
                 rawPeerId
-            } else if (storedDeviceIds.isEmpty()) {
+            } else if (storedDeviceIds.isEmpty() && secDeviceIds.isEmpty()) {
                 // Legacy single-device/validator callers that omit device_id before per-device pairing
                 "legacy-peer"
             } else {
                 null
             }
 
-            val storedToken = if (!peerId.isNullOrBlank()) {
-                tokenStorage.getTokenForDevice(peerId)
-                    ?: if (storedDeviceIds.isEmpty()) tokenStorage.getToken() else null
+            val candidateTokens = mutableListOf<String>()
+            if (!peerId.isNullOrBlank()) {
+                tokenStorage.getTokenForDevice(peerId)?.let { candidateTokens.add(it) }
+                secondaryTokenStorage?.getTokenForDevice(peerId)?.let { candidateTokens.add(it) }
+                if (candidateTokens.isEmpty() && storedDeviceIds.isEmpty() && secDeviceIds.isEmpty()) {
+                    tokenStorage.getToken()?.let { candidateTokens.add(it) }
+                    secondaryTokenStorage?.getToken()?.let { candidateTokens.add(it) }
+                }
+            }
+            val matchedStoredToken = if (presentedToken != null) {
+                candidateTokens.firstOrNull { candidate ->
+                    MessageDigest.isEqual(
+                        presentedToken.toByteArray(Charsets.UTF_8),
+                        candidate.toByteArray(Charsets.UTF_8)
+                    )
+                }
             } else {
                 null
             }
             val isValid = when {
-                storedToken != null && presentedToken != null -> {
-                    MessageDigest.isEqual(
-                        presentedToken.toByteArray(Charsets.UTF_8),
-                        storedToken.toByteArray(Charsets.UTF_8)
-                    )
-                }
-                peerTokenValidator != null && presentedToken != null -> {
+                matchedStoredToken != null -> true
+                candidateTokens.isEmpty() && peerTokenValidator != null && presentedToken != null -> {
                     peerTokenValidator.invoke(presentedToken)
                 }
                 else -> false
             }
+            val storedToken = matchedStoredToken
 
             if (isValid && !peerId.isNullOrBlank()) {
                 val newSessionId = UUID.randomUUID().toString()
@@ -825,48 +932,56 @@ class AndroidPeerHostServer(
             val cmdRes = if (mergeDecisionHandler != null) {
                 mergeDecisionHandler.invoke(txId, decision, actingDevId)
             } else {
-                val prop = fallbackMergeProposals[txId]
-                if (prop == null) {
+                val res = activeConsentEngine().castVote(
+                    proposalId = txId,
+                    voterDeviceId = actingDevId,
+                    decisionRaw = decision,
+                    onlineDeviceIds = getLiveOnlineDeviceIds()
+                )
+                if (!res.success || res.proposal == null) {
                     NetworkMergeCommandResult(
                         success = false,
-                        errorCode = ErrorCode.INVALID_PAYLOAD,
-                        errorMessage = "Merge transaction '$txId' not found."
-                    )
-                } else if (decision == "keep_separate" || decision == "reject") {
-                    prop.status = "REJECTED"
-                    NetworkMergeCommandResult(
-                        success = true,
-                        committed = false,
-                        networkAction = "KEEP_SEPARATE",
-                        networkId = prop.sourceNetworkId,
-                        relationship = "external_network"
+                        errorCode = res.errorCode ?: ErrorCode.INVALID_PAYLOAD,
+                        errorMessage = res.errorMessage ?: "Merge transaction '$txId' not found."
                     )
                 } else {
-                    if (actingDevId != prop.sourceOwnerDeviceId && actingDevId != prop.targetOwnerDeviceId) {
-                        NetworkMergeCommandResult(
-                            success = false,
-                            errorCode = ErrorCode.UNAUTHORIZED,
-                            errorMessage = "Only network owners can approve merge transactions."
-                        )
-                    } else {
-                        if (actingDevId == prop.sourceOwnerDeviceId) prop.sourceApproved = true
-                        if (actingDevId == prop.targetOwnerDeviceId) prop.targetApproved = true
-                        if (prop.sourceApproved && prop.targetApproved) {
-                            prop.status = "COMMITTED"
-                            dynamicHostNetworkId = prop.survivingNetworkId
+                    val p = res.proposal
+                    broadcastProposalEvent(res.eventName, p)
+                    when (p.status) {
+                        "APPROVED_FULL" -> {
+                            p.resultingNetworkId?.let { dynamicHostNetworkId = it }
                             NetworkMergeCommandResult(
                                 success = true,
                                 committed = true,
                                 networkAction = "MERGED",
-                                networkId = prop.survivingNetworkId,
+                                networkId = p.resultingNetworkId ?: p.targetNetworkId,
                                 relationship = "member"
                             )
-                        } else {
+                        }
+                        "APPROVED_SUBSET" -> {
+                            NetworkMergeCommandResult(
+                                success = true,
+                                committed = true,
+                                networkAction = "APPROVED_SUBSET",
+                                networkId = p.resultingNetworkId,
+                                relationship = "member"
+                            )
+                        }
+                        "REJECTED" -> {
+                            NetworkMergeCommandResult(
+                                success = true,
+                                committed = false,
+                                networkAction = "KEEP_SEPARATE",
+                                networkId = p.targetNetworkId,
+                                relationship = "external_network"
+                            )
+                        }
+                        else -> {
                             NetworkMergeCommandResult(
                                 success = true,
                                 committed = false,
                                 networkAction = "MERGE_APPROVAL_REQUIRED",
-                                networkId = prop.sourceNetworkId,
+                                networkId = p.targetNetworkId,
                                 relationship = "external_network"
                             )
                         }
@@ -927,6 +1042,205 @@ class AndroidPeerHostServer(
                     correlationId = message.id
                 )
                 conn.send(JsonSerialization.toJson(err))
+                return
+            }
+
+            if (action == "networks_list") {
+                val eng = activeConsentEngine()
+                val nets = eng.listNetworksForDevice().map { it.toMap() }
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createResponse(
+                            correlationId = message.id,
+                            payload = mapOf(
+                                "status" to "success",
+                                "action" to "networks_list",
+                                "data" to mapOf(
+                                    "networks" to nets,
+                                    "count" to nets.size
+                                )
+                            )
+                        )
+                    )
+                )
+                return
+            }
+
+            if (action == "network_proposals_list") {
+                val eng = activeConsentEngine()
+                val callerId = session.peerDeviceId
+                val props = eng.listPendingProposalsForDevice(callerId).map { it.toMap() }
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createResponse(
+                            correlationId = message.id,
+                            payload = mapOf(
+                                "status" to "success",
+                                "action" to "network_proposals_list",
+                                "data" to mapOf(
+                                    "proposals" to props,
+                                    "count" to props.size
+                                )
+                            )
+                        )
+                    )
+                )
+                return
+            }
+
+            if (action == "network_proposal_create" || action == "network_membership_proposal") {
+                val eng = activeConsentEngine()
+                val callerId = session.peerDeviceId ?: run {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, "Missing caller device identity.", message.id)))
+                    return
+                }
+                // Security invariant: NEVER honor caller-supplied required_voter_ids, online_member_ids, or finalize
+                val targetNetId = ((data["target_network_id"] as? String) ?: (data["network_id"] as? String))
+                    ?.trim()?.uppercase()?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
+                val sourceNetId = (data["source_network_id"] as? String)
+                    ?.trim()?.uppercase()?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
+                val candidateId = ((data["candidate_device_id"] as? String) ?: (data["target_device_id"] as? String))
+                    ?.trim().orEmpty()
+                if (candidateId.isBlank()) {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.INVALID_PAYLOAD, "Missing candidate_device_id.", message.id)))
+                    return
+                }
+                val candidateName = (data["candidate_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: candidateId
+                val candidateSnowId = (data["candidate_snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+                val rawType = (data["proposal_type"] as? String)?.trim()?.lowercase()
+                val proposalType = when {
+                    rawType in listOf("form_network", "join_network", "invite_peers", "merge_network") -> rawType!!
+                    sourceNetId != null && targetNetId != null -> "merge_network"
+                    targetNetId != null -> "join_network"
+                    else -> "form_network"
+                }
+
+                // Authorization check against authoritative network memberships
+                if (proposalType != "form_network" && targetNetId != null) {
+                    val net = eng.getNetwork(targetNetId)
+                    if (net != null && callerId !in net.memberDeviceIds && callerId != candidateId && callerId != localDeviceId) {
+                        conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, "Caller '$callerId' is not authorized to propose membership for network '$targetNetId'.", message.id)))
+                        return
+                    }
+                } else if (proposalType == "form_network") {
+                    if (callerId != candidateId && callerId != localDeviceId) {
+                        conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, "Caller cannot create third-party form_network proposals.", message.id)))
+                        return
+                    }
+                }
+
+                val prop = eng.createOrReuseProposal(
+                    proposalType = proposalType,
+                    targetNetworkId = targetNetId,
+                    sourceNetworkId = sourceNetId,
+                    candidateDeviceId = candidateId,
+                    candidateName = candidateName,
+                    candidateSnowId = candidateSnowId,
+                    sponsorDeviceId = callerId,
+                    sponsorName = session.peerDeviceName ?: callerId
+                )
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createResponse(
+                            correlationId = message.id,
+                            payload = mapOf(
+                                "status" to "success",
+                                "action" to action,
+                                "data" to prop.toMap()
+                            )
+                        )
+                    )
+                )
+                broadcastProposalEvent("proposal_created", prop)
+                return
+            }
+
+            if (action == "network_proposal_vote" || action == "network_membership_vote") {
+                val eng = activeConsentEngine()
+                val voterId = session.peerDeviceId ?: run {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, "Missing caller device identity.", message.id)))
+                    return
+                }
+                val propId = (data["proposal_id"] as? String)?.trim().orEmpty()
+                val rawDecision = (data["decision"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: when (val approveVal = data["approve"]) {
+                        is Boolean -> if (approveVal) "approve" else "reject"
+                        else -> ""
+                    }
+                if (propId.isBlank() || rawDecision.isBlank()) {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.INVALID_PAYLOAD, "Requires proposal_id and decision ('approve'|'reject').", message.id)))
+                    return
+                }
+                val outcome = eng.castVote(
+                    proposalId = propId,
+                    voterDeviceId = voterId,
+                    decisionRaw = rawDecision,
+                    onlineDeviceIds = getLiveOnlineDeviceIds()
+                )
+                if (!outcome.success || outcome.proposal == null) {
+                    conn.send(
+                        JsonSerialization.toJson(
+                            SnowMessage.createError(
+                                code = outcome.errorCode ?: ErrorCode.INVALID_PAYLOAD,
+                                message = outcome.errorMessage ?: "Vote rejected.",
+                                correlationId = message.id
+                            )
+                        )
+                    )
+                    return
+                }
+                val updated = outcome.proposal
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createResponse(
+                            correlationId = message.id,
+                            payload = mapOf(
+                                "status" to "success",
+                                "action" to action,
+                                "data" to updated.toMap()
+                            )
+                        )
+                    )
+                )
+                broadcastProposalEvent(outcome.eventName, updated)
+                return
+            }
+
+            if (action == "transport_mode_sync") {
+                val callerId = session.peerDeviceId ?: ""
+                val reqTargetId = (data["target_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: callerId
+                val rawMode = (data["mode"] as? String)?.trim()?.lowercase() ?: "auto"
+                val normMode = when (rawMode) {
+                    "remote", "remote_relay", "remote_only" -> "remote"
+                    "wifi", "wifi_lan" -> "wifi"
+                    "usb", "usb_adb" -> "usb"
+                    "hotspot", "local_only" -> "hotspot"
+                    else -> "auto"
+                }
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createResponse(
+                            correlationId = message.id,
+                            payload = mapOf(
+                                "status" to "success",
+                                "action" to "transport_mode_sync",
+                                "data" to mapOf(
+                                    "mode" to normMode,
+                                    "device_id" to localDeviceId,
+                                    "target_device_id" to callerId
+                                )
+                            )
+                        )
+                    )
+                )
+                try {
+                    onTransportModeSync?.invoke(callerId, reqTargetId, normMode, data)
+                } catch (_: Exception) {}
+                if (normMode == "remote" && callerId.isNotBlank()) {
+                    try {
+                        conn.close(1000, "Bilateral switch to E2E Relay")
+                    } catch (_: Throwable) {}
+                }
                 return
             }
 

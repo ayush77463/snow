@@ -150,6 +150,8 @@ fun SettingsScreen(
     onToggleAndroidRemoteMcp: (Boolean) -> Unit = {},
     androidMcpConnected: Boolean = false,
     androidMcpError: String? = null,
+    androidMcpHubConnected: Boolean = androidMcpConnected,
+    androidMcpHealthy: Boolean = androidMcpConnected,
     authorizedOAuthClients: List<org.snow.mcp.AuthorizedOAuthClientSummary> = emptyList(),
     onRevokeOAuthClient: (String) -> Unit = {},
     pairedPeersCount: Int = 0,
@@ -287,11 +289,13 @@ fun SettingsScreen(
                 remoteAiLinkUrl.orEmpty()
             }
             val cleanMcpError = androidMcpError?.trim()?.takeIf { it.isNotBlank() }
-            val isConnecting = androidRemoteMcpEnabled && !androidMcpConnected && cleanMcpError == null
-            val mcpStatusHint = if (androidRemoteMcpEnabled && !androidMcpConnected) {
+            val mcpFullyHealthy = androidMcpConnected && androidMcpHealthy
+            val isConnecting = androidRemoteMcpEnabled && !mcpFullyHealthy && cleanMcpError == null
+            val mcpStatusHint = if (androidRemoteMcpEnabled && !mcpFullyHealthy) {
                 val lowerErr = cleanMcpError?.lowercase().orEmpty()
                 when {
-                    lowerErr.isEmpty() -> "Connecting to Render Hub..."
+                    androidMcpHubConnected && !androidMcpHealthy -> "Hub connected — verifying MCP OAuth discovery."
+                    lowerErr.isEmpty() -> "Connecting to Render Hub (allow up to 45s on cold start)..."
                     "timed out" in lowerErr || "timeout" in lowerErr -> "Hub waking up — retrying connection automatically."
                     "corrupt" in lowerErr || "cryptographic identity" in lowerErr -> "Device identity requires recovery."
                     "rejected" in lowerErr || "unauthorized" in lowerErr || "401" in lowerErr || "403" in lowerErr ->
@@ -322,13 +326,14 @@ fun SettingsScreen(
                             )
                             val statusBadgeType = when {
                                 !androidRemoteMcpEnabled -> SnowBadgeType.STANDBY
-                                androidMcpConnected -> SnowBadgeType.CONNECTED
-                                isConnecting -> SnowBadgeType.PROCESSING
+                                mcpFullyHealthy -> SnowBadgeType.CONNECTED
+                                androidMcpHubConnected || isConnecting -> SnowBadgeType.PROCESSING
                                 else -> SnowBadgeType.ERROR
                             }
                             val statusLabel = when {
                                 !androidRemoteMcpEnabled -> "OFF"
-                                androidMcpConnected -> "ACTIVE"
+                                mcpFullyHealthy -> "ACTIVE"
+                                androidMcpHubConnected -> "CONNECTING"
                                 isConnecting -> "CONNECTING"
                                 else -> "OFFLINE"
                             }
@@ -598,7 +603,7 @@ fun SettingsScreen(
                                 color = colors.textPrimary
                             )
                             Text(
-                                text = updateStatusText.ifBlank { "v7.1.0 • Up to date" },
+                                text = updateStatusText.ifBlank { "v7.1.1 • Up to date" },
                                 style = SnowTypography.bodySmall,
                                 color = colors.textSecondary
                             )

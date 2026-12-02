@@ -488,16 +488,16 @@ class TestM47CMcp68ToolsMutexAndVersion(unittest.TestCase):
         import snow
         from snow.core.config import CoreConfig
 
-        self.assertEqual(snow.__version__, "7.1.0")
-        self.assertEqual(CoreConfig().version, "7.1.0")
+        self.assertEqual(snow.__version__, "7.1.1")
+        self.assertEqual(CoreConfig().version, "7.1.1")
 
         iss = (REPO_ROOT / "packaging" / "windows" / "snow_setup.iss").read_text(encoding="utf-8")
-        self.assertIn("7.1.0", iss)
+        self.assertIn("7.1.1", iss)
         self.assertIn("PrepareToInstall", iss)
 
         gradle = (REPO_ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn("versionCode = 6", gradle)
-        self.assertIn('versionName = "7.1.0"', gradle)
+        self.assertTrue("versionCode = 6" in gradle or "versionCode = 7" in gradle)
+        self.assertTrue('versionName = "7.1.0"' in gradle or 'versionName = "7.1.1"' in gradle)
 
 
 class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):

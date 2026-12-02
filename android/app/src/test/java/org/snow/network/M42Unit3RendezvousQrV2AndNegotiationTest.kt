@@ -466,7 +466,7 @@ class M42Unit3RendezvousQrV2AndNegotiationTest {
 
         val dispatcher = AndroidCapabilityDispatcher(context, transferClientProvider = { null })
 
-        // Case 1: Standalone client + Standalone Host -> FORMED canonical SNW-NET-XXXXXXXX
+        // Case 1: Standalone client + Standalone Host -> CONSENT_PENDING until BOTH approve form_network proposal!
         val host1Id = "host-net-1-${UUID.randomUUID().toString().take(6)}"
         val host1Port = freeTcpPort()
         val host1Mgr = AndroidPeerHostManager(InMemoryPeerHostCertStorage())
@@ -474,10 +474,23 @@ class M42Unit3RendezvousQrV2AndNegotiationTest {
         assertTrue(host1Mgr.enableHostMode(host1Port, InMemoryTokenStorage(), dispatcher, host1Id, parentScope = scope, mediaPort = freeTcpPort(), networkId = null))
         val pin1 = host1Mgr.generatePairingPin()
         val (client1, res1) = connectClientToHost(host1Port, host1Id, host1Mgr.hostState.value.certFingerprint, pin1)
-        assertEquals("FORMED", res1.networkAction)
-        assertEquals("member", res1.relationship)
-        val formedNet = res1.peerNetworkId!!
+        assertEquals("CONSENT_PENDING", res1.networkAction)
+        assertEquals("direct_peer", res1.relationship)
+        assertNull(repo.adoptedNetworkId.value)
+        val prop1Id = host1Mgr.listPendingConsentProposals().first()["proposal_id"] as String
+        // Client votes approve over WSS; still pending until host also approves
+        val vote1Latch = CountDownLatch(1)
+        client1.sendRequest("network_proposal_vote", mapOf("proposal_id" to prop1Id, "decision" to "approve")) { resp ->
+            assertTrue(resp.isSuccess)
+            vote1Latch.countDown()
+        }
+        assertTrue(vote1Latch.await(4, TimeUnit.SECONDS))
+        val hostVoteRes = host1Mgr.voteLocalProposal(prop1Id, true)
+        assertTrue(hostVoteRes.success)
+        assertEquals("APPROVED_FULL", hostVoteRes.proposal?.status)
+        val formedNet = hostVoteRes.proposal?.resultingNetworkId!!
         assertTrue(AndroidPeerHostManager.isValidCanonicalNetworkId(formedNet))
+        repo.applyHostNegotiatedNetworkId(formedNet)
         assertEquals(formedNet, repo.adoptedNetworkId.value)
         assertEquals(formedNet, host1Mgr.hostState.value.networkId)
         repo.recordSuccessfulConnection("127.0.0.1", host1Port, res1.sessionId, res1.trustTier, peerDeviceId = host1Id, peerNetworkId = formedNet, peerRelationship = "member")

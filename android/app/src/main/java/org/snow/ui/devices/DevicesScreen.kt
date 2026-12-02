@@ -123,6 +123,7 @@ fun DevicesScreen(
     networks: List<org.snow.ui.SnowNetworkSummary> = emptyList(),
     onUpdateNetworkPolicy: (networkId: String, policy: String) -> Unit = { _, _ -> },
     onProposeNetworkMember: (networkId: String, deviceId: String) -> Unit = { _, _ -> },
+    isRelayConfigured: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSnowColors.current
@@ -190,21 +191,9 @@ fun DevicesScreen(
                                         color = colors.accentCyan
                                     )
                                     Text(
-                                        text = "${net.memberDeviceIds.size} peer(s) • Policy: ${if (net.approvalPolicy == "owner_only") "Owner Only" else "All Members Vote"}",
+                                        text = "${net.memberDeviceIds.size} member(s) • Overlapping-Member Consent",
                                         style = SnowTypography.bodySmall,
                                         color = colors.textSecondary
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    TrustTierPill(
-                                        label = "All Vote",
-                                        selected = net.approvalPolicy != "owner_only",
-                                        onClick = { onUpdateNetworkPolicy(net.networkId, "all_members") }
-                                    )
-                                    TrustTierPill(
-                                        label = "Owner",
-                                        selected = net.approvalPolicy == "owner_only",
-                                        onClick = { onUpdateNetworkPolicy(net.networkId, "owner_only") }
                                     )
                                 }
                             }
@@ -324,6 +313,7 @@ fun DevicesScreen(
                     isActive = isActive,
                     isBusy = isConnectionBusy,
                     transportSnapshot = snap,
+                    isRelayConfigured = isRelayConfigured,
                     onConnect = { onConnectDevice(dev) },
                     onDisconnect = onDisconnectDevice,
                     onUnpair = { onUnpairDevice(dev) },
@@ -376,6 +366,7 @@ private fun DeviceListItem(
     isActive: Boolean,
     isBusy: Boolean = false,
     transportSnapshot: org.snow.network.DeviceTransportSnapshot? = null,
+    isRelayConfigured: Boolean = true,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onUnpair: () -> Unit,
@@ -385,6 +376,7 @@ private fun DeviceListItem(
     val colors = LocalSnowColors.current
     val isPhone = device.isPhone
     val transportLabel = transportSnapshot?.activeBadge ?: when {
+        device.connectionMode in setOf("remote", "remote_relay", "remote_only") -> "Remote • Uses Data"
         isPhone -> "Direct Peer"
         else -> when (
             org.snow.network.TransportClassifier.classifyRoute(
@@ -501,14 +493,22 @@ private fun DeviceListItem(
                 }
 
                 // Transport Route Controls: Auto (Best) vs Verified Manual Single-Route Overrides
-                val currentModeWire = transportSnapshot?.mode?.wireName ?: device.connectionMode.ifBlank { "auto" }
+                // Transport Route Controls: strictly 5 canonical modes (Auto, USB, Wi-Fi, Hotspot, Remote)
+                val rawModeWire = (transportSnapshot?.mode?.wireName ?: device.connectionMode.ifBlank { "auto" }).trim().lowercase()
+                val canonicalSelectedWire = when (rawModeWire) {
+                    "wifi_lan", "wifi" -> "wifi"
+                    "remote_relay", "remote_only", "remote" -> "remote"
+                    "usb", "usb_adb" -> "usb"
+                    "hotspot", "local_only" -> "hotspot"
+                    else -> "auto"
+                }
                 val routeMap = transportSnapshot?.routes?.associateBy { it.route } ?: emptyMap()
                 val routeChoices = listOf(
                     Triple("auto", "Auto", true),
                     Triple("usb", "USB", routeMap[org.snow.network.TransportRoute.USB]?.verified == true || (isActive && device.host == "127.0.0.1")),
+                    Triple("wifi", "Wi-Fi", routeMap[org.snow.network.TransportRoute.WIFI_LAN]?.verified == true || (isActive && !org.snow.network.TransportClassifier.isHotspotHostOrHint(device.host) && device.host != "127.0.0.1" && !device.host.contains("relay"))),
                     Triple("hotspot", "Hotspot", routeMap[org.snow.network.TransportRoute.HOTSPOT]?.verified == true || (isActive && org.snow.network.TransportClassifier.isHotspotHostOrHint(device.host))),
-                    Triple("wifi_lan", "Wi-Fi", routeMap[org.snow.network.TransportRoute.WIFI_LAN]?.verified == true || (isActive && !org.snow.network.TransportClassifier.isHotspotHostOrHint(device.host) && device.host != "127.0.0.1" && !device.host.contains("relay"))),
-                    Triple("remote_relay", "Remote", routeMap[org.snow.network.TransportRoute.REMOTE_RELAY]?.verified == true || device.connectionMode == "remote_only" || device.connectionMode == "remote_relay")
+                    Triple("remote", "Remote", isRelayConfigured || routeMap[org.snow.network.TransportRoute.REMOTE_RELAY]?.verified == true || canonicalSelectedWire == "remote")
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
@@ -516,12 +516,12 @@ private fun DeviceListItem(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    routeChoices.forEach { (key, label, isVerified) ->
+                    routeChoices.forEach { (key, label, isAvailable) ->
                         val isSwitching = transportSnapshot?.switching == true
                         TrustTierPill(
-                            label = if (isSwitching && currentModeWire == key) "..." else label,
-                            selected = currentModeWire.equals(key, ignoreCase = true),
-                            enabled = (key == "auto" || isVerified) && !isSwitching,
+                            label = if (isSwitching && canonicalSelectedWire == key) "..." else label,
+                            selected = canonicalSelectedWire == key,
+                            enabled = (key == "auto" || isAvailable) && !isSwitching,
                             onClick = { onSelectTransport(key) }
                         )
                     }
