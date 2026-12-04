@@ -265,6 +265,7 @@ class M46MeshRelayAndTransferTest {
                     "snow_id" to "SNW-PEER-2222",
                     "pin" to pin,
                     "transfer_port" to 8769,
+                    "pairing_mode" to "join_network",
                     "client_network_id" to "SNW-NET-AABB1122"
                 )
             ) { msg ->

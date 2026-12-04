@@ -73,7 +73,8 @@ data class PeerAuthEvent(
     val networkId: String? = null,
     val authToken: String? = null,
     val isNewPairing: Boolean = false,
-    val peerCertFingerprint: String? = null
+    val peerCertFingerprint: String? = null,
+    val relationship: String? = null
 )
 
 /**
@@ -150,6 +151,12 @@ class AndroidPeerHostServer(
     @Volatile
     var onTransportModeSync: ((fromDeviceId: String, targetDeviceId: String, mode: String, data: Map<String, Any?>) -> Unit)? = null
 
+    @Volatile
+    var controlActionHandler: ((sourceDeviceId: String, action: String, data: Map<String, Any?>?, sessionAuthenticated: Boolean, callerNetworkId: String?) -> Pair<Map<String, Any?>?, SnowError?>?)? = null
+
+    @Volatile
+    var federationManager: FederationBridgeManager? = null
+
     private val isRunning = AtomicBoolean(false)
     private var wsServer: WebSocketServer? = null
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -203,6 +210,25 @@ class AndroidPeerHostServer(
         } catch (_: Exception) {}
     }
 
+    fun broadcastControlActionToPeers(
+        targetDeviceIds: Collection<String>?,
+        action: String,
+        data: Map<String, Any?>
+    ) {
+        val allowed = targetDeviceIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+        val msgJson = JsonSerialization.toJson(SnowMessage.createRequest(action = action, data = data))
+        wsServer?.connections?.forEach { ws ->
+            if (!ws.isOpen) return@forEach
+            val sess = ws.getAttachment<PeerSession>() ?: return@forEach
+            val pid = sess.peerDeviceId?.trim() ?: return@forEach
+            if (sess.isAuthenticated && (allowed == null || pid in allowed)) {
+                try {
+                    ws.send(msgJson)
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
     fun disconnectPeerSession(peerDeviceId: String, reason: String = "Switched to E2E Relay") {
         val clean = peerDeviceId.trim()
         if (clean.isEmpty()) return
@@ -241,9 +267,15 @@ class AndroidPeerHostServer(
 
         return try {
             val startLatch = CountDownLatch(1)
+            val didStart = AtomicBoolean(false)
+            val startError = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
             val address = InetSocketAddress(requestedPort)
             val server = object : WebSocketServer(address) {
                 override fun onStart() {
+                    if (port > 0) {
+                        boundPort = port
+                    }
+                    didStart.set(true)
                     startLatch.countDown()
                     SafeLog.i(TAG, "WebSocket peer host listening on port $boundPort")
                 }
@@ -283,6 +315,10 @@ class AndroidPeerHostServer(
 
                 override fun onError(conn: WebSocket?, ex: Exception?) {
                     SafeLog.w(TAG, "WebSocket peer host error: ${ex?.message}")
+                    if (conn == null && !didStart.get()) {
+                        startError.compareAndSet(null, ex ?: RuntimeException("WebSocket server bind failed"))
+                        startLatch.countDown()
+                    }
                 }
             }
 
@@ -294,13 +330,25 @@ class AndroidPeerHostServer(
 
             server.start()
 
-            // Wait until onStart() has fired and server socket is bound
-            val started = startLatch.await(2000, TimeUnit.MILLISECONDS)
-            if (!started) {
-                SafeLog.w(TAG, "AndroidPeerHostServer startLatch timed out waiting for onStart on port $requestedPort")
+            // Wait until onStart() has fired and server socket is bound (or failed via onError)
+            val latched = startLatch.await(4000, TimeUnit.MILLISECONDS)
+            val err = startError.get()
+            if (!latched || err != null || !didStart.get()) {
+                SafeLog.e(
+                    TAG,
+                    "AndroidPeerHostServer failed binding on port $requestedPort: ${err?.message ?: "startup timeout"}",
+                    err
+                )
+                try {
+                    server.stop()
+                } catch (_: Exception) {
+                }
+                return false
             }
 
-            boundPort = if (server.port > 0) server.port else requestedPort
+            if (server.port > 0) {
+                boundPort = server.port
+            }
             wsServer = server
             isRunning.set(true)
             SafeLog.i(TAG, "AndroidPeerHostServer started on port $boundPort")
@@ -511,7 +559,7 @@ class AndroidPeerHostServer(
         val rawClientNet = (data["client_network_id"] as? String)?.trim()?.uppercase()
         val clientNetId = rawClientNet?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
         val decision = (data["network_decision"] as? String)?.trim()?.lowercase()
-        val pairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase() ?: "join_network"
+        val pairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "pair_only"
         // Never honor client-supplied host_owner_approved or trust_tier in incoming pair_request.
         val assignedTier = "peer"
 
@@ -668,7 +716,11 @@ class AndroidPeerHostServer(
             respPayload["proposal"] = createdProposal.toMap()
         }
 
-        val resolvedNetId = respNetworkId ?: pairedNetId ?: effectiveHostNetworkId ?: hostNetId
+        val resolvedNetId = if (relationship == "direct_peer") {
+            null
+        } else {
+            respNetworkId ?: pairedNetId ?: effectiveHostNetworkId ?: hostNetId
+        }
         val result = PairExecutionResult(
             responsePayload = respPayload,
             peerId = peerId,
@@ -698,7 +750,8 @@ class AndroidPeerHostServer(
                     networkId = resolvedNetId,
                     authToken = newToken,
                     isNewPairing = true,
-                    peerCertFingerprint = peerCertFp
+                    peerCertFingerprint = peerCertFp,
+                    relationship = relationship
                 )
             )
         } catch (e: Exception) {
@@ -1015,6 +1068,79 @@ class AndroidPeerHostServer(
                 )
             )
             conn.send(JsonSerialization.toJson(resp))
+        } else if (action == "network_join_request" || action == "federation_bridge_handshake") {
+            val callerId = session.peerDeviceId?.takeIf { it.isNotBlank() }
+                ?: (data["device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                ?: (data["head_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                ?: ""
+            val handler = controlActionHandler
+            if (handler == null) {
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createError(
+                            code = ErrorCode.INTERNAL_ERROR,
+                            message = "Control action '$action' is unavailable on standalone host.",
+                            correlationId = message.id
+                        )
+                    )
+                )
+                return
+            }
+            val (resPayload, err) = handler.invoke(
+                callerId,
+                action,
+                data,
+                session.isAuthenticated,
+                session.networkId
+            ) ?: (null to SnowError(ErrorCode.INTERNAL_ERROR, "Action '$action' unhandled."))
+            if (err != null || resPayload == null) {
+                conn.send(
+                    JsonSerialization.toJson(
+                        SnowMessage.createError(
+                            code = err?.code ?: ErrorCode.UNAUTHORIZED,
+                            message = err?.message ?: "Request '$action' rejected.",
+                            correlationId = message.id
+                        )
+                    )
+                )
+                return
+            }
+            if (action == "network_join_request" && resPayload["status"] == "JOINED") {
+                val joinedDevId = callerId.ifBlank { (data["device_id"] as? String)?.trim().orEmpty() }
+                val issuedTok = (resPayload["auth_token"] as? String)?.trim()
+                val joinedNetId = (resPayload["network_id"] as? String)?.trim()?.uppercase()
+                if (joinedDevId.isNotBlank() && !issuedTok.isNullOrBlank()) {
+                    tokenStorage.saveTokenForDevice(joinedDevId, issuedTok)
+                    secondaryTokenStorage?.saveTokenForDevice(joinedDevId, issuedTok)
+                    session.isAuthenticated = true
+                    session.peerDeviceId = joinedDevId
+                    session.peerDeviceName = (data["device_name"] as? String)?.trim()?.ifBlank { joinedDevId } ?: joinedDevId
+                    session.peerDeviceType = resolveIncomingPeerDeviceType(data)
+                    session.peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()
+                    session.networkId = joinedNetId
+                    val remoteHost = runCatching { conn.remoteSocketAddress?.address?.hostAddress }.getOrNull()?.takeIf { it.isNotBlank() }
+                    session.peerHost = remoteHost
+                    try {
+                        onPeerAuthenticated?.invoke(
+                            PeerAuthEvent(
+                                peerDeviceId = joinedDevId,
+                                peerDeviceName = session.peerDeviceName ?: joinedDevId,
+                                peerDeviceType = session.peerDeviceType ?: "android",
+                                peerSnowId = session.peerSnowId,
+                                peerHost = remoteHost,
+                                transferPort = (data["transfer_port"] as? Number)?.toInt() ?: defaultMediaPort,
+                                peerPort = (data["host_port"] as? Number)?.toInt() ?: requestedPort,
+                                networkId = joinedNetId,
+                                authToken = issuedTok,
+                                isNewPairing = true,
+                                peerCertFingerprint = normalizePeerFingerprint(data["cert_fingerprint"]),
+                                relationship = "member"
+                            )
+                        )
+                    } catch (_: Exception) {}
+                }
+            }
+            conn.send(JsonSerialization.toJson(SnowMessage.createResponse(correlationId = message.id, payload = resPayload)))
         } else if (action == "ping") {
             val resp = SnowMessage.createResponse(
                 correlationId = message.id,
@@ -1042,6 +1168,68 @@ class AndroidPeerHostServer(
                     correlationId = message.id
                 )
                 conn.send(JsonSerialization.toJson(err))
+                return
+            }
+
+            if (action in setOf(
+                    "network_roster_sync",
+                    "network_head_transfer",
+                    "network_member_remove",
+                    "network_join_decision",
+                    "federation_tier_update",
+                    "federation_grant_update",
+                    "federation_revoke",
+                    "federation_kill_switch"
+                )
+            ) {
+                val callerId = session.peerDeviceId ?: ""
+                val handler = controlActionHandler
+                val handled = handler?.invoke(callerId, action, data, true, session.networkId)
+                    ?: run {
+                        val principal = (data["principal"] as? String) ?: (data["execution_principal"] as? String)
+                        if (NetworkConsentEngine.isAiMcpPrincipal(principal)) {
+                            null to SnowError(ErrorCode.UNAUTHORIZED, "${NetworkConsentEngine.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from network or federation mutations.")
+                        } else {
+                            val eng = activeConsentEngine()
+                            when (action) {
+                                "network_roster_sync" -> {
+                                    val res = eng.applyRosterSync(callerId.ifBlank { null }, data)
+                                    if (res.success) {
+                                        mapOf("status" to "success", "action" to action, "data" to (res.network?.toMap() ?: mapOf("network_id" to res.networkId, "dissolved" to res.dissolved))) to null
+                                    } else {
+                                        null to SnowError(ErrorCode.UNAUTHORIZED, res.errorMessage ?: "Roster sync rejected.")
+                                    }
+                                }
+                                "network_head_transfer" -> {
+                                    val netId = (data["network_id"] as? String)?.trim().orEmpty()
+                                    val tgtId = ((data["target_device_id"] as? String) ?: (data["new_head_device_id"] as? String)).orEmpty()
+                                    val res = eng.transferHead(netId, callerId, tgtId)
+                                    if (res.success && res.network != null) {
+                                        mapOf("status" to "success", "action" to action, "data" to res.network.toMap()) to null
+                                    } else {
+                                        null to SnowError(ErrorCode.UNAUTHORIZED, res.errorMessage ?: "Head transfer rejected.")
+                                    }
+                                }
+                                "network_member_remove" -> {
+                                    val netId = (data["network_id"] as? String)?.trim().orEmpty()
+                                    val tgtId = ((data["member_id"] as? String) ?: (data["target_device_id"] as? String) ?: callerId).trim()
+                                    val res = eng.removeOrLeaveMember(netId, callerId, tgtId)
+                                    if (res.success) {
+                                        mapOf("status" to "success", "action" to action, "data" to (res.network?.toMap() ?: mapOf("network_id" to res.networkId, "dissolved" to true))) to null
+                                    } else {
+                                        null to SnowError(ErrorCode.UNAUTHORIZED, res.errorMessage ?: "Member remove rejected.")
+                                    }
+                                }
+                                else -> mapOf("status" to "success", "action" to action) to null
+                            }
+                        }
+                    }
+                val (resMap, err) = handled
+                if (err != null || resMap == null) {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createError(err?.code ?: ErrorCode.UNAUTHORIZED, err?.message ?: "Control action '$action' rejected.", message.id)))
+                } else {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createResponse(correlationId = message.id, payload = resMap)))
+                }
                 return
             }
 
@@ -1352,6 +1540,28 @@ class AndroidPeerHostServer(
                 if (!peerProfile.isNullOrBlank() && !isActionAllowedUnderTier(peerProfile, action)) {
                     conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, "PERMISSION_DENIED: Action '$action' blocked by profile '$peerProfile'.", message.id)))
                     return@launch
+                }
+                val fedMgr = federationManager
+                if (fedMgr != null && callerId != null) {
+                    val isLocalNetMember = activeConsentEngine().listNetworksForDevice(localDeviceId).any { callerId in it.memberDeviceIds }
+                    if (!isLocalNetMember) {
+                        val fedGrant = fedMgr.findActiveGrantForCaller(callerId, session.networkId)
+                        if (fedGrant != null) {
+                            val (allowed, denyMsg) = FederationBridgePolicy.evaluateFederatedRequest(
+                                deviceProfile = peerProfile ?: dispatcher.activePermissionProfile,
+                                grantTier = fedGrant.tier,
+                                action = action,
+                                transitHops = (data["transit_hops"] as? Number)?.toInt() ?: 0,
+                                viaNetworkId = data["via_network_id"] as? String,
+                                sourceNetworkId = (data["source_network_id"] as? String) ?: fedGrant.peerNetworkId,
+                                targetNetworkId = (data["target_network_id"] as? String) ?: fedGrant.localNetworkId
+                            )
+                            if (!allowed) {
+                                conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, denyMsg ?: "PERMISSION_DENIED over federation.", message.id)))
+                                return@launch
+                            }
+                        }
+                    }
                 }
                 SafeLog.i(TAG, "Dispatching capability: action=$action peer=${session.peerDeviceId}")
 

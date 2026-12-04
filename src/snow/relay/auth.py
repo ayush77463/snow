@@ -149,12 +149,34 @@ def normalize_peer_snow_ids(
     return sorted(seen)
 
 
+def normalize_federated_network_ids(
+    federated_network_ids: Optional[Sequence[str]] = None,
+    exclude_network_ids: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Normalize, validate, deduplicate, and sort authorized federated SNW-NET-XXXXXXXX IDs."""
+    normalized = normalize_network_ids(federated_network_ids)
+    if exclude_network_ids:
+        excluded = set(normalize_network_ids(exclude_network_ids))
+        return [nid for nid in normalized if nid not in excluded]
+    return normalized
+
+
 def pair_group_id_for_snow_ids(snow_id_a: str, snow_id_b: str) -> str:
     """Compute canonical symmetric pairwise relay group ID for two verified SNOW IDs."""
     a = str(snow_id_a or "").strip().upper()
     b = str(snow_id_b or "").strip().upper()
     lo, hi = (a, b) if a <= b else (b, a)
     return f"pair_{lo}_{hi}"
+
+
+def federated_bridge_group_id(net_a: str, net_b: str) -> str:
+    """Compute canonical symmetric cross-network bridge relay group ID for two distinct SNW-NET-XXXXXXXX IDs."""
+    a = str(net_a or "").strip().upper()
+    b = str(net_b or "").strip().upper()
+    if not is_valid_network_id(a) or not is_valid_network_id(b) or a == b:
+        raise ValueError("Two distinct valid SNW-NET-XXXXXXXX network IDs are required for federated_bridge_group_id.")
+    lo, hi = (a, b) if a <= b else (b, a)
+    return f"fed_{lo}_{hi}"
 
 
 def canonical_device_hub_challenge_message(
@@ -169,6 +191,7 @@ def canonical_device_hub_challenge_message(
     audience: str = "render-hub-tunnel",
     network_ids: Optional[Sequence[str]] = None,
     peer_snow_ids: Optional[Sequence[str]] = None,
+    federated_network_ids: Optional[Sequence[str]] = None,
 ) -> bytes:
     """Canonical domain-separated challenge payload signed by a device's permanent Ed25519 key."""
     canonical_pub = encode_ed25519_pubkey(decode_ed25519_pubkey(public_key_b64))
@@ -176,6 +199,7 @@ def canonical_device_hub_challenge_message(
     clean_net_id = str(network_id or "").strip().upper()
     normalized_nets = normalize_network_ids(network_ids, primary_network_id=clean_net_id)
     normalized_peers = normalize_peer_snow_ids(peer_snow_ids, self_snow_id=clean_snow_id)
+    normalized_fed = normalize_network_ids(federated_network_ids)
     fields = [
         "snow-device-hub-v1",
         str(challenge_id or "").strip(),
@@ -190,7 +214,11 @@ def canonical_device_hub_challenge_message(
     include_nets = len(normalized_nets) > 1 or (
         len(normalized_nets) == 1 and normalized_nets[0] != clean_net_id and network_ids is not None
     )
-    if include_nets or normalized_peers:
+    if normalized_fed:
+        fields.append(",".join(normalized_nets))
+        fields.append(",".join(normalized_peers))
+        fields.append("fed=" + ",".join(normalized_fed))
+    elif include_nets or normalized_peers:
         fields.append(",".join(normalized_nets))
         if normalized_peers:
             fields.append(",".join(normalized_peers))

@@ -305,7 +305,8 @@ class Milestone3BSection1IdentityTrustTest {
                 data = mapOf(
                     "device_id" to "peer-phone-a",
                     "handshake_token" to handshakeTok,
-                    "network_id" to "SNW-NET-11223344"
+                    "network_id" to "SNW-NET-11223344",
+                    "pairing_mode" to "join_network"
                 )
             )
         )

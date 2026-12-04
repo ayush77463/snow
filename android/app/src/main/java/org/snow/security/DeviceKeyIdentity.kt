@@ -66,7 +66,8 @@ class DeviceKeyIdentity private constructor(
         networkId: String = "",
         audience: String = "render-hub-tunnel",
         networkIds: List<String>? = null,
-        peerSnowIds: List<String>? = null
+        peerSnowIds: List<String>? = null,
+        federatedNetworkIds: List<String>? = null
     ): String {
         val canonicalMsg = canonicalDeviceHubChallengeMessage(
             challengeId = challengeId,
@@ -78,7 +79,8 @@ class DeviceKeyIdentity private constructor(
             networkId = networkId,
             audience = audience,
             networkIds = networkIds,
-            peerSnowIds = peerSnowIds
+            peerSnowIds = peerSnowIds,
+            federatedNetworkIds = federatedNetworkIds
         )
         return signMessage(canonicalMsg)
     }
@@ -203,13 +205,15 @@ class DeviceKeyIdentity private constructor(
             networkId: String = "",
             audience: String = "render-hub-tunnel",
             networkIds: List<String>? = null,
-            peerSnowIds: List<String>? = null
+            peerSnowIds: List<String>? = null,
+            federatedNetworkIds: List<String>? = null
         ): ByteArray {
             val canonicalPub = encodeEd25519Pubkey(decodeEd25519Pubkey(publicKeyB64))
             val cleanSnow = snowId.trim().uppercase(Locale.ROOT)
             val cleanNet = networkId.trim().uppercase(Locale.ROOT)
             val normalizedNets = normalizeNetworkIds(networkIds, primaryNetworkId = cleanNet)
             val normalizedPeers = normalizePeerSnowIds(peerSnowIds, selfSnowId = cleanSnow)
+            val normalizedFed = normalizeNetworkIds(federatedNetworkIds, primaryNetworkId = "")
             val fields = mutableListOf(
                 "snow-device-hub-v1",
                 challengeId.trim(),
@@ -221,12 +225,18 @@ class DeviceKeyIdentity private constructor(
                 cleanNet,
                 audience.trim().ifBlank { "render-hub-tunnel" }
             )
-            val includeNets = normalizedNets.size > 1 ||
-                (normalizedNets.size == 1 && normalizedNets[0] != cleanNet && networkIds != null)
-            if (includeNets || normalizedPeers.isNotEmpty()) {
+            if (normalizedFed.isNotEmpty()) {
                 fields.add(normalizedNets.joinToString(","))
-                if (normalizedPeers.isNotEmpty()) {
-                    fields.add(normalizedPeers.joinToString(","))
+                fields.add(normalizedPeers.joinToString(","))
+                fields.add("fed=${normalizedFed.joinToString(",")}")
+            } else {
+                val includeNets = normalizedNets.size > 1 ||
+                    (normalizedNets.size == 1 && normalizedNets[0] != cleanNet && networkIds != null)
+                if (includeNets || normalizedPeers.isNotEmpty()) {
+                    fields.add(normalizedNets.joinToString(","))
+                    if (normalizedPeers.isNotEmpty()) {
+                        fields.add(normalizedPeers.joinToString(","))
+                    }
                 }
             }
             for (f in fields) {

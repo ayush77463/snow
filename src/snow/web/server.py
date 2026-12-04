@@ -1608,7 +1608,7 @@ class SnowWebServer:
         merge_tx_id = (body.get("merge_tx_id") or "").strip() or None
         client_merge_approved = bool(body.get("client_merge_approved", False))
         surviving_network_id = (body.get("surviving_network_id") or "").strip().upper() or None
-        pairing_mode = (body.get("pairing_mode") or "").strip().lower() or None
+        pairing_mode = (body.get("pairing_mode") or "").strip().lower() or "pair_only"
 
         if step == "resolve":
             from snow.relay.auth import is_valid_network_id, is_valid_snow_id
@@ -1905,7 +1905,7 @@ class SnowWebServer:
         merge_tx_id = (body.get("merge_tx_id") or "").strip() or None
         client_merge_approved = bool(body.get("client_merge_approved", False))
         surviving_network_id = (body.get("surviving_network_id") or "").strip().upper() or None
-        pairing_mode = (body.get("pairing_mode") or "").strip().lower() or None
+        pairing_mode = (body.get("pairing_mode") or "").strip().lower() or "pair_only"
 
         if not candidate_hosts and not (target_snow_id and (pin or handshake_token)):
             return web.json_response(
@@ -1942,15 +1942,14 @@ class SnowWebServer:
                 "pin": pin,
                 "expected_fingerprint": expected_fp,
                 "handshake_token": handshake_token,
-                "network_id": target_net_id,
+                "network_id": None if pairing_mode == "pair_only" else target_net_id,
                 "client_network_id": client_network_id,
                 "network_decision": network_decision,
                 "merge_tx_id": merge_tx_id,
                 "client_merge_approved": client_merge_approved,
                 "surviving_network_id": surviving_network_id,
+                "pairing_mode": pairing_mode,
             }
-            if pairing_mode:
-                connect_kw["pairing_mode"] = pairing_mode
             last_res = await self.bridge.mesh_connect_peer(**connect_kw)
 
         if (
@@ -1969,7 +1968,7 @@ class SnowWebServer:
                 pin=pin,
                 expected_fingerprint=expected_fp,
                 handshake_token=handshake_token,
-                network_id=target_net_id,
+                network_id=None if pairing_mode == "pair_only" else target_net_id,
                 client_network_id=client_network_id,
                 network_decision=network_decision,
                 merge_tx_id=merge_tx_id,
@@ -1995,7 +1994,7 @@ class SnowWebServer:
             return web.json_response({
                 **last_res,
                 "snow_id": validated.get("snow_id"),
-                "network_id": target_net_id,
+                "network_id": None if pairing_mode == "pair_only" else target_net_id,
                 "network_conflict": bool(
                     last_res.get("network_conflict")
                     or (isinstance(last_res.get("data"), dict) and last_res["data"].get("network_conflict"))
@@ -2565,27 +2564,440 @@ class SnowWebServer:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
 
     async def handle_api_networks_list(self, request: web.Request) -> web.Response:
-        """Return all active canonical SNOW networks and member lists for this device."""
+        """Return all active canonical SNOW networks, member lists, and pending Head join requests."""
         try:
-            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+            local_id = ""
+            local_snow = ""
+            try:
+                from snow.security.identity import load_or_create_device_identity, resolve_canonical_device_snow_id
+                dev_ident = load_or_create_device_identity()
+                local_id = str(getattr(dev_ident, "device_id", "") or "").strip()
+                local_snow, _ = resolve_canonical_device_snow_id(fallback_identity=dev_ident)
+            except Exception:
+                local_id = ""
+                local_snow = ""
+            if self.bridge and await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
                 ipc_res = await self.bridge.call("networks_list", payload={}, timeout=4.0)
                 if ipc_res.get("success") and isinstance(ipc_res.get("data"), dict):
-                    return web.json_response({"success": True, "networks": ipc_res["data"].get("networks", [])})
-            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+                    return web.json_response({
+                        "success": True,
+                        "networks": ipc_res["data"].get("networks", []),
+                        "join_requests": ipc_res["data"].get("join_requests", []),
+                        "local_device_id": local_id,
+                        "local_snow_id": local_snow,
+                    })
+            db_mgr = self._resolve_oauth_db_manager()
             nets = []
+            join_reqs = []
             if db_mgr:
                 try:
-                    from snow.security.identity import load_or_create_device_identity
-                    local_id = load_or_create_device_identity().device_id
-                    if hasattr(db_mgr, "list_device_networks"):
+                    if local_id and hasattr(db_mgr, "list_device_networks"):
                         nets = db_mgr.list_device_networks(local_id)
                 except Exception:
                     nets = []
                 if not nets and hasattr(db_mgr, "list_networks"):
                     nets = db_mgr.list_networks(status="ACTIVE")
-            return web.json_response({"success": True, "networks": nets})
+                if hasattr(db_mgr, "list_network_join_requests"):
+                    try:
+                        join_reqs = db_mgr.list_network_join_requests(status="PENDING")
+                    except Exception:
+                        join_reqs = []
+            return web.json_response({
+                "success": True,
+                "networks": nets,
+                "join_requests": join_reqs,
+                "local_device_id": local_id,
+                "local_snow_id": local_snow,
+            })
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    def _reject_if_ai_mcp(self, request: web.Request, body: Optional[dict[str, Any]] = None) -> Optional[web.Response]:
+        """Strictly forbid AI_MCP callers from network creation/transfer/join or federation mutations."""
+        if self.bridge is not None and getattr(self.bridge, "is_owner_channel", True) is False:
+            return web.json_response(
+                {
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": "AI_MCP principal is strictly forbidden from mutating networks or federation bridges.",
+                },
+                status=403,
+            )
+        hdr_p = str(request.headers.get("X-SNOW-Principal") or "").strip().upper()
+        body_p = str((body or {}).get("principal") or (body or {}).get("execution_principal") or "").strip().upper()
+        if "AI_MCP" in hdr_p or "AI_MCP" in body_p:
+            return web.json_response(
+                {
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": "AI_MCP principal is strictly forbidden from mutating networks or federation bridges.",
+                },
+                status=403,
+            )
+        return None
+
+    async def _run_owner_network_action(
+        self,
+        *,
+        ipc_op: str,
+        bridge_method: str,
+        core_method: str,
+        payload: dict[str, Any],
+        core_payload: Optional[dict[str, Any]] = None,
+        db_fallback: Optional[Any] = None,
+    ) -> web.Response:
+        """Dispatch an owner-only network/federation action through Bridge/IPC, Core, or DB fallback."""
+        try:
+            res: Optional[dict[str, Any]] = None
+            if self.bridge and hasattr(self.bridge, "daemon_manager") and await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                fn = getattr(self.bridge, bridge_method, None)
+                if callable(fn):
+                    res = await fn(**payload)
+                elif hasattr(self.bridge, "call"):
+                    res = await self.bridge.call(ipc_op, payload=payload, timeout=15.0)
+            cs = getattr(self, "core_server", None) or getattr(self.bridge, "core_server", None)
+            if (res is None or res.get("status") in ("CORE_OFFLINE", "UNKNOWN_OPERATION")) and cs is not None:
+                c_fn = getattr(cs, core_method, None)
+                if callable(c_fn):
+                    res = await c_fn(**(core_payload if core_payload is not None else payload))
+            if (res is None or res.get("status") in ("CORE_OFFLINE", "UNKNOWN_OPERATION")) and callable(db_fallback):
+                res = db_fallback()
+            if res is None:
+                return web.json_response({"success": False, "status": "CORE_OFFLINE", "error": "Core service is offline."}, status=503)
+
+            # Unwrap IPC data envelope cleanly so JSON responses contain top-level fields
+            if isinstance(res.get("data"), dict) and "network" in res["data"] and "network" not in res:
+                merged = dict(res["data"])
+                merged["success"] = res.get("success", False)
+                merged["status"] = res.get("status", merged.get("status"))
+                if res.get("error"):
+                    merged["error"] = res["error"]
+                res = merged
+            elif isinstance(res.get("data"), dict) and res.get("success") and ("qr_payload" in res["data"] or "code" in res["data"] or "grant_id" in res["data"] or "request" in res["data"]):
+                merged = dict(res["data"])
+                merged["success"] = True
+                merged["status"] = res.get("status", merged.get("status", "SUCCESS"))
+                res = merged
+
+            if res.get("success"):
+                return web.json_response(res, status=200)
+            st = str(res.get("status") or "").upper()
+            err = str(res.get("error") or "")
+            if st in ("POLICY_DENIED", "HEAD_AUTHORITY_REQUIRED") or "HEAD_AUTHORITY_REQUIRED" in err or "AI_MCP" in err:
+                return web.json_response(res, status=403)
+            if st == "RATE_LIMIT_EXCEEDED" or st == "PAIRING_LOCKED":
+                return web.json_response(res, status=429)
+            if st == "NETWORK_HEAD_OFFLINE":
+                return web.json_response(res, status=503)
+            if "NOT_FOUND" in st:
+                return web.json_response(res, status=404)
+            return web.json_response(res, status=400)
+        except PermissionError as pe:
+            msg = str(pe)
+            st = "HEAD_AUTHORITY_REQUIRED" if "HEAD_AUTHORITY_REQUIRED" in msg else "POLICY_DENIED"
+            return web.json_response({"success": False, "status": st, "error": msg}, status=403)
+        except KeyError as ke:
+            return web.json_response({"success": False, "status": "NOT_FOUND", "error": str(ke)}, status=404)
+        except ValueError as ve:
+            return web.json_response({"success": False, "status": "INVALID_ARGUMENT", "error": str(ve)}, status=400)
+        except Exception as exc:
+            return web.json_response({"success": False, "status": "INTERNAL_ERROR", "error": str(exc)}, status=500)
+
+    def _local_identity_triple(self) -> tuple[str, str, str]:
+        try:
+            from snow.security.identity import load_or_create_device_identity, resolve_canonical_device_snow_id
+            dev = load_or_create_device_identity()
+            snow_id, _ = resolve_canonical_device_snow_id(fallback_identity=dev)
+            return str(dev.device_id), str(snow_id), str(dev.device_name or "SNOW Desktop")
+        except Exception:
+            return "desktop-core", "", "SNOW Desktop"
+
+    async def handle_api_networks_create(self, request: web.Request) -> web.Response:
+        """Create a new explicit canonical SNW-NET-XXXXXXXX network with local host as Head."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        net_name = str((body or {}).get("network_name") or "My SNOW Network").strip() or "My SNOW Network"
+
+        def _fallback() -> dict[str, Any]:
+            db_mgr = self._resolve_oauth_db_manager()
+            dev_id, snow_id, dev_name = self._local_identity_triple()
+            net = db_mgr.create_network(
+                network_name=net_name,
+                head_device_id=dev_id,
+                head_snow_id=snow_id,
+                head_device_name=dev_name,
+            )
+            return {"success": True, "status": "NETWORK_CREATED", "network": net}
+
+        return await self._run_owner_network_action(
+            ipc_op="network_create",
+            bridge_method="network_create",
+            core_method="create_network",
+            payload={"network_name": net_name},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_networks_transfer_head(self, request: web.Request) -> web.Response:
+        """Head-only: transfer Network Head authority to another active member."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        net_id = str((body or {}).get("network_id") or "").strip().upper()
+        new_head = str((body or {}).get("new_head_device_id") or "").strip()
+        if not net_id or not new_head:
+            return web.json_response({"success": False, "error": "network_id and new_head_device_id are required."}, status=400)
+
+        def _fallback() -> dict[str, Any]:
+            db_mgr = self._resolve_oauth_db_manager()
+            dev_id, _, _ = self._local_identity_triple()
+            updated = db_mgr.transfer_network_head(net_id, dev_id, new_head)
+            return {"success": True, "status": "HEAD_TRANSFERRED", "network": updated}
+
+        return await self._run_owner_network_action(
+            ipc_op="network_transfer_head",
+            bridge_method="network_transfer_head",
+            core_method="transfer_network_head",
+            payload={"network_id": net_id, "new_head_device_id": new_head},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_networks_leave(self, request: web.Request) -> web.Response:
+        """Leave an active network cleanly (auto-promotes next Head or dissolves if last member)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        net_id = str((body or {}).get("network_id") or "").strip().upper()
+        if not net_id:
+            return web.json_response({"success": False, "error": "network_id is required."}, status=400)
+
+        def _fallback() -> dict[str, Any]:
+            db_mgr = self._resolve_oauth_db_manager()
+            dev_id, _, _ = self._local_identity_triple()
+            res = db_mgr.remove_network_member(net_id, target_device_id=dev_id, acting_device_id=dev_id)
+            return {"success": True, "status": res["action"], **res}
+
+        return await self._run_owner_network_action(
+            ipc_op="network_leave",
+            bridge_method="network_leave",
+            core_method="leave_or_remove_network_member",
+            payload={"network_id": net_id},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_networks_remove_member(self, request: web.Request) -> web.Response:
+        """Head-only: remove a member from an active network cleanly."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        net_id = str((body or {}).get("network_id") or "").strip().upper()
+        target_dev = str((body or {}).get("target_device_id") or "").strip()
+        if not net_id or not target_dev:
+            return web.json_response({"success": False, "error": "network_id and target_device_id are required."}, status=400)
+
+        def _fallback() -> dict[str, Any]:
+            db_mgr = self._resolve_oauth_db_manager()
+            dev_id, _, _ = self._local_identity_triple()
+            res = db_mgr.remove_network_member(net_id, target_device_id=target_dev, acting_device_id=dev_id)
+            return {"success": True, "status": res["action"], **res}
+
+        return await self._run_owner_network_action(
+            ipc_op="network_remove_member",
+            bridge_method="network_remove_member",
+            core_method="leave_or_remove_network_member",
+            payload={"network_id": net_id, "target_device_id": target_dev},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_networks_join_code(self, request: web.Request) -> web.Response:
+        """Head-only: generate 120s Join PIN, Network Join QR payload, and Render Hub rendezvous."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        net_id = str((body or {}).get("network_id") or "").strip().upper()
+        if not net_id:
+            db_mgr = self._resolve_oauth_db_manager()
+            active = db_mgr.get_active_network() if db_mgr and hasattr(db_mgr, "get_active_network") else None
+            net_id = str((active or {}).get("network_id") or "").strip().upper()
+        if not net_id:
+            return web.json_response({"success": False, "error": "network_id is required."}, status=400)
+
+        def _fallback() -> dict[str, Any]:
+            db_mgr = self._resolve_oauth_db_manager()
+            net_row = db_mgr.get_network(net_id) if db_mgr else None
+            if not net_row or str(net_row.get("status") or "").upper() != "ACTIVE":
+                raise KeyError(f"Active network '{net_id}' not found.")
+            dev_id, _, _ = self._local_identity_triple()
+            head_dev = str(net_row.get("head_device_id") or net_row.get("owner_device_id") or "").strip()
+            if head_dev != dev_id:
+                raise PermissionError("HEAD_AUTHORITY_REQUIRED: Only the Network Head can generate Join PIN/QR codes.")
+            return {"success": False, "status": "CORE_OFFLINE", "error": "Core daemon IPC is offline."}
+
+        return await self._run_owner_network_action(
+            ipc_op="network_join_code",
+            bridge_method="network_join_code",
+            core_method="generate_network_join_code",
+            payload={"network_id": net_id},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_networks_join(self, request: web.Request) -> web.Response:
+        """Join an explicit network via Path A (PIN/QR) or Path B (Head-approval request)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        payload = {
+            "network_id": str((body or {}).get("network_id") or "").strip().upper(),
+            "pin": str((body or {}).get("pin") or "").strip(),
+            "handshake_token": str((body or {}).get("handshake_token") or "").strip(),
+            "qr_json": (body or {}).get("qr_json"),
+            "host": str((body or {}).get("host") or "").strip(),
+            "port": int((body or {}).get("port") or 0),
+            "head_snow_id": str((body or {}).get("head_snow_id") or "").strip().upper(),
+            "head_device_id": str((body or {}).get("head_device_id") or "").strip(),
+            "expected_fingerprint": str((body or {}).get("expected_fingerprint") or "").strip(),
+            "hub_url": str((body or {}).get("hub_url") or "").strip(),
+        }
+        return await self._run_owner_network_action(
+            ipc_op="network_join",
+            bridge_method="network_join",
+            core_method="join_network",
+            payload=payload,
+        )
+
+    async def _handle_api_networks_join_decide(self, request: web.Request, approve: bool) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        req_id = str((body or {}).get("request_id") or "").strip()
+        if not req_id:
+            return web.json_response({"success": False, "error": "request_id is required."}, status=400)
+
+        def _fallback() -> dict[str, Any]:
+            db_mgr = self._resolve_oauth_db_manager()
+            dev_id, _, _ = self._local_identity_triple()
+            res = db_mgr.resolve_network_join_request(req_id, acting_head_device_id=dev_id, approve=approve)
+            return {"success": True, "status": res["status"], "request": res}
+
+        return await self._run_owner_network_action(
+            ipc_op="network_join_decide",
+            bridge_method="network_join_decide",
+            core_method="decide_network_join",
+            payload={"request_id": req_id, "approve": approve},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_networks_join_approve(self, request: web.Request) -> web.Response:
+        return await self._handle_api_networks_join_decide(request, approve=True)
+
+    async def handle_api_networks_join_deny(self, request: web.Request) -> web.Response:
+        return await self._handle_api_networks_join_decide(request, approve=False)
+
+    async def handle_api_federation_bridge_create(self, request: web.Request) -> web.Response:
+        """Head-only: generate bounded 10-min 9-digit Bridge Code + Hub federation rendezvous."""
+        return await self._handle_api_federation_bridge_mint(request, refresh=False)
+
+    async def handle_api_federation_bridge_refresh(self, request: web.Request) -> web.Response:
+        """Head-only: atomically revoke active bridge codes and mint a fresh 10-min Bridge Code."""
+        return await self._handle_api_federation_bridge_mint(request, refresh=True)
+
+    async def _handle_api_federation_bridge_mint(self, request: web.Request, *, refresh: bool) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        net_id = str((body or {}).get("network_id") or "").strip().upper()
+        tier = str((body or {}).get("permission_tier") or "files_and_clipboard").strip().lower()
+        ttl = int((body or {}).get("ttl_seconds") or 600)
+        max_uses = int((body or {}).get("max_uses") or 10)
+        payload = {
+            "network_id": net_id,
+            "permission_tier": tier,
+            "ttl_seconds": ttl,
+            "max_uses": max_uses,
+        }
+
+        def _fallback() -> dict[str, Any]:
+            fed = self._get_federation_manager()
+            if net_id:
+                fed.local_network_id = net_id
+            if refresh:
+                return fed.refresh_bridge_code(
+                    permission_tier=tier,
+                    ttl_seconds=ttl,
+                    max_uses=max_uses,
+                    principal="OWNER_MANUAL",
+                )
+            return fed.create_bridge_code(
+                permission_tier=tier,
+                ttl_seconds=ttl,
+                max_uses=max_uses,
+                principal="OWNER_MANUAL",
+            )
+
+        return await self._run_owner_network_action(
+            ipc_op="federation_bridge_refresh" if refresh else "federation_bridge_create",
+            bridge_method="federation_bridge_refresh" if refresh else "federation_bridge_create",
+            core_method="create_federation_bridge_code",
+            payload=payload,
+            core_payload={**payload, "refresh": refresh},
+            db_fallback=_fallback,
+        )
+
+    async def handle_api_federation_bridge_connect(self, request: web.Request) -> web.Response:
+        """Connect to a remote Head via SNW-NET-XXXXXXXX and 9-digit Federation Bridge Code."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
+        payload = {
+            "target_network_id": str((body or {}).get("target_network_id") or (body or {}).get("network_id") or "").strip().upper(),
+            "code": str((body or {}).get("code") or "").strip(),
+            "host": str((body or {}).get("host") or "").strip(),
+            "port": int((body or {}).get("port") or 0),
+            "expected_fingerprint": str((body or {}).get("expected_fingerprint") or "").strip(),
+            "hub_url": str((body or {}).get("hub_url") or "").strip(),
+        }
+        return await self._run_owner_network_action(
+            ipc_op="federation_bridge_connect",
+            bridge_method="federation_bridge_connect",
+            core_method="connect_federation_bridge",
+            payload=payload,
+        )
 
     async def handle_api_network_policy_update(self, request: web.Request) -> web.Response:
         """Update admission consent policy ('all_members' vs 'owner_only') for a network."""
@@ -4723,12 +5135,21 @@ class SnowWebServer:
             logger.error("Failed obtaining genuine TLS certificate fingerprint: %s", e)
             raise RuntimeError(f"Host TLS certificate inaccessible or invalid for federation: {e}") from e
 
+        try:
+            from snow.security.identity import load_or_create_device_identity
+            dev_ident = load_or_create_device_identity()
+            local_node_id = str(getattr(dev_ident, "device_id", "") or "desktop-core")
+            local_node_name = str(getattr(dev_ident, "device_name", "") or "Windows Desktop Host")
+        except Exception:
+            local_node_id = "desktop-core"
+            local_node_name = "Windows Desktop Host"
+
         return FederationManager(
             db_manager=db_mgr,
             local_network_id=ident.network_id,
             local_network_name=ident.network_name,
-            local_node_id="desktop-core",
-            local_node_name="Windows Desktop Host",
+            local_node_id=local_node_id,
+            local_node_name=local_node_name,
             local_cert_fingerprint=local_fingerprint,
             failed_attempts_store=self._federation_failed_attempts,
         )
@@ -4760,6 +5181,18 @@ class SnowWebServer:
 
         try:
             dev_ident = load_or_create_device_identity()
+            fed_net_ids: list[str] = []
+            try:
+                cap_engine = getattr(getattr(self, "bridge", None), "capability_engine", None)
+                db_mgr = getattr(self, "db_manager", None) or getattr(cap_engine, "db_manager", None)
+                if db_mgr is not None and hasattr(db_mgr, "list_federation_grants"):
+                    for g in db_mgr.list_federation_grants(active_only=True) or []:
+                        gnid = str(g.get("network_id") or "").strip().upper()
+                        if is_valid_network_id(gnid) and gnid != shared_net_id and gnid not in fed_net_ids:
+                            fed_net_ids.append(gnid)
+                    fed_net_ids.sort()
+            except Exception:
+                fed_net_ids = []
             if shared_net_id:
                 dev_key = load_or_create_device_key_identity()
                 canonical_snow = str(dev_key.snow_id or "").strip().upper()
@@ -4771,6 +5204,8 @@ class SnowWebServer:
                     "snow_id": canonical_snow,
                     "audience": "render-hub-tunnel",
                 }
+                if fed_net_ids:
+                    challenge_body["federated_network_ids"] = fed_net_ids
             else:
                 net_ident = load_or_create_network_key_identity()
                 canonical_snow, _ = resolve_canonical_device_snow_id(fallback_identity=dev_ident)
@@ -4804,12 +5239,27 @@ class SnowWebServer:
                     )
 
             if shared_net_id:
-                sig_b64 = dev_key.sign_device_hub_challenge(
-                    ch_data,
-                    device_id=dev_ident.device_id,
-                    network_id=shared_net_id,
-                    audience="render-hub-tunnel",
-                )
+                if fed_net_ids:
+                    from snow.relay.auth import canonical_device_hub_challenge_message
+                    msg = canonical_device_hub_challenge_message(
+                        challenge_id=str(ch_data.get("challenge_id") or ""),
+                        nonce=str(ch_data.get("nonce") or ""),
+                        expires_at=int(ch_data.get("expires_at") or 0),
+                        snow_id=dev_key.snow_id,
+                        public_key_b64=dev_key.public_key_b64,
+                        device_id=dev_ident.device_id,
+                        network_id=shared_net_id,
+                        audience="render-hub-tunnel",
+                        federated_network_ids=fed_net_ids,
+                    )
+                    sig_b64 = dev_key.sign_message(msg)
+                else:
+                    sig_b64 = dev_key.sign_device_hub_challenge(
+                        ch_data,
+                        device_id=dev_ident.device_id,
+                        network_id=shared_net_id,
+                        audience="render-hub-tunnel",
+                    )
                 session_body = {
                     "challenge_id": ch_data["challenge_id"],
                     "network_id": shared_net_id,
@@ -4819,6 +5269,8 @@ class SnowWebServer:
                     "snow_id": canonical_snow,
                     "audience": "render-hub-tunnel",
                 }
+                if fed_net_ids:
+                    session_body["federated_network_ids"] = fed_net_ids
             else:
                 sig_b64 = net_ident.sign_hub_challenge(ch_data, device_id=dev_ident.device_id)
                 session_body = {
@@ -5302,6 +5754,9 @@ class SnowWebServer:
             body = await request.json()
         except Exception:
             body = {}
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
 
         try:
             fed_mgr = self._get_federation_manager()
@@ -5334,6 +5789,9 @@ class SnowWebServer:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
 
         grant_id = str(body.get("grant_id", "")).strip()
         tier = str(body.get("permission_tier", "")).strip().lower()
@@ -5358,6 +5816,9 @@ class SnowWebServer:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
 
         code = str(body.get("code", "")).strip()
         peer_net_id = str(body.get("peer_network_id", "")).strip() or "remote-network"
@@ -5399,6 +5860,9 @@ class SnowWebServer:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
 
         grant_id = str(body.get("grant_id", "")).strip()
         reason = str(body.get("reason", "Revoked via Web Dashboard")).strip()
@@ -5407,12 +5871,22 @@ class SnowWebServer:
             return web.json_response({"success": False, "error": "Missing grant_id."}, status=400)
 
         try:
-            if hasattr(self.bridge, "federation_revoke"):
+            res: Optional[dict[str, Any]] = None
+            if (
+                hasattr(self.bridge, "federation_revoke")
+                and (
+                    not hasattr(self.bridge, "daemon_manager")
+                    or await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1)
+                )
+            ):
                 res = await self.bridge.federation_revoke(grant_id, reason=reason)
-            else:
+            if res is None or res.get("status") in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
                 fed_mgr = self._get_federation_manager()
                 res = fed_mgr.revoke_grant(grant_id, reason=reason, principal="OWNER_MANUAL")
-            status_code = 200 if res.get("success") else 404
+            status_code = 200 if res.get("success") else (403 if res.get("status") == "POLICY_DENIED" else 404)
+            cs = getattr(self, "core_server", None) or getattr(self.bridge, "core_server", None)
+            if res.get("success") and cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+                await cs._trigger_relay_resync_safe()
             return web.json_response(res, status=status_code)
         except PermissionError as pe:
             return web.json_response({"success": False, "error": str(pe)}, status=403)
@@ -5426,6 +5900,9 @@ class SnowWebServer:
             body = await request.json()
         except Exception:
             body = {}
+        denied = self._reject_if_ai_mcp(request, body if isinstance(body, dict) else {})
+        if denied is not None:
+            return denied
 
         reason = str(body.get("reason", "Emergency Kill Switch from Web Dashboard")).strip()
 
@@ -5435,6 +5912,9 @@ class SnowWebServer:
             else:
                 fed_mgr = self._get_federation_manager()
                 res = fed_mgr.global_kill_switch(reason=reason, principal="OWNER_MANUAL")
+                core_srv = getattr(getattr(self.bridge, "daemon_manager", None), "_core_server", None) or getattr(self.bridge, "core_server", None)
+                if core_srv and hasattr(core_srv, "_trigger_relay_resync_safe"):
+                    core_srv._trigger_relay_resync_safe()
             return web.json_response(res)
         except PermissionError as pe:
             return web.json_response({"success": False, "error": str(pe)}, status=403)
@@ -6864,6 +7344,14 @@ class SnowWebServer:
         app.router.add_post("/api/identity/recovery/restore", self.handle_api_device_recovery_restore)
         app.router.add_get("/api/network/topology", self.handle_api_network_topology)
         app.router.add_get("/api/networks", self.handle_api_networks_list)
+        app.router.add_post("/api/networks/create", self.handle_api_networks_create)
+        app.router.add_post("/api/networks/transfer-head", self.handle_api_networks_transfer_head)
+        app.router.add_post("/api/networks/leave", self.handle_api_networks_leave)
+        app.router.add_post("/api/networks/remove-member", self.handle_api_networks_remove_member)
+        app.router.add_post("/api/networks/join-code", self.handle_api_networks_join_code)
+        app.router.add_post("/api/networks/join", self.handle_api_networks_join)
+        app.router.add_post("/api/networks/join-approve", self.handle_api_networks_join_approve)
+        app.router.add_post("/api/networks/join-deny", self.handle_api_networks_join_deny)
         app.router.add_post("/api/networks/policy", self.handle_api_network_policy_update)
         app.router.add_get("/api/network/proposals", self.handle_api_network_proposals_list)
         app.router.add_post("/api/network/proposals", self.handle_api_network_proposals_create)
@@ -6950,6 +7438,9 @@ class SnowWebServer:
         app.router.add_get("/api/federation/grants", self.handle_api_federation_grants)
         app.router.add_post("/api/federation/invite", self.handle_api_federation_invite)
         app.router.add_post("/api/federation/accept", self.handle_api_federation_accept)
+        app.router.add_post("/api/federation/bridge/create", self.handle_api_federation_bridge_create)
+        app.router.add_post("/api/federation/bridge/refresh", self.handle_api_federation_bridge_refresh)
+        app.router.add_post("/api/federation/bridge/connect", self.handle_api_federation_bridge_connect)
         app.router.add_post("/api/federation/tier", self.handle_api_federation_tier)
         app.router.add_post("/api/federation/revoke", self.handle_api_federation_revoke)
         app.router.add_post("/api/federation/kill-switch", self.handle_api_federation_kill_switch)

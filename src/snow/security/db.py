@@ -34,13 +34,13 @@ from snow.relay.auth import generate_canonical_network_id, is_valid_network_id
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_FILENAME = "snow_devices.db"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 VALID_TRUST_TIERS = ("owner", "peer")
 VALID_CONNECTION_MODES = ("auto", "local_only", "remote_only")
 VALID_DEVICE_RELATIONSHIPS = ("member", "external_network", "direct_peer")
 VALID_MERGE_STATUSES = ("PENDING", "COMMITTED", "REJECTED", "EXPIRED", "ROLLED_BACK")
-VALID_APPROVAL_POLICIES = ("all_members", "owner_only")
+VALID_APPROVAL_POLICIES = ("head_only", "owner_only", "all_members")
 VALID_MEMBERSHIP_ACTIONS = ("form_network", "join_network", "invite_peers", "merge_networks")
 VALID_PROPOSAL_VOTES = ("approve", "reject")
 VALID_MEMBERSHIP_PROPOSAL_STATUSES = (
@@ -298,14 +298,18 @@ class DatabaseManager:
                     ON paired_devices(network_id);
                 """)
 
-                # Schema v8: Canonical SNOW networks registry & dual-owner merge transactions
+                # Schema v8/v10: Canonical SNOW networks registry & dual-owner merge transactions
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS networks (
                         network_id TEXT PRIMARY KEY,
                         network_name TEXT NOT NULL,
                         owner_device_id TEXT NOT NULL,
+                        head_device_id TEXT,
+                        head_snow_id TEXT,
+                        head_device_name TEXT,
                         status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISSOLVED', 'MERGED')),
                         merged_into_network_id TEXT,
+                        approval_policy TEXT NOT NULL DEFAULT 'head_only' CHECK (approval_policy IN ('head_only', 'owner_only', 'all_members')),
                         created_timestamp TEXT NOT NULL,
                         updated_timestamp TEXT NOT NULL
                     );
@@ -430,7 +434,10 @@ class DatabaseManager:
                         allowed_capabilities_json TEXT NOT NULL DEFAULT '[]',
                         allowed_device_ids_json TEXT NOT NULL DEFAULT '[]',
                         grant_ttl_seconds INTEGER NOT NULL DEFAULT 86400,
-                        attempts INTEGER NOT NULL DEFAULT 0
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        max_uses INTEGER NOT NULL DEFAULT 10,
+                        uses_count INTEGER NOT NULL DEFAULT 0,
+                        permission_tier TEXT DEFAULT 'files_and_clipboard'
                     );
                 """)
                 conn.execute("""
@@ -505,9 +512,23 @@ class DatabaseManager:
                     allowed_capabilities_json TEXT NOT NULL DEFAULT '[]',
                     allowed_device_ids_json TEXT NOT NULL DEFAULT '[]',
                     grant_ttl_seconds INTEGER NOT NULL DEFAULT 86400,
-                    attempts INTEGER NOT NULL DEFAULT 0
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_uses INTEGER NOT NULL DEFAULT 10,
+                    uses_count INTEGER NOT NULL DEFAULT 0,
+                    permission_tier TEXT DEFAULT 'files_and_clipboard'
                 );
             """)
+            fed_inv_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(federation_invitations);").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("max_uses", "INTEGER NOT NULL DEFAULT 10"),
+                ("uses_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("permission_tier", "TEXT DEFAULT 'files_and_clipboard'"),
+            ):
+                if fed_inv_cols and col_name not in fed_inv_cols:
+                    conn.execute(f"ALTER TABLE federation_invitations ADD COLUMN {col_name} {col_ddl};")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS federation_grants (
                     grant_id TEXT PRIMARY KEY,
@@ -663,20 +684,104 @@ class DatabaseManager:
                     network_id TEXT PRIMARY KEY,
                     network_name TEXT NOT NULL,
                     owner_device_id TEXT NOT NULL,
+                    head_device_id TEXT,
+                    head_snow_id TEXT,
+                    head_device_name TEXT,
                     status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISSOLVED', 'MERGED')),
                     merged_into_network_id TEXT,
-                    approval_policy TEXT NOT NULL DEFAULT 'all_members' CHECK (approval_policy IN ('all_members', 'owner_only')),
+                    approval_policy TEXT NOT NULL DEFAULT 'head_only' CHECK (approval_policy IN ('head_only', 'owner_only', 'all_members')),
                     created_timestamp TEXT NOT NULL,
                     updated_timestamp TEXT NOT NULL
                 );
             """)
+            net_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'networks';"
+            ).fetchone()
+            net_sql = str(net_sql_row["sql"] if net_sql_row else "")
             net_cols = {
-                row["name"] for row in conn.execute("PRAGMA table_info(networks);").fetchall()
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(networks);").fetchall()
             }
-            if net_cols and "approval_policy" not in net_cols:
-                conn.execute(
-                    "ALTER TABLE networks ADD COLUMN approval_policy TEXT NOT NULL DEFAULT 'all_members' CHECK (approval_policy IN ('all_members', 'owner_only'));"
+            if net_sql and (
+                "'head_only'" not in net_sql
+                or "head_device_id" not in net_cols
+                or "head_snow_id" not in net_cols
+                or "head_device_name" not in net_cols
+                or "approval_policy" not in net_cols
+            ):
+                conn.execute("ALTER TABLE networks RENAME TO _networks_v10_tmp;")
+                conn.execute("""
+                    CREATE TABLE networks (
+                        network_id TEXT PRIMARY KEY,
+                        network_name TEXT NOT NULL,
+                        owner_device_id TEXT NOT NULL,
+                        head_device_id TEXT,
+                        head_snow_id TEXT,
+                        head_device_name TEXT,
+                        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISSOLVED', 'MERGED')),
+                        merged_into_network_id TEXT,
+                        approval_policy TEXT NOT NULL DEFAULT 'head_only' CHECK (approval_policy IN ('head_only', 'owner_only', 'all_members')),
+                        created_timestamp TEXT NOT NULL,
+                        updated_timestamp TEXT NOT NULL
+                    );
+                """)
+                net_name_expr = (
+                    "network_name"
+                    if "network_name" in net_cols
+                    else ("name" if "name" in net_cols else "network_id")
                 )
+                created_expr = "created_timestamp" if "created_timestamp" in net_cols else "''"
+                updated_expr = "updated_timestamp" if "updated_timestamp" in net_cols else created_expr
+                status_expr = "status" if "status" in net_cols else "'ACTIVE'"
+                head_dev_expr = "COALESCE(NULLIF(head_device_id, ''), owner_device_id)" if "head_device_id" in net_cols else "owner_device_id"
+                head_snow_expr = "head_snow_id" if "head_snow_id" in net_cols else "''"
+                head_name_expr = "head_device_name" if "head_device_name" in net_cols else "''"
+                pol_expr = "COALESCE(NULLIF(approval_policy, ''), 'all_members')" if "approval_policy" in net_cols else "'all_members'"
+                merged_expr = "merged_into_network_id" if "merged_into_network_id" in net_cols else "NULL"
+                conn.execute(f"""
+                    INSERT INTO networks (
+                        network_id, network_name, owner_device_id,
+                        head_device_id, head_snow_id, head_device_name,
+                        status, merged_into_network_id, approval_policy,
+                        created_timestamp, updated_timestamp
+                    )
+                    SELECT
+                        network_id, {net_name_expr}, owner_device_id,
+                        {head_dev_expr}, {head_snow_expr}, {head_name_expr},
+                        {status_expr}, {merged_expr}, {pol_expr},
+                        {created_expr}, {updated_expr}
+                    FROM _networks_v10_tmp;
+                """)
+                conn.execute("DROP TABLE _networks_v10_tmp;")
+            else:
+                for col_name, col_ddl in (
+                    ("head_device_id", "TEXT"),
+                    ("head_snow_id", "TEXT"),
+                    ("head_device_name", "TEXT"),
+                    ("approval_policy", "TEXT NOT NULL DEFAULT 'head_only'"),
+                ):
+                    if net_cols and col_name not in net_cols:
+                        conn.execute(f"ALTER TABLE networks ADD COLUMN {col_name} {col_ddl};")
+            conn.execute(
+                "UPDATE networks SET head_device_id = owner_device_id WHERE head_device_id IS NULL OR TRIM(head_device_id) = '';"
+            )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS network_join_requests (
+                    request_id TEXT PRIMARY KEY,
+                    network_id TEXT NOT NULL,
+                    candidate_device_id TEXT NOT NULL,
+                    candidate_device_name TEXT NOT NULL DEFAULT '',
+                    candidate_snow_id TEXT NOT NULL DEFAULT '',
+                    candidate_public_key TEXT NOT NULL DEFAULT '',
+                    candidate_cert_fingerprint TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'DENIED', 'EXPIRED')),
+                    created_timestamp TEXT NOT NULL,
+                    resolved_timestamp TEXT
+                );
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_network_join_requests_net_status
+                ON network_join_requests(network_id, status);
+            """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_networks_status
                 ON networks(status);
@@ -1560,20 +1665,25 @@ class DatabaseManager:
             conn.execute(
                 """
                 INSERT INTO networks (
-                    network_id, network_name, owner_device_id, status,
-                    merged_into_network_id, created_timestamp, updated_timestamp
-                ) VALUES (?, ?, ?, 'ACTIVE', NULL, ?, ?)
+                    network_id, network_name, owner_device_id,
+                    head_device_id, status, merged_into_network_id,
+                    approval_policy, created_timestamp, updated_timestamp
+                ) VALUES (?, ?, ?, ?, 'ACTIVE', NULL, 'head_only', ?, ?)
                 ON CONFLICT(network_id) DO UPDATE SET
                     network_name = excluded.network_name,
                     owner_device_id = CASE
                         WHEN networks.owner_device_id = '' THEN excluded.owner_device_id
                         ELSE networks.owner_device_id
                     END,
+                    head_device_id = CASE
+                        WHEN networks.head_device_id IS NULL OR TRIM(networks.head_device_id) = '' THEN excluded.head_device_id
+                        ELSE networks.head_device_id
+                    END,
                     status = 'ACTIVE',
                     merged_into_network_id = NULL,
                     updated_timestamp = excluded.updated_timestamp;
                 """,
-                (clean_id, network_name, owner_id, created_timestamp, now),
+                (clean_id, network_name, owner_id, owner_id, created_timestamp, now),
             )
             conn.execute(
                 """
@@ -1600,22 +1710,111 @@ class DatabaseManager:
             )
             conn.execute("UPDATE network_identity SET network_name = ?;", (network_name,))
 
+    def _lookup_paired_meta_map(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        """Load device display/platform/SNOW ID metadata from paired_devices safely."""
+        meta_map: dict[str, dict[str, Any]] = {}
+        try:
+            rows = conn.execute(
+                "SELECT device_id, device_name, platform, capabilities_json FROM paired_devices;"
+            ).fetchall()
+        except Exception:
+            rows = []
+        for r in rows:
+            did = str(r["device_id"] or "").strip()
+            if not did:
+                continue
+            snow_id = ""
+            try:
+                caps = json.loads(r["capabilities_json"] or "{}")
+                if isinstance(caps, dict):
+                    snow_id = str(caps.get("snow_id") or "").strip().upper()
+            except Exception:
+                snow_id = ""
+            meta_map[did] = {
+                "device_name": str(r["device_name"] or "").strip(),
+                "platform": str(r["platform"] or "").strip(),
+                "snow_id": snow_id,
+            }
+        return meta_map
+
+    def _enrich_network_row(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        peer_meta: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Enrich a networks row with Head metadata, active members, and per-member is_head flags."""
+        d = dict(row)
+        nid = str(d["network_id"] or "").strip().upper()
+        d["network_id"] = nid
+        head_dev = str(d.get("head_device_id") or d.get("owner_device_id") or "").strip()
+        meta_by_dev = peer_meta if peer_meta is not None else self._lookup_paired_meta_map(conn)
+        head_meta = meta_by_dev.get(head_dev, {}) if head_dev else {}
+        d["head_device_id"] = head_dev
+        d["head_snow_id"] = str(d.get("head_snow_id") or head_meta.get("snow_id") or "").strip().upper()
+        d["head_device_name"] = str(d.get("head_device_name") or head_meta.get("device_name") or "").strip()
+
+        members_rows = conn.execute(
+            """
+            SELECT device_id, role, permission_profile, status, joined_timestamp
+            FROM network_memberships
+            WHERE network_id = ? AND status = 'ACTIVE'
+            ORDER BY device_id;
+            """,
+            (nid,),
+        ).fetchall()
+        members: list[dict[str, Any]] = []
+        for mr in members_rows:
+            m = dict(mr)
+            m_dev = str(m.get("device_id") or "").strip()
+            m_meta = meta_by_dev.get(m_dev, {})
+            m["network_id"] = nid
+            m["is_head"] = bool(head_dev and m_dev == head_dev)
+            if m_meta.get("device_name"):
+                m["device_name"] = m_meta["device_name"]
+            elif m["is_head"] and d["head_device_name"]:
+                m["device_name"] = d["head_device_name"]
+            if m_meta.get("platform"):
+                m["platform"] = m_meta["platform"]
+            if m_meta.get("snow_id"):
+                m["snow_id"] = m_meta["snow_id"]
+            elif m["is_head"] and d["head_snow_id"]:
+                m["snow_id"] = d["head_snow_id"]
+            members.append(m)
+
+        if head_dev and not any(m["device_id"] == head_dev for m in members):
+            members.insert(0, {
+                "network_id": nid,
+                "device_id": head_dev,
+                "device_name": d["head_device_name"],
+                "snow_id": d["head_snow_id"],
+                "role": "head",
+                "is_head": True,
+                "permission_profile": "full_control",
+                "status": "ACTIVE",
+                "joined_timestamp": d.get("created_timestamp", ""),
+            })
+        d["members"] = members
+        d["member_ids"] = sorted({str(m["device_id"]) for m in members if m.get("device_id")})
+        d["approval_policy"] = str(d.get("approval_policy") or "head_only")
+        return d
+
     def get_active_network(self) -> Optional[dict[str, Any]]:
         """Return the current ACTIVE canonical network record, or None when standalone."""
         with self._get_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM networks WHERE status = 'ACTIVE' ORDER BY updated_timestamp DESC LIMIT 1;"
             ).fetchone()
-            return dict(row) if row else None
+            return self._enrich_network_row(conn, row) if row else None
 
     def get_network(self, network_id: str) -> Optional[dict[str, Any]]:
-        """Retrieve any recorded network row (ACTIVE, MERGED, DISSOLVED) by ID."""
+        """Retrieve any recorded network row (ACTIVE, MERGED, DISSOLVED) by ID with Head & member info."""
         clean = (network_id or "").strip().upper()
         if not clean:
             return None
         with self._get_connection() as conn:
             row = conn.execute("SELECT * FROM networks WHERE network_id = ?;", (clean,)).fetchone()
-            return dict(row) if row else None
+            return self._enrich_network_row(conn, row) if row else None
 
     def ensure_active_network(
         self,
@@ -1680,7 +1879,8 @@ class DatabaseManager:
             raise ValueError(f"Invalid canonical network_id '{network_id}'.")
         if not clean_dev:
             raise ValueError("device_id is required for network membership.")
-        clean_role = "owner" if str(role or "").strip().lower() == "owner" else "member"
+        raw_role = str(role or "").strip().lower()
+        clean_role = "head" if raw_role == "head" else ("owner" if raw_role == "owner" else "member")
         now_str = current_utc_timestamp()
         with self._get_connection() as conn:
             conn.execute(
@@ -1725,8 +1925,8 @@ class DatabaseManager:
                 if is_valid_network_id(nid):
                     found.add(nid)
             owner_rows = conn.execute(
-                "SELECT network_id FROM networks WHERE owner_device_id = ? AND status = 'ACTIVE';",
-                (clean_dev,),
+                "SELECT network_id FROM networks WHERE (owner_device_id = ? OR head_device_id = ?) AND status = 'ACTIVE';",
+                (clean_dev, clean_dev),
             ).fetchall()
             for r in owner_rows:
                 nid = str(r["network_id"] or "").strip().upper()
@@ -1752,14 +1952,16 @@ class DatabaseManager:
                 if m.get("device_id") == clean_dev:
                     role = str(m.get("role") or "member")
                     break
-            if item.get("owner_device_id") == clean_dev:
-                role = "owner"
+            head_dev = str(item.get("head_device_id") or item.get("owner_device_id") or "").strip()
+            if head_dev == clean_dev:
+                role = "head" if str(role).lower() != "owner" else role
             item["role"] = role
+            item["is_head"] = bool(head_dev == clean_dev)
             out.append(item)
         return out
 
     def list_networks(self, status: Optional[str] = "ACTIVE") -> list[dict[str, Any]]:
-        """List networks enriched with active member lists from network_memberships."""
+        """List networks enriched with Head metadata and active member lists."""
         with self._get_connection() as conn:
             if status:
                 rows = conn.execute(
@@ -1768,29 +1970,8 @@ class DatabaseManager:
                 ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM networks ORDER BY updated_timestamp DESC;").fetchall()
-            out: list[dict[str, Any]] = []
-            for row in rows:
-                d = dict(row)
-                nid = d["network_id"]
-                members_rows = conn.execute(
-                    "SELECT device_id, role, permission_profile, status, joined_timestamp FROM network_memberships WHERE network_id = ? AND status = 'ACTIVE' ORDER BY device_id;",
-                    (nid,),
-                ).fetchall()
-                members = [dict(mr) for mr in members_rows]
-                if d.get("owner_device_id") and not any(m["device_id"] == d["owner_device_id"] for m in members):
-                    members.insert(0, {
-                        "network_id": nid,
-                        "device_id": d["owner_device_id"],
-                        "role": "owner",
-                        "permission_profile": "full_control",
-                        "status": "ACTIVE",
-                        "joined_timestamp": d.get("created_timestamp", ""),
-                    })
-                d["members"] = members
-                d["member_ids"] = sorted({str(m["device_id"]) for m in members if m.get("device_id")})
-                d["approval_policy"] = str(d.get("approval_policy") or "all_members")
-                out.append(d)
-            return out
+            peer_meta = self._lookup_paired_meta_map(conn)
+            return [self._enrich_network_row(conn, row, peer_meta=peer_meta) for row in rows]
 
     def set_network_approval_policy(self, network_id: str, approval_policy: str) -> dict[str, Any]:
         """Set a network's admission policy ('all_members' or 'owner_only')."""
@@ -1840,32 +2021,449 @@ class DatabaseManager:
         owner_device_id: str,
         member_ids: Sequence[str],
         now_str: str,
+        head_snow_id: str = "",
+        head_device_name: str = "",
+        approval_policy: str = "head_only",
     ) -> str:
         """Create a new ACTIVE network row and enroll all specified members cleanly."""
         clean_net = str(network_id or "").strip().upper() or generate_canonical_network_id()
         clean_owner = str(owner_device_id or "").strip()
         clean_name = str(network_name or "").strip() or "SNOW Network"
+        clean_snow = str(head_snow_id or "").strip().upper()
+        clean_hname = str(head_device_name or "").strip()
+        clean_pol = str(approval_policy or "head_only").strip().lower()
+        if clean_pol not in VALID_APPROVAL_POLICIES:
+            clean_pol = "head_only"
         with self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO networks (
-                    network_id, network_name, owner_device_id, status,
-                    merged_into_network_id, approval_policy, created_timestamp, updated_timestamp
-                ) VALUES (?, ?, ?, 'ACTIVE', NULL, 'all_members', ?, ?)
+                    network_id, network_name, owner_device_id,
+                    head_device_id, head_snow_id, head_device_name,
+                    status, merged_into_network_id, approval_policy,
+                    created_timestamp, updated_timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, ?)
                 ON CONFLICT(network_id) DO UPDATE SET
                     status = 'ACTIVE',
+                    head_device_id = COALESCE(NULLIF(networks.head_device_id, ''), excluded.head_device_id),
                     merged_into_network_id = NULL,
                     updated_timestamp = excluded.updated_timestamp;
                 """,
-                (clean_net, clean_name, clean_owner, now_str, now_str),
+                (clean_net, clean_name, clean_owner, clean_owner, clean_snow, clean_hname, clean_pol, now_str, now_str),
             )
         for m_id in sorted({str(m).strip() for m in member_ids if str(m or "").strip()}):
             self.add_network_membership(
                 clean_net,
                 m_id,
-                role="owner" if m_id == clean_owner else "member",
+                role="head" if m_id == clean_owner else "member",
+                permission_profile="full_control" if m_id == clean_owner else None,
             )
         return clean_net
+
+    def create_network(
+        self,
+        network_name: str,
+        head_device_id: str,
+        head_snow_id: str = "",
+        head_device_name: str = "",
+        network_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Explicitly create a new canonical SNW-NET-XXXXXXXX network with creator as Network Head."""
+        clean_name = str(network_name or "").strip() or "My SNOW Network"
+        clean_head = str(head_device_id or "").strip()
+        if not clean_head:
+            raise ValueError("head_device_id is required to create a network.")
+        clean_snow = str(head_snow_id or "").strip().upper()
+        clean_hname = str(head_device_name or "").strip()
+        target_id = (
+            str(network_id).strip().upper()
+            if network_id is not None and str(network_id).strip()
+            else generate_canonical_network_id()
+        )
+        if not is_valid_network_id(target_id):
+            raise ValueError(f"Invalid canonical network_id '{target_id}'. Expected SNW-NET-XXXXXXXX.")
+
+        now_str = current_utc_timestamp()
+        with self._lock:
+            self._insert_active_network_unlocked(
+                network_id=target_id,
+                network_name=clean_name,
+                owner_device_id=clean_head,
+                member_ids=[clean_head],
+                now_str=now_str,
+                head_snow_id=clean_snow,
+                head_device_name=clean_hname,
+                approval_policy="head_only",
+            )
+            with self._get_connection() as conn:
+                if conn.execute("SELECT 1 FROM network_identity LIMIT 1;").fetchone() is None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO network_identity (network_id, network_name, owner_id, created_timestamp) VALUES (?, ?, ?, ?);",
+                        (target_id, clean_name, clean_head, now_str),
+                    )
+        net = self.get_network(target_id)
+        assert net is not None
+        return net
+
+    def transfer_network_head(
+        self,
+        network_id: str,
+        current_head_device_id: str,
+        new_head_device_id: str,
+        new_head_snow_id: str = "",
+        new_head_device_name: str = "",
+    ) -> dict[str, Any]:
+        """Atomically transfer Network Head authority to another active member."""
+        clean_net = str(network_id or "").strip().upper()
+        clean_cur = str(current_head_device_id or "").strip()
+        clean_new = str(new_head_device_id or "").strip()
+        if not is_valid_network_id(clean_net):
+            raise ValueError(f"Invalid canonical network_id '{network_id}'.")
+        if not clean_cur or not clean_new:
+            raise ValueError("current_head_device_id and new_head_device_id are required.")
+
+        now_str = current_utc_timestamp()
+        with self._lock, self._get_connection() as conn:
+            net_row = conn.execute(
+                "SELECT * FROM networks WHERE network_id = ? AND status = 'ACTIVE';",
+                (clean_net,),
+            ).fetchone()
+            if not net_row:
+                raise KeyError(f"Active network '{clean_net}' not found.")
+            actual_head = str(net_row["head_device_id"] or net_row["owner_device_id"] or "").strip()
+            if actual_head != clean_cur:
+                raise PermissionError("HEAD_AUTHORITY_REQUIRED: Only the current Network Head can transfer Head role.")
+
+            tgt_mem = conn.execute(
+                "SELECT * FROM network_memberships WHERE network_id = ? AND device_id = ? AND status = 'ACTIVE';",
+                (clean_net, clean_new),
+            ).fetchone()
+            if not tgt_mem:
+                raise ValueError(f"Target device '{clean_new}' is not an active member of network '{clean_net}'.")
+
+            peer_meta = self._lookup_paired_meta_map(conn).get(clean_new, {})
+            resolved_snow = str(new_head_snow_id or peer_meta.get("snow_id") or "").strip().upper()
+            resolved_name = str(new_head_device_name or peer_meta.get("device_name") or "").strip()
+
+            conn.execute(
+                """
+                UPDATE networks
+                SET head_device_id = ?,
+                    owner_device_id = ?,
+                    head_snow_id = ?,
+                    head_device_name = ?,
+                    updated_timestamp = ?
+                WHERE network_id = ?;
+                """,
+                (clean_new, clean_new, resolved_snow, resolved_name, now_str, clean_net),
+            )
+            conn.execute(
+                "UPDATE network_memberships SET role = 'member' WHERE network_id = ? AND device_id != ? AND status = 'ACTIVE';",
+                (clean_net, clean_new),
+            )
+            conn.execute(
+                "UPDATE network_memberships SET role = 'head', permission_profile = COALESCE(permission_profile, 'full_control') WHERE network_id = ? AND device_id = ?;",
+                (clean_net, clean_new),
+            )
+            ni_row = conn.execute(
+                "SELECT network_id FROM network_identity WHERE network_id = ?;",
+                (clean_net,),
+            ).fetchone()
+            if ni_row:
+                conn.execute(
+                    "UPDATE network_identity SET owner_id = ? WHERE network_id = ?;",
+                    (clean_new, clean_net),
+                )
+
+        updated = self.get_network(clean_net)
+        assert updated is not None
+        return updated
+
+    def remove_network_member(
+        self,
+        network_id: str,
+        target_device_id: str,
+        acting_device_id: str,
+    ) -> dict[str, Any]:
+        """Remove a member (Head-only) or leave network (self), auto-promoting next Head or dissolving."""
+        clean_net = str(network_id or "").strip().upper()
+        clean_target = str(target_device_id or "").strip()
+        clean_actor = str(acting_device_id or "").strip()
+        if not is_valid_network_id(clean_net):
+            raise ValueError(f"Invalid canonical network_id '{network_id}'.")
+        if not clean_target or not clean_actor:
+            raise ValueError("target_device_id and acting_device_id are required.")
+
+        now_str = current_utc_timestamp()
+        promoted_head: Optional[str] = None
+        dissolved = False
+        new_status = "LEFT" if clean_actor == clean_target else "REMOVED"
+
+        with self._lock, self._get_connection() as conn:
+            net_row = conn.execute(
+                "SELECT * FROM networks WHERE network_id = ? AND status = 'ACTIVE';",
+                (clean_net,),
+            ).fetchone()
+            if not net_row:
+                raise KeyError(f"Active network '{clean_net}' not found.")
+            cur_head = str(net_row["head_device_id"] or net_row["owner_device_id"] or "").strip()
+            if clean_actor != cur_head and clean_actor != clean_target:
+                raise PermissionError("HEAD_AUTHORITY_REQUIRED: Only the Network Head can remove another member.")
+
+            mem_row = conn.execute(
+                "SELECT status FROM network_memberships WHERE network_id = ? AND device_id = ?;",
+                (clean_net, clean_target),
+            ).fetchone()
+            if not mem_row and clean_target != cur_head:
+                raise KeyError(f"Device '{clean_target}' is not a member of network '{clean_net}'.")
+            if mem_row and str(mem_row["status"] or "") != "ACTIVE" and clean_target != cur_head:
+                raise KeyError(f"Device '{clean_target}' is not an active member of network '{clean_net}'.")
+
+            conn.execute(
+                """
+                INSERT INTO network_memberships (
+                    network_id, device_id, role, permission_profile, status, joined_timestamp
+                ) VALUES (?, ?, 'member', NULL, ?, ?)
+                ON CONFLICT(network_id, device_id) DO UPDATE SET
+                    status = excluded.status,
+                    role = 'member';
+                """,
+                (clean_net, clean_target, new_status, now_str),
+            )
+
+            # Detach paired_devices primary network_id if it referenced this network
+            pd_row = conn.execute(
+                "SELECT network_id FROM paired_devices WHERE device_id = ?;",
+                (clean_target,),
+            ).fetchone()
+            if pd_row and str(pd_row["network_id"] or "").strip().upper() == clean_net:
+                other_net_row = conn.execute(
+                    """
+                    SELECT m.network_id FROM network_memberships m
+                    JOIN networks n ON n.network_id = m.network_id
+                    WHERE m.device_id = ? AND m.status = 'ACTIVE' AND n.status = 'ACTIVE' AND m.network_id != ?
+                    ORDER BY m.joined_timestamp ASC LIMIT 1;
+                    """,
+                    (clean_target, clean_net),
+                ).fetchone()
+                if other_net_row:
+                    conn.execute(
+                        "UPDATE paired_devices SET network_id = ?, relationship = 'member' WHERE device_id = ?;",
+                        (str(other_net_row["network_id"]), clean_target),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE paired_devices SET network_id = NULL, relationship = 'direct_peer' WHERE device_id = ?;",
+                        (clean_target,),
+                    )
+
+            remaining = conn.execute(
+                """
+                SELECT device_id, joined_timestamp
+                FROM network_memberships
+                WHERE network_id = ? AND status = 'ACTIVE'
+                ORDER BY joined_timestamp ASC, device_id ASC;
+                """,
+                (clean_net,),
+            ).fetchall()
+
+            if not remaining:
+                dissolved = True
+                conn.execute(
+                    "UPDATE networks SET status = 'DISSOLVED', updated_timestamp = ? WHERE network_id = ?;",
+                    (now_str, clean_net),
+                )
+                conn.execute(
+                    "DELETE FROM network_identity WHERE network_id = ?;",
+                    (clean_net,),
+                )
+            elif clean_target == cur_head:
+                promoted_head = str(remaining[0]["device_id"]).strip()
+                peer_meta = self._lookup_paired_meta_map(conn).get(promoted_head, {})
+                next_snow = str(peer_meta.get("snow_id") or "").strip().upper()
+                next_name = str(peer_meta.get("device_name") or "").strip()
+                conn.execute(
+                    """
+                    UPDATE networks
+                    SET head_device_id = ?,
+                        owner_device_id = ?,
+                        head_snow_id = ?,
+                        head_device_name = ?,
+                        updated_timestamp = ?
+                    WHERE network_id = ?;
+                    """,
+                    (promoted_head, promoted_head, next_snow, next_name, now_str, clean_net),
+                )
+                conn.execute(
+                    "UPDATE network_memberships SET role = 'head', permission_profile = COALESCE(permission_profile, 'full_control') WHERE network_id = ? AND device_id = ?;",
+                    (clean_net, promoted_head),
+                )
+                if conn.execute("SELECT 1 FROM network_identity WHERE network_id = ?;", (clean_net,)).fetchone():
+                    conn.execute(
+                        "UPDATE network_identity SET owner_id = ? WHERE network_id = ?;",
+                        (promoted_head, clean_net),
+                    )
+            else:
+                conn.execute(
+                    "UPDATE networks SET updated_timestamp = ? WHERE network_id = ?;",
+                    (now_str, clean_net),
+                )
+
+        return {
+            "network_id": clean_net,
+            "removed_device_id": clean_target,
+            "action": new_status,
+            "promoted_head_device_id": promoted_head,
+            "dissolved": dissolved,
+            "network": self.get_network(clean_net),
+        }
+
+    def create_network_join_request(
+        self,
+        *,
+        network_id: str,
+        candidate_device_id: str,
+        candidate_device_name: str = "",
+        candidate_snow_id: str = "",
+        candidate_public_key: str = "",
+        candidate_cert_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Create or idempotently reuse a pending Head-approval Join Network request."""
+        clean_net = str(network_id or "").strip().upper()
+        clean_cand = str(candidate_device_id or "").strip()
+        if not is_valid_network_id(clean_net):
+            raise ValueError(f"Invalid canonical network_id '{network_id}'.")
+        if not clean_cand:
+            raise ValueError("candidate_device_id is required.")
+
+        now_str = current_utc_timestamp()
+        with self._lock, self._get_connection() as conn:
+            net_row = conn.execute(
+                "SELECT * FROM networks WHERE network_id = ? AND status = 'ACTIVE';",
+                (clean_net,),
+            ).fetchone()
+            if not net_row:
+                raise KeyError(f"Active network '{clean_net}' not found.")
+            existing = conn.execute(
+                """
+                SELECT * FROM network_join_requests
+                WHERE network_id = ? AND candidate_device_id = ? AND status = 'PENDING'
+                ORDER BY created_timestamp DESC LIMIT 1;
+                """,
+                (clean_net, clean_cand),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+            req_id = f"njr_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                """
+                INSERT INTO network_join_requests (
+                    request_id, network_id, candidate_device_id, candidate_device_name,
+                    candidate_snow_id, candidate_public_key, candidate_cert_fingerprint,
+                    status, created_timestamp, resolved_timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, NULL);
+                """,
+                (
+                    req_id,
+                    clean_net,
+                    clean_cand,
+                    str(candidate_device_name or clean_cand).strip(),
+                    str(candidate_snow_id or "").strip().upper(),
+                    str(candidate_public_key or "").strip(),
+                    str(candidate_cert_fingerprint or "").strip().upper(),
+                    now_str,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM network_join_requests WHERE request_id = ?;",
+                (req_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_network_join_request(self, request_id: str) -> Optional[dict[str, Any]]:
+        """Retrieve a specific join request by request_id."""
+        clean_rid = str(request_id or "").strip()
+        if not clean_rid:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM network_join_requests WHERE request_id = ?;",
+                (clean_rid,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_network_join_requests(
+        self,
+        network_id: Optional[str] = None,
+        status: Optional[str] = "PENDING",
+    ) -> list[dict[str, Any]]:
+        """List network join requests optionally filtered by network_id and status."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if network_id:
+            clauses.append("network_id = ?")
+            params.append(str(network_id).strip().upper())
+        if status:
+            clauses.append("status = ?")
+            params.append(str(status).strip().upper())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM network_join_requests {where_sql} ORDER BY created_timestamp DESC;",
+                tuple(params),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def resolve_network_join_request(
+        self,
+        request_id: str,
+        acting_head_device_id: str,
+        approve: bool,
+    ) -> dict[str, Any]:
+        """Approve or deny a pending network join request (enforcing Head authority)."""
+        clean_rid = str(request_id or "").strip()
+        clean_head = str(acting_head_device_id or "").strip()
+        if not clean_rid or not clean_head:
+            raise ValueError("request_id and acting_head_device_id are required.")
+
+        now_str = current_utc_timestamp()
+        with self._lock, self._get_connection() as conn:
+            req_row = conn.execute(
+                "SELECT * FROM network_join_requests WHERE request_id = ?;",
+                (clean_rid,),
+            ).fetchone()
+            if not req_row:
+                raise KeyError(f"Join request '{clean_rid}' not found.")
+            if str(req_row["status"] or "") != "PENDING":
+                raise ValueError(f"Join request '{clean_rid}' is already {req_row['status']}.")
+
+            clean_net = str(req_row["network_id"] or "").strip().upper()
+            net_row = conn.execute(
+                "SELECT * FROM networks WHERE network_id = ? AND status = 'ACTIVE';",
+                (clean_net,),
+            ).fetchone()
+            if not net_row:
+                raise KeyError(f"Active network '{clean_net}' not found.")
+            actual_head = str(net_row["head_device_id"] or net_row["owner_device_id"] or "").strip()
+            if actual_head != clean_head:
+                raise PermissionError("HEAD_AUTHORITY_REQUIRED: Only the Network Head can approve or deny join requests.")
+
+            new_status = "APPROVED" if approve else "DENIED"
+            conn.execute(
+                "UPDATE network_join_requests SET status = ?, resolved_timestamp = ? WHERE request_id = ?;",
+                (new_status, now_str, clean_rid),
+            )
+            cand_dev = str(req_row["candidate_device_id"] or "").strip()
+
+        if approve and cand_dev:
+            self.add_network_membership(clean_net, cand_dev, role="member")
+            self._sync_paired_device_default_network_if_unassigned(cand_dev, clean_net)
+
+        updated_req = self.get_network_join_request(clean_rid)
+        assert updated_req is not None
+        updated_req["network"] = self.get_network(clean_net)
+        return updated_req
 
     def _sync_paired_device_default_network_if_unassigned(self, device_id: str, network_id: str) -> None:
         """Assign network_id on paired_devices only if the device exists and is standalone/direct_peer."""
@@ -2799,8 +3397,12 @@ class DatabaseManager:
         allowed_capabilities_json: str = "[]",
         allowed_device_ids_json: str = "[]",
         grant_ttl_seconds: int = 86400,
+        max_uses: int = 10,
+        permission_tier: Optional[str] = None,
     ) -> None:
-        """Store a new mutual federation invitation."""
+        """Store a new mutual federation invitation or time-boxed bridge code."""
+        clamped_uses = max(1, min(10, int(max_uses)))
+        clean_tier = str(permission_tier or "").strip().lower()
         with self._get_connection() as conn:
             conn.execute(
                 """
@@ -2808,8 +3410,9 @@ class DatabaseManager:
                     invite_id, network_id, network_name, code_hash,
                     cert_fingerprint, created_timestamp, expires_timestamp,
                     ttl_seconds, status, allowed_capabilities_json,
-                    allowed_device_ids_json, grant_ttl_seconds, attempts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 0);
+                    allowed_device_ids_json, grant_ttl_seconds, attempts,
+                    max_uses, uses_count, permission_tier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 0, ?, 0, ?);
                 """,
                 (
                     invite_id,
@@ -2823,6 +3426,8 @@ class DatabaseManager:
                     allowed_capabilities_json,
                     allowed_device_ids_json,
                     grant_ttl_seconds,
+                    clamped_uses,
+                    clean_tier,
                 ),
             )
 
@@ -2838,14 +3443,72 @@ class DatabaseManager:
                 return None
             return dict(row)
 
+    def list_pending_federation_invitations(self, network_id: Optional[str] = None) -> list[dict[str, Any]]:
+        """List active PENDING federation invitations / bridge codes."""
+        with self._get_connection() as conn:
+            if network_id:
+                rows = conn.execute(
+                    "SELECT * FROM federation_invitations WHERE status = 'PENDING' AND network_id = ? ORDER BY created_timestamp DESC;",
+                    (str(network_id).strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM federation_invitations WHERE status = 'PENDING' ORDER BY created_timestamp DESC;"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def revoke_pending_federation_invitations(self, network_id: Optional[str] = None) -> int:
+        """Atomically revoke all PENDING federation invitations (optionally scoped to network_id)."""
+        with self._get_connection() as conn:
+            if network_id:
+                cur = conn.execute(
+                    "UPDATE federation_invitations SET status = 'REVOKED' WHERE status = 'PENDING' AND network_id = ?;",
+                    (str(network_id).strip(),),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE federation_invitations SET status = 'REVOKED' WHERE status = 'PENDING';"
+                )
+            return int(cur.rowcount or 0)
+
     def update_federation_invitation_status(self, invite_id: str, status: str) -> bool:
-        """Update invitation status (e.g. ACCEPTED, EXPIRED, REVOKED)."""
+        """Update invitation status (e.g. ACCEPTED, EXHAUSTED, EXPIRED, REVOKED)."""
         with self._get_connection() as conn:
             cur = conn.execute(
                 "UPDATE federation_invitations SET status = ? WHERE invite_id = ?;",
                 (status, invite_id),
             )
             return cur.rowcount > 0
+
+    def increment_federation_invitation_uses(self, invite_id: str) -> dict[str, Any]:
+        """Atomically increment uses_count and transition status when exhausted."""
+        with self._lock, self._get_connection() as conn:
+            conn.execute(
+                "UPDATE federation_invitations SET uses_count = COALESCE(uses_count, 0) + 1 WHERE invite_id = ?;",
+                (invite_id,),
+            )
+            row = conn.execute(
+                "SELECT uses_count, max_uses, status FROM federation_invitations WHERE invite_id = ?;",
+                (invite_id,),
+            ).fetchone()
+            if not row:
+                return {"uses_count": 0, "max_uses": 1, "status": "NOT_FOUND", "remaining_uses": 0}
+            uses = int(row["uses_count"] or 0)
+            max_u = max(1, int(row["max_uses"] or 1))
+            status = str(row["status"] or "PENDING")
+            if uses >= max_u and status == "PENDING":
+                new_status = "ACCEPTED" if max_u <= 1 else "EXHAUSTED"
+                conn.execute(
+                    "UPDATE federation_invitations SET status = ? WHERE invite_id = ?;",
+                    (new_status, invite_id),
+                )
+                status = new_status
+            return {
+                "uses_count": uses,
+                "max_uses": max_u,
+                "status": status,
+                "remaining_uses": max(0, max_u - uses),
+            }
 
     def increment_federation_invitation_attempts(self, invite_id: str) -> int:
         """Atomically increment the verification attempts counter for a specific invitation.
@@ -4064,6 +4727,8 @@ def _attach_clear_trust_method() -> None:
                 "oauth_clients",
                 "federation_grants",
                 "federation_invitations",
+                "network_join_requests",
+                "network_memberships",
                 "network_merge_proposals",
                 "network_identity",
                 "networks",

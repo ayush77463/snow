@@ -1103,13 +1103,45 @@ class SnowUiRepository private constructor(private val appContext: Context) {
     private val _pendingMembershipProposals = MutableStateFlow<List<PendingMembershipProposal>>(emptyList())
     val pendingMembershipProposals: StateFlow<List<PendingMembershipProposal>> = _pendingMembershipProposals.asStateFlow()
 
-    private val _selectedPairingMode = MutableStateFlow("join_network")
+    private val _selectedPairingMode = MutableStateFlow("pair_only")
     val selectedPairingMode: StateFlow<String> = _selectedPairingMode.asStateFlow()
+
+    private val _pendingJoinRequests = MutableStateFlow<List<org.snow.network.NetworkJoinRequestRecord>>(emptyList())
+    val pendingJoinRequests: StateFlow<List<org.snow.network.NetworkJoinRequestRecord>> = _pendingJoinRequests.asStateFlow()
+
+    private val _activeJoinInvite = MutableStateFlow<NetworkJoinInvite?>(null)
+    val activeJoinInvite: StateFlow<NetworkJoinInvite?> = _activeJoinInvite.asStateFlow()
+
+    fun clearActiveJoinInvite() {
+        _activeJoinInvite.value = null
+    }
+
+    private val _joinNetworkStatus = MutableStateFlow<String?>(null)
+    val joinNetworkStatus: StateFlow<String?> = _joinNetworkStatus.asStateFlow()
+
+    private val _activeBridgeInvite = MutableStateFlow<org.snow.network.FederationBridgeCode?>(null)
+    val activeBridgeInvite: StateFlow<org.snow.network.FederationBridgeCode?> = _activeBridgeInvite.asStateFlow()
+
+    private val _federationGrants = MutableStateFlow<List<Map<String, Any?>>>(emptyList())
+    val federationGrants: StateFlow<List<Map<String, Any?>>> = _federationGrants.asStateFlow()
+
+    private val fallbackConsentEngine by lazy { org.snow.network.NetworkConsentEngine(identity.deviceId) }
+    private val fallbackFederationManager by lazy { org.snow.network.FederationBridgeManager() }
+
+    internal var hubRoutingRefreshHookForTest: (() -> Unit)? = null
+    internal var customJoinNetworkExecutorForTest: ((networkId: String, pin: String?, qrJson: String?, onComplete: (Boolean, String, String?) -> Unit) -> Unit)? = null
+    internal var customFederationHandshakeExecutorForTest: ((targetNetworkId: String, code: String, tier: String, onComplete: (Boolean, Map<String, Any?>?, String?) -> Unit) -> Unit)? = null
+
+    internal fun activeConsentEngine(): org.snow.network.NetworkConsentEngine =
+        serviceRef?.peerHostManager?.getOrInitConsentEngine(identity.deviceId) ?: fallbackConsentEngine
+
+    internal fun activeFederationManager(): org.snow.network.FederationBridgeManager =
+        serviceRef?.peerHostManager?.federationBridgeManager ?: fallbackFederationManager
 
     fun setSelectedPairingMode(mode: String) {
         val norm = when (mode.trim().lowercase()) {
-            "pair_only", "join_network", "invite_peers" -> mode.trim().lowercase()
-            else -> "join_network"
+            "pair_only", "join_network", "invite_peers", "merge_network" -> mode.trim().lowercase()
+            else -> "pair_only"
         }
         _selectedPairingMode.value = norm
     }
@@ -1309,39 +1341,1036 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             .edit().putString("network_ids_csv", clean.joinToString(",")).apply()
     }
 
+    private fun persistNetworksSnapshot(summaries: List<SnowNetworkSummary>) {
+        val arr = org.json.JSONArray()
+        for (s in summaries) {
+            val obj = org.json.JSONObject().apply {
+                put("network_id", s.networkId)
+                put("network_name", s.networkName)
+                put("approval_policy", s.approvalPolicy)
+                put("head_device_id", s.headDeviceId)
+                put("head_snow_id", s.headSnowId)
+                put("head_device_name", s.headDeviceName)
+                put("join_policy", s.joinPolicy)
+                put("member_ids", org.json.JSONArray(s.memberDeviceIds))
+                val mArr = org.json.JSONArray()
+                for (m in s.members) {
+                    mArr.put(org.json.JSONObject().apply {
+                        put("device_id", m.deviceId)
+                        put("snow_id", m.snowId)
+                        put("device_name", m.deviceName)
+                        put("device_type", m.deviceType)
+                        put("is_head", m.isHead)
+                        put("role", m.role)
+                    })
+                }
+                put("members", mArr)
+            }
+            arr.put(obj)
+        }
+        appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE)
+            .edit().putString("networks_json", arr.toString()).apply()
+    }
+
+    private fun loadPersistedNetworks() {
+        val prefs = appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE)
+        val raw = prefs.getString("networks_json", null)
+        if (raw.isNullOrBlank()) return
+        try {
+            val arr = org.json.JSONArray(raw)
+            val eng = activeConsentEngine()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val nid = obj.optString("network_id").trim().uppercase()
+                if (!nid.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))) continue
+                val membersList = mutableListOf<Map<String, Any?>>()
+                val mArr = obj.optJSONArray("members")
+                if (mArr != null) {
+                    for (j in 0 until mArr.length()) {
+                        val mo = mArr.optJSONObject(j) ?: continue
+                        membersList.add(
+                            mapOf(
+                                "device_id" to mo.optString("device_id"),
+                                "snow_id" to mo.optString("snow_id"),
+                                "device_name" to mo.optString("device_name"),
+                                "device_type" to mo.optString("device_type", "android")
+                            )
+                        )
+                    }
+                }
+                val idList = mutableListOf<String>()
+                obj.optJSONArray("member_ids")?.let { idArr ->
+                    for (j in 0 until idArr.length()) {
+                        idArr.optString(j).trim().takeIf { it.isNotEmpty() }?.let { idList.add(it) }
+                    }
+                }
+                eng.applyRosterSync(
+                    senderDeviceId = null,
+                    rosterMap = mapOf(
+                        "network_id" to nid,
+                        "network_name" to obj.optString("network_name", "SNOW Network"),
+                        "head_device_id" to obj.optString("head_device_id"),
+                        "head_snow_id" to obj.optString("head_snow_id"),
+                        "head_device_name" to obj.optString("head_device_name"),
+                        "join_policy" to obj.optString("join_policy", "head_only"),
+                        "members" to membersList,
+                        "member_ids" to idList
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun persistFederationGrantsSnapshot() {
+        val raw = activeFederationManager().exportGrantsJson()
+        appContext.getSharedPreferences("snow_federation_state", Context.MODE_PRIVATE)
+            .edit().putString("grants_json", raw).apply()
+        _federationGrants.value = activeFederationManager().listGrants(activeOnly = false).map { it.toMap() }
+    }
+
+    private fun loadPersistedFederationGrants() {
+        val raw = appContext.getSharedPreferences("snow_federation_state", Context.MODE_PRIVATE)
+            .getString("grants_json", null)
+        if (!raw.isNullOrBlank()) {
+            activeFederationManager().importGrantsJson(raw)
+        }
+        _federationGrants.value = activeFederationManager().listGrants(activeOnly = false).map { it.toMap() }
+    }
+
+    fun getActiveFederatedNetworkIds(): List<String> =
+        activeFederationManager().getActiveFederatedNetworkIds()
+
+    fun refreshRoutingOnHub() {
+        appContext.getSharedPreferences("snow_relay_security", Context.MODE_PRIVATE)
+            .edit().remove("relay_hub_token_routing_sig").apply()
+        hubRoutingRefreshHookForTest?.invoke()
+        serviceRef?.triggerHubRoutingRefresh()
+    }
+
     fun getStoredApprovalPolicy(networkId: String): String {
         return org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS
     }
 
+    private fun toSnowNetworkSummary(raw: Map<*, *>): SnowNetworkSummary? {
+        val nid = (raw["network_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: return null
+        val netName = (raw["network_name"] as? String)?.trim()?.ifBlank { "SNOW Network" } ?: "SNOW Network"
+        val headId = ((raw["head_device_id"] as? String) ?: (raw["owner_device_id"] as? String))?.trim().orEmpty()
+        val headSnow = (raw["head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
+        val headName = (raw["head_device_name"] as? String)?.trim().orEmpty()
+        val joinPol = (raw["join_policy"] as? String)?.trim()?.lowercase()?.ifBlank { "head_only" } ?: "head_only"
+        val localSnow = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
+        val rawMembers = raw["members"] as? List<*>
+        val memberSummaries = mutableListOf<SnowNetworkMemberSummary>()
+        val memberIds = linkedSetOf<String>()
+        rawMembers?.forEach { entry ->
+            when (entry) {
+                is Map<*, *> -> {
+                    val did = (entry["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
+                    memberIds.add(did)
+                    val mSnow = (entry["snow_id"] as? String)?.trim()?.uppercase().orEmpty()
+                    val mName = (entry["device_name"] as? String)?.trim()?.ifBlank { did }
+                        ?: _savedDevices.value.firstOrNull { it.deviceId.equals(did, true) }?.deviceName
+                        ?: if (did == identity.deviceId) identity.deviceName else did
+                    val mType = (entry["device_type"] as? String)?.trim()?.lowercase()?.ifBlank { "android" } ?: "android"
+                    val isHeadMem = (entry["is_head"] as? Boolean) == true ||
+                        (entry["role"] as? String)?.equals("head", ignoreCase = true) == true ||
+                        (entry["role"] as? String)?.equals("owner", ignoreCase = true) == true ||
+                        (headId.isNotBlank() && did == headId)
+                    memberSummaries.add(
+                        SnowNetworkMemberSummary(
+                            deviceId = did,
+                            snowId = mSnow.ifBlank { if (did == identity.deviceId) localSnow else "" },
+                            deviceName = mName,
+                            deviceType = mType,
+                            isHead = isHeadMem,
+                            role = if (isHeadMem) "head" else "member"
+                        )
+                    )
+                }
+                else -> {
+                    val did = entry?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
+                    memberIds.add(did)
+                    val isH = headId.isNotBlank() && did == headId
+                    val savedMatch = _savedDevices.value.firstOrNull { it.deviceId.equals(did, true) }
+                    memberSummaries.add(
+                        SnowNetworkMemberSummary(
+                            deviceId = did,
+                            snowId = savedMatch?.snowId.orEmpty(),
+                            deviceName = savedMatch?.deviceName ?: if (did == identity.deviceId) identity.deviceName else did,
+                            deviceType = savedMatch?.deviceType ?: "android",
+                            isHead = isH,
+                            role = if (isH) "head" else "member"
+                        )
+                    )
+                }
+            }
+        }
+        val rawIds = raw["member_ids"] as? List<*>
+        rawIds?.forEach { item ->
+            val did = item?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
+            if (memberIds.add(did)) {
+                val isH = headId.isNotBlank() && did == headId
+                val savedMatch = _savedDevices.value.firstOrNull { it.deviceId.equals(did, true) }
+                memberSummaries.add(
+                    SnowNetworkMemberSummary(
+                        deviceId = did,
+                        snowId = savedMatch?.snowId.orEmpty(),
+                        deviceName = savedMatch?.deviceName ?: if (did == identity.deviceId) identity.deviceName else did,
+                        deviceType = savedMatch?.deviceType ?: "android",
+                        isHead = isH,
+                        role = if (isH) "head" else "member"
+                    )
+                )
+            }
+        }
+        val effHead = headId.ifBlank { memberSummaries.firstOrNull { it.isHead }?.deviceId ?: memberIds.firstOrNull().orEmpty() }
+        val effHeadName = headName.ifBlank {
+            memberSummaries.firstOrNull { it.deviceId == effHead }?.deviceName
+                ?: if (effHead == identity.deviceId) identity.deviceName else effHead
+        }
+        val effHeadSnow = headSnow.ifBlank {
+            memberSummaries.firstOrNull { it.deviceId == effHead }?.snowId
+                ?: if (effHead == identity.deviceId) localSnow else ""
+        }
+        val normalizedMembers = memberSummaries.map { m ->
+            val isH = effHead.isNotBlank() && m.deviceId == effHead
+            m.copy(isHead = isH, role = if (isH) "head" else "member")
+        }
+        val isLocalHead = effHead.isNotBlank() && effHead.equals(identity.deviceId, ignoreCase = true)
+        return SnowNetworkSummary(
+            networkId = nid,
+            approvalPolicy = (raw["approval_policy"] as? String)?.trim()?.lowercase()
+                ?: org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS,
+            memberDeviceIds = memberIds.toList(),
+            networkName = netName,
+            headDeviceId = effHead,
+            headSnowId = effHeadSnow,
+            headDeviceName = effHeadName,
+            isLocalHead = isLocalHead,
+            members = normalizedMembers,
+            joinPolicy = joinPol
+        )
+    }
+
     fun syncNetworksStateFromLocalData() {
-        val hostNets = serviceRef?.peerHostManager?.listConsentNetworks().orEmpty()
+        val hostNets = activeConsentEngine().listNetworksForDevice(identity.deviceId).map { it.toMap() }
         val hostByNetId = linkedMapOf<String, SnowNetworkSummary>()
         for (raw in hostNets) {
-            val nid = (raw["network_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: continue
-            @Suppress("UNCHECKED_CAST")
-            val mIds = ((raw["member_ids"] as? List<*>) ?: emptyList<Any>()).mapNotNull { it?.toString()?.trim() }.filter { it.isNotEmpty() }
-            hostByNetId[nid] = SnowNetworkSummary(
-                networkId = nid,
-                approvalPolicy = org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS,
-                memberDeviceIds = mIds.distinct()
-            )
+            val summary = toSnowNetworkSummary(raw) ?: continue
+            hostByNetId[summary.networkId] = summary
         }
-        val allIds = (getAllEffectiveNetworkIds() + hostByNetId.keys).distinct()
+        val memberDeviceNets = _savedDevices.value.filter {
+            it.relationship.equals("member", true) &&
+                !it.networkId.isNullOrBlank()
+        }.mapNotNull { it.networkId?.trim()?.uppercase() }.distinct()
+        val adopted = _adoptedNetworkId.value?.trim()?.uppercase()?.takeIf {
+            it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
+        }
+        val allIds = (hostByNetId.keys + memberDeviceNets + listOfNotNull(adopted)).distinct()
         persistNetworkIdsSet(allIds)
+        val localSnow = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
         val summaries = allIds.map { netId ->
-            val fromDevices = _savedDevices.value.filter {
-                !it.relationship.equals("direct_peer", true) &&
-                    !it.relationship.equals("external_network", true) &&
-                    it.networkId.equals(netId, ignoreCase = true)
-            }.map { it.deviceId }
-            val hostMembers = hostByNetId[netId]?.memberDeviceIds.orEmpty()
-            SnowNetworkSummary(
-                networkId = netId,
-                approvalPolicy = org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS,
-                memberDeviceIds = (hostMembers + fromDevices + listOf(identity.deviceId)).filter { it.isNotBlank() }.distinct()
-            )
+            val existingHost = hostByNetId[netId]
+            if (existingHost != null) {
+                existingHost
+            } else {
+                val fromDevices = _savedDevices.value.filter {
+                    it.relationship.equals("member", true) && it.networkId.equals(netId, ignoreCase = true)
+                }
+                val memberIds = (fromDevices.map { it.deviceId } + listOf(identity.deviceId)).filter { it.isNotBlank() }.distinct()
+                val guessHead = fromDevices.firstOrNull { it.trustTier.equals("owner", true) }
+                val headId = guessHead?.deviceId ?: identity.deviceId
+                val headName = guessHead?.deviceName ?: identity.deviceName
+                val headSnow = guessHead?.snowId ?: if (headId == identity.deviceId) localSnow else ""
+                val members = memberIds.map { mid ->
+                    val sd = fromDevices.firstOrNull { it.deviceId == mid }
+                    val isH = mid == headId
+                    SnowNetworkMemberSummary(
+                        deviceId = mid,
+                        snowId = sd?.snowId ?: if (mid == identity.deviceId) localSnow else "",
+                        deviceName = sd?.deviceName ?: if (mid == identity.deviceId) identity.deviceName else mid,
+                        deviceType = sd?.deviceType ?: "android",
+                        isHead = isH,
+                        role = if (isH) "head" else "member"
+                    )
+                }
+                SnowNetworkSummary(
+                    networkId = netId,
+                    approvalPolicy = org.snow.network.NetworkConsentEngine.POLICY_ALL_MEMBERS,
+                    memberDeviceIds = memberIds,
+                    networkName = "SNOW Network",
+                    headDeviceId = headId,
+                    headSnowId = headSnow,
+                    headDeviceName = headName,
+                    isLocalHead = headId == identity.deviceId,
+                    members = members,
+                    joinPolicy = "head_only"
+                )
+            }
         }
         _networksState.value = summaries
+        persistNetworksSnapshot(summaries)
+    }
+
+    private fun broadcastNetworkActionToMembers(
+        memberIds: Collection<String>,
+        action: String,
+        payload: Map<String, Any?>
+    ) {
+        val targets = memberIds.map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals(identity.deviceId, ignoreCase = true) }
+            .distinct()
+        if (targets.isEmpty()) return
+        serviceRef?.peerHostManager?.broadcastControlActionToPeers(targets, action, payload)
+        targets.forEach { tid ->
+            val poolCli = serviceRef?.getConnectedPoolClient(tid)
+            if (poolCli != null) {
+                poolCli.sendRequest(action, payload) { _ -> }
+                return@forEach
+            }
+            val mainCli = serviceRef?.client
+            val mainAuth = mainCli?.authState?.value as? AuthState.Authenticated
+            if (mainCli != null && mainCli.connectionState.value == ConnectionState.CONNECTED &&
+                mainAuth != null && (mainAuth.peerDeviceId.equals(tid, true) || mainCli.activeTargetDeviceId().equals(tid, true))
+            ) {
+                mainCli.sendRequest(action, payload) { _ -> }
+                return@forEach
+            }
+            val rc = serviceRef?.relayClient
+            if (rc != null && rc.isHubAuthenticated() && rc.isPeerTunnelEstablished(tid)) {
+                rc.sendRequest(tid, action, payload) { _ -> }
+            }
+        }
+    }
+
+    @JvmOverloads
+    fun createNetwork(
+        name: String,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, SnowNetworkSummary?, String?) -> Unit)? = null
+    ) {
+        val localSnow = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
+        val res = activeConsentEngine().createExplicitNetwork(
+            name = name,
+            headDeviceId = identity.deviceId,
+            headSnowId = localSnow,
+            headDeviceName = identity.deviceName,
+            headDeviceType = "android",
+            principal = principal
+        )
+        if (!res.success || res.network == null) {
+            onComplete?.invoke(false, null, res.errorMessage ?: "Failed creating network.")
+            return
+        }
+        val net = res.network
+        adoptNetworkId(net.networkId)
+        persistNetworkIdsSet((getAllEffectiveNetworkIds() + net.networkId).distinct())
+        syncNetworksStateFromLocalData()
+        val summary = _networksState.value.firstOrNull { it.networkId == net.networkId } ?: toSnowNetworkSummary(net.toMap())
+        broadcastNetworkActionToMembers(net.memberDeviceIds, "network_roster_sync", net.toMap())
+        refreshRoutingOnHub()
+        appendLog("INFO", TAG, "Created network '${net.networkName}' (${net.networkId}) with local device as Network Head.")
+        onComplete?.invoke(true, summary, "Created network '${net.networkName}' (${net.networkId}).")
+    }
+
+    @JvmOverloads
+    fun transferNetworkHead(
+        networkId: String,
+        targetDeviceId: String,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        val cleanNet = networkId.trim().uppercase(Locale.ROOT)
+        val cleanTarget = targetDeviceId.trim()
+        val targetSaved = _savedDevices.value.firstOrNull { it.deviceId.equals(cleanTarget, ignoreCase = true) }
+        val res = activeConsentEngine().transferHead(
+            networkId = cleanNet,
+            actingDeviceId = identity.deviceId,
+            targetDeviceId = cleanTarget,
+            targetSnowId = targetSaved?.snowId.orEmpty(),
+            targetDeviceName = targetSaved?.deviceName.orEmpty(),
+            principal = principal
+        )
+        if (!res.success || res.network == null) {
+            onComplete?.invoke(false, res.errorMessage ?: "Failed transferring Network Head role.")
+            return
+        }
+        val rosterPayload = res.network.toMap().toMutableMap().apply {
+            put("event", "network_head_transfer")
+        }
+        syncNetworksStateFromLocalData()
+        broadcastNetworkActionToMembers(res.network.memberDeviceIds, "network_roster_sync", rosterPayload)
+        refreshRoutingOnHub()
+        appendLog("INFO", TAG, "Transferred Network Head for $cleanNet to $cleanTarget.")
+        onComplete?.invoke(true, "Transferred Network Head to ${res.network.headDeviceName.ifBlank { cleanTarget }}.")
+    }
+
+    @JvmOverloads
+    fun leaveNetwork(
+        networkId: String,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        val cleanNet = networkId.trim().uppercase(Locale.ROOT)
+        val eng = activeConsentEngine()
+        val beforeMembers = eng.getNetwork(cleanNet)?.memberDeviceIds?.toList().orEmpty()
+        val wasLocalHead = eng.isHead(cleanNet, identity.deviceId)
+        val res = eng.removeOrLeaveMember(
+            networkId = cleanNet,
+            actingDeviceId = identity.deviceId,
+            targetDeviceId = identity.deviceId,
+            principal = principal
+        )
+        if (!res.success) {
+            onComplete?.invoke(false, res.errorMessage ?: "Failed leaving network.")
+            return
+        }
+        if (!wasLocalHead) {
+            val headId = eng.getNetwork(cleanNet)?.effectiveHeadId()
+                ?: _networksState.value.firstOrNull { it.networkId == cleanNet }?.headDeviceId
+            if (!headId.isNullOrBlank() && headId != identity.deviceId) {
+                sendToActivePeerOrRelay(
+                    "network_member_remove",
+                    mapOf("network_id" to cleanNet, "member_id" to identity.deviceId),
+                    targetDeviceId = headId
+                ) { _ -> }
+            }
+        }
+        val rosterPayload = (res.network?.toMap() ?: mapOf(
+            "network_id" to cleanNet,
+            "dissolved" to true,
+            "removed_device_id" to identity.deviceId
+        )).toMutableMap().apply { put("event", "network_member_remove") }
+        if (wasLocalHead) {
+            broadcastNetworkActionToMembers(beforeMembers, "network_roster_sync", rosterPayload)
+        }
+        if (_adoptedNetworkId.value.equals(cleanNet, ignoreCase = true)) {
+            val remainingNet = eng.listNetworksForDevice(identity.deviceId).firstOrNull()?.networkId
+            applyHostNegotiatedNetworkId(remainingNet)
+        }
+        // Revert saved devices belonging exclusively to this network back to direct_peer
+        synchronized(savedDevicesLock) {
+            val updated = _savedDevices.value.map { dev ->
+                if (dev.networkId.equals(cleanNet, ignoreCase = true)) {
+                    dev.copy(relationship = "direct_peer", networkId = null)
+                } else {
+                    dev
+                }
+            }
+            _savedDevices.value = updated
+            appContext.getSharedPreferences("snow_paired_devices_v2", Context.MODE_PRIVATE)
+                .edit().putString("devices_json", serializeSavedDevices(updated)).apply()
+        }
+        _pendingJoinRequests.value = _pendingJoinRequests.value.filterNot { it.networkId.equals(cleanNet, true) }
+        syncNetworksStateFromLocalData()
+        refreshRoutingOnHub()
+        onComplete?.invoke(true, if (res.dissolved) "Left and dissolved network $cleanNet." else "Left network $cleanNet.")
+    }
+
+    @JvmOverloads
+    fun removeNetworkMember(
+        networkId: String,
+        memberId: String,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        val cleanNet = networkId.trim().uppercase(Locale.ROOT)
+        val cleanMem = memberId.trim()
+        val eng = activeConsentEngine()
+        val beforeMembers = eng.getNetwork(cleanNet)?.memberDeviceIds?.toList().orEmpty()
+        val res = eng.removeOrLeaveMember(
+            networkId = cleanNet,
+            actingDeviceId = identity.deviceId,
+            targetDeviceId = cleanMem,
+            principal = principal
+        )
+        if (!res.success) {
+            onComplete?.invoke(false, res.errorMessage ?: "Failed removing network member.")
+            return
+        }
+        val rosterPayload = (res.network?.toMap() ?: mapOf(
+            "network_id" to cleanNet,
+            "dissolved" to true,
+            "removed_device_id" to cleanMem
+        )).toMutableMap().apply { put("event", "network_member_remove") }
+        broadcastNetworkActionToMembers(beforeMembers, "network_roster_sync", rosterPayload)
+        synchronized(savedDevicesLock) {
+            val updated = _savedDevices.value.map { dev ->
+                if (dev.deviceId.equals(cleanMem, true) && dev.networkId.equals(cleanNet, true)) {
+                    dev.copy(relationship = "direct_peer", networkId = null)
+                } else {
+                    dev
+                }
+            }
+            _savedDevices.value = updated
+            appContext.getSharedPreferences("snow_paired_devices_v2", Context.MODE_PRIVATE)
+                .edit().putString("devices_json", serializeSavedDevices(updated)).apply()
+        }
+        if (cleanMem == identity.deviceId && _adoptedNetworkId.value.equals(cleanNet, true)) {
+            applyHostNegotiatedNetworkId(eng.listNetworksForDevice(identity.deviceId).firstOrNull()?.networkId)
+        }
+        syncNetworksStateFromLocalData()
+        refreshRoutingOnHub()
+        onComplete?.invoke(true, "Removed $cleanMem from $cleanNet.")
+    }
+
+    fun onInboundNetworkRosterSynced(senderId: String?, outcome: org.snow.network.NetworkConsentEngine.NetworkMutationResult) {
+        val netId = outcome.networkId ?: outcome.network?.networkId
+        if (outcome.dissolved || outcome.removedLocal) {
+            if (!netId.isNullOrBlank()) {
+                if (_adoptedNetworkId.value.equals(netId, ignoreCase = true)) {
+                    val nextNet = activeConsentEngine().listNetworksForDevice(identity.deviceId).firstOrNull()?.networkId
+                    applyHostNegotiatedNetworkId(nextNet)
+                }
+                synchronized(savedDevicesLock) {
+                    val updated = _savedDevices.value.map { dev ->
+                        if (dev.networkId.equals(netId, true)) dev.copy(relationship = "direct_peer", networkId = null) else dev
+                    }
+                    _savedDevices.value = updated
+                    appContext.getSharedPreferences("snow_paired_devices_v2", Context.MODE_PRIVATE)
+                        .edit().putString("devices_json", serializeSavedDevices(updated)).apply()
+                }
+            }
+        } else if (outcome.network != null) {
+            val net = outcome.network
+            if (identity.deviceId in net.memberDeviceIds) {
+                applyNonConflictingNetworkAdoption(net.networkId)
+                synchronized(savedDevicesLock) {
+                    val updated = _savedDevices.value.map { dev ->
+                        if (dev.deviceId in net.memberDeviceIds) {
+                            dev.copy(
+                                relationship = "member",
+                                networkId = net.networkId,
+                                trustTier = if (dev.deviceId == net.effectiveHeadId()) "owner" else "peer"
+                            )
+                        } else {
+                            dev
+                        }
+                    }
+                    _savedDevices.value = updated
+                    appContext.getSharedPreferences("snow_paired_devices_v2", Context.MODE_PRIVATE)
+                        .edit().putString("devices_json", serializeSavedDevices(updated)).apply()
+                }
+            }
+        }
+        syncNetworksStateFromLocalData()
+        refreshRoutingOnHub()
+    }
+
+    fun onInboundNetworkJoinRequest(req: org.snow.network.NetworkJoinRequestRecord) {
+        val cur = _pendingJoinRequests.value.filterNot { it.requestId == req.requestId }
+        _pendingJoinRequests.value = listOf(req) + cur
+        appendLog("INFO", TAG, "Pending Head join request from ${req.requesterName} (${req.requesterDeviceId}) for ${req.networkId}")
+    }
+
+    fun onInboundNetworkJoinDecision(payload: Map<String, Any?>) {
+        val status = (payload["status"] as? String)?.trim()?.uppercase().orEmpty()
+        val netId = (payload["network_id"] as? String)?.trim()?.uppercase().orEmpty()
+        if (status == "JOINED" || status == "APPROVED") {
+            _joinNetworkStatus.value = "Joined network $netId!"
+            if (netId.isNotBlank()) {
+                adoptNetworkId(netId)
+            }
+            syncNetworksStateFromLocalData()
+            refreshRoutingOnHub()
+        } else {
+            val reason = (payload["message"] as? String)?.takeIf { it.isNotBlank() }
+                ?: "Join request for $netId was declined by the Network Head."
+            _joinNetworkStatus.value = reason
+        }
+    }
+
+    @JvmOverloads
+    fun generateNetworkJoinCode(
+        networkId: String,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, NetworkJoinInvite?, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, null, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from generating Network Join codes.")
+            return
+        }
+        val cleanNet = networkId.trim().uppercase(Locale.ROOT)
+        val eng = activeConsentEngine()
+        val net = eng.getNetwork(cleanNet)
+        if (net == null) {
+            onComplete?.invoke(false, null, "NETWORK_NOT_FOUND: Network '$cleanNet' not found.")
+            return
+        }
+        if (net.effectiveHeadId() != identity.deviceId) {
+            onComplete?.invoke(false, null, "${org.snow.network.NetworkConsentEngine.ERR_HEAD_AUTHORITY_REQUIRED}: Only the Network Head can generate Join PIN/QR.")
+            return
+        }
+        val localSnow = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
+        val hostMgr = serviceRef?.peerHostManager
+        val hubBase = runCatching { getDefaultHubUrl(allowDevLoopback = allowDevLoopbackForTest) }.getOrNull()
+        val invite = if (hostMgr != null) {
+            val pair = hostMgr.generateNetworkJoinPinAndQr(
+                networkId = cleanNet,
+                networkName = net.networkName,
+                headDeviceId = identity.deviceId,
+                headSnowId = localSnow,
+                hubUrl = hubBase,
+                ttlMs = 120_000L
+            ) ?: run {
+                onComplete?.invoke(false, null, "Failed generating Network Join credentials.")
+                return
+            }
+            val (cred, initialQr, _) = pair
+            serviceRef?.ensureStandbyRelayForPairing()
+            NetworkJoinInvite(
+                networkId = cleanNet,
+                networkName = net.networkName,
+                pin = cred.pin,
+                handshakeToken = cred.handshakeToken,
+                qrJson = initialQr,
+                rendezvousId = cred.rendezvousId,
+                expiresAtMs = cred.expiresAtMs,
+                ttlSeconds = 120L
+            )
+        } else {
+            val now = System.currentTimeMillis()
+            val pinVal = String.format("%06d", java.security.SecureRandom().nextInt(1_000_000))
+            val tok = java.util.UUID.randomUUID().toString().replace("-", "")
+            val qr = org.json.JSONObject().apply {
+                put("v", 2)
+                put("kind", "network_join")
+                put("network_id", cleanNet)
+                put("network_name", net.networkName)
+                put("head_device_id", identity.deviceId)
+                if (localSnow.isNotBlank()) put("head_snow_id", localSnow)
+                put("pin", pinVal)
+                put("handshake_token", tok)
+                put("ips", org.json.JSONArray())
+                put("port", org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT)
+                hubBase?.let { put("hub_url", it) }
+                put("exp", (now + 120_000L) / 1000L)
+            }.toString()
+            NetworkJoinInvite(
+                networkId = cleanNet,
+                networkName = net.networkName,
+                pin = pinVal,
+                handshakeToken = tok,
+                qrJson = qr,
+                rendezvousId = null,
+                expiresAtMs = now + 120_000L,
+                ttlSeconds = 120L
+            )
+        }
+        _activeJoinInvite.value = invite
+        if (hostMgr != null) {
+            repoScope.launch(Dispatchers.IO) {
+                val rdvId = hostMgr.openRendezvousSlotForNetworkJoinSync(
+                    networkId = cleanNet,
+                    pin = invite.pin,
+                    handshakeToken = invite.handshakeToken,
+                    ttlSeconds = 120L
+                )
+                if (!rdvId.isNullOrBlank()) {
+                    val updatedQr = runCatching {
+                        org.json.JSONObject(invite.qrJson).put("rdv_id", rdvId).toString()
+                    }.getOrNull() ?: invite.qrJson
+                    val updated = invite.copy(rendezvousId = rdvId, qrJson = updatedQr)
+                    _activeJoinInvite.value = updated
+                    withContext(Dispatchers.Main) {
+                        onComplete?.invoke(true, updated, null)
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        onComplete?.invoke(true, invite, null)
+                    }
+                }
+            }
+        } else {
+            onComplete?.invoke(true, invite, null)
+        }
+    }
+
+    @JvmOverloads
+    fun joinNetwork(
+        networkId: String,
+        pin: String? = null,
+        qrJson: String? = null,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP, "AI_MCP is forbidden from joining networks.")
+            return
+        }
+        var targetNetId = networkId.trim().uppercase(Locale.ROOT)
+        var effectivePin = pin?.trim()?.takeIf { it.isNotBlank() }
+        var effectiveHtok: String? = null
+        var qrHeadDevId = ""
+        var qrHeadSnowId = ""
+        var qrFp = ""
+        var qrPort = org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT
+        var qrHubUrl = ""
+        var qrRdvId = ""
+        val qrIps = mutableListOf<String>()
+
+        if (!qrJson.isNullOrBlank()) {
+            val obj = runCatching { org.json.JSONObject(qrJson) }.getOrNull()
+            if (obj == null) {
+                onComplete?.invoke(false, "INVALID_QR", "Malformed Network Join QR payload.")
+                return
+            }
+            val exp = obj.optLong("exp", 0L)
+            if (exp > 0L && (System.currentTimeMillis() / 1000L) > exp) {
+                onComplete?.invoke(false, "PIN_EXPIRED", "Network Join QR has expired. Generate a fresh code on the Network Head.")
+                return
+            }
+            if (targetNetId.isBlank()) targetNetId = obj.optString("network_id").trim().uppercase(Locale.ROOT)
+            if (effectivePin.isNullOrBlank()) effectivePin = obj.optString("pin").trim().takeIf { it.isNotBlank() }
+            effectiveHtok = obj.optString("handshake_token").trim().takeIf { it.isNotBlank() }
+            qrHeadDevId = obj.optString("head_device_id").trim()
+            qrHeadSnowId = obj.optString("head_snow_id").trim().uppercase(Locale.ROOT)
+            qrFp = obj.optString("fp").replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+            qrPort = obj.optInt("port", org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT)
+            qrHubUrl = obj.optString("hub_url").trim()
+            qrRdvId = obj.optString("rdv_id").trim()
+            obj.optJSONArray("ips")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { qrIps.add(it) }
+                }
+            }
+        }
+
+        if (!targetNetId.matches(Regex("^SNW-NET-[A-F0-9]{8}$"))) {
+            onComplete?.invoke(false, "INVALID_NETWORK_ID", "Enter a valid canonical SNOW Network ID (SNW-NET-XXXXXXXX).")
+            return
+        }
+
+        val testHook = customJoinNetworkExecutorForTest
+        if (testHook != null) {
+            testHook.invoke(targetNetId, effectivePin, qrJson) { ok, status, msg ->
+                _joinNetworkStatus.value = msg
+                if (ok && status == "JOINED") {
+                    adoptNetworkId(targetNetId)
+                    syncNetworksStateFromLocalData()
+                    refreshRoutingOnHub()
+                }
+                onComplete?.invoke(ok, status, msg)
+            }
+            return
+        }
+
+        val hasJoinSecret = !effectivePin.isNullOrBlank() || !effectiveHtok.isNullOrBlank()
+        val localSnow = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
+        val localFp = _peerHostState.value.certFingerprint.replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+            .takeIf { it.length == 64 } ?: runCatching {
+            org.snow.security.AndroidSelfSignedCertGenerator.loadOrCreate(activePeerHostCertStorage).fingerprint
+                .replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+        }.getOrNull().orEmpty()
+        val joinReqPayload = mutableMapOf<String, Any?>(
+            "network_id" to targetNetId,
+            "device_id" to identity.deviceId,
+            "device_name" to identity.deviceName,
+            "device_type" to "android",
+            "snow_id" to localSnow,
+            "cert_fingerprint" to localFp,
+            "transfer_port" to (serviceRef?.peerHostManager?.activeMediaPort ?: org.snow.network.AndroidPeerHostManager.DEFAULT_MEDIA_PORT)
+        ).apply {
+            effectivePin?.let { put("pin", it) }
+            effectiveHtok?.let { put("handshake_token", it) }
+        }
+
+        fun applyJoinedRosterPayload(respData: Map<String, Any?>, fallbackHostId: String, fallbackFp: String) {
+            val authTok = (respData["auth_token"] as? String)?.trim()
+            val headId = ((respData["head_device_id"] as? String) ?: fallbackHostId).trim()
+            val headFp = ((respData["head_cert_fingerprint"] as? String) ?: fallbackFp)
+                .replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+            if (headId.isNotBlank() && !authTok.isNullOrBlank()) {
+                persistPairedPeerSymmetricCredentials(headId, authTok, headFp.takeIf { it.length == 64 })
+            }
+            @Suppress("UNCHECKED_CAST")
+            val roster = (respData["roster"] as? Map<String, Any?>)
+            if (roster != null) {
+                val res = activeConsentEngine().applyRosterSync(headId.ifBlank { null }, roster)
+                if (res.success && res.network != null) {
+                    onInboundNetworkRosterSynced(headId.ifBlank { null }, res)
+                }
+            }
+            adoptNetworkId(targetNetId)
+            syncNetworksStateFromLocalData()
+            refreshRoutingOnHub()
+            _joinNetworkStatus.value = "Joined network $targetNetId!"
+        }
+
+        if (!hasJoinSecret) {
+            // Path B (without PIN — paired peer requesting Head approval)
+            val savedMatch = _savedDevices.value.firstOrNull {
+                (qrHeadDevId.isNotBlank() && it.deviceId.equals(qrHeadDevId, true)) ||
+                    it.networkId.equals(targetNetId, true)
+            } ?: _networksState.value.firstOrNull { it.networkId == targetNetId }?.let { ns ->
+                _savedDevices.value.firstOrNull { it.deviceId.equals(ns.headDeviceId, true) }
+            }
+            val headId = qrHeadDevId.ifBlank { savedMatch?.deviceId.orEmpty() }
+            val headDisplay = savedMatch?.deviceName ?: headId.ifBlank { targetNetId }
+            val liveSess = if (headId.isNotBlank()) resolveTargetPeerContext(headId) else null
+            if (headId.isBlank() || (liveSess == null && _uiConnectionState.value != ConnectionState.CONNECTED)) {
+                val offlineMsg = "Network Head ($headDisplay) is offline — connect or wake the Head device to approve joining."
+                _joinNetworkStatus.value = offlineMsg
+                onComplete?.invoke(false, "NETWORK_HEAD_OFFLINE", offlineMsg)
+                return
+            }
+            val sent = sendToActivePeerOrRelay("network_join_request", joinReqPayload, headId) { resp ->
+                repoScope.launch(Dispatchers.Main) {
+                    if (!resp.isSuccess) {
+                        val err = resp.error?.message ?: "Network Head offline or rejected join request."
+                        val isOffline = err.contains("offline", true) || err.contains("unavailable", true) || err.contains("not connected", true)
+                        val status = if (isOffline) "NETWORK_HEAD_OFFLINE" else "ERROR"
+                        val outMsg = if (isOffline) "Network Head ($headDisplay) is offline — connect or wake the Head device to approve joining." else err
+                        _joinNetworkStatus.value = outMsg
+                        onComplete?.invoke(false, status, outMsg)
+                    } else {
+                        val body = (resp.payload?.get("data") as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+                            ?: resp.payload ?: emptyMap()
+                        val st = (body["status"] as? String)?.trim()?.uppercase().orEmpty()
+                        if (st == "JOINED") {
+                            applyJoinedRosterPayload(body, headId, "")
+                            onComplete?.invoke(true, "JOINED", "Joined network $targetNetId!")
+                        } else {
+                            val waitMsg = "Waiting for Network Head approval..."
+                            _joinNetworkStatus.value = waitMsg
+                            onComplete?.invoke(true, "PENDING_HEAD_APPROVAL", waitMsg)
+                        }
+                    }
+                }
+            }
+            if (!sent) {
+                val offlineMsg = "Network Head ($headDisplay) is offline — connect or wake the Head device to approve joining."
+                _joinNetworkStatus.value = offlineMsg
+                onComplete?.invoke(false, "NETWORK_HEAD_OFFLINE", offlineMsg)
+            }
+            return
+        }
+
+        // Path A (With Head Join PIN or Join QR): try already-connected Head -> LAN -> Render Hub rendezvous E2E tunnel
+        val existingLiveHead = if (qrHeadDevId.isNotBlank()) resolveTargetPeerContext(qrHeadDevId) else null
+        if (existingLiveHead != null) {
+            sendToActivePeerOrRelay("network_join_request", joinReqPayload, existingLiveHead.deviceId) { resp ->
+                repoScope.launch(Dispatchers.Main) {
+                    if (resp.isSuccess) {
+                        val body = (resp.payload?.get("data") as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+                            ?: resp.payload ?: emptyMap()
+                        applyJoinedRosterPayload(body, existingLiveHead.deviceId, qrFp)
+                        onComplete?.invoke(true, "JOINED", "Joined network $targetNetId!")
+                    } else {
+                        val err = resp.error?.message ?: "Failed joining $targetNetId."
+                        _joinNetworkStatus.value = err
+                        onComplete?.invoke(false, resp.error?.code ?: "ERROR", err)
+                    }
+                }
+            }
+            return
+        }
+
+        repoScope.launch(Dispatchers.IO) {
+            val reachableLanIp = qrIps.firstOrNull { ip ->
+                probeTcpReachable(ip, qrPort, qrLanProbeTimeoutMs.coerceIn(200L, 1500L))
+            }
+            if (reachableLanIp != null && qrHeadDevId.isNotBlank() && qrFp.length == 64) {
+                activeCertPinStorage.pinFingerprintForDevice(qrHeadDevId, qrFp)
+                val tempClient = org.snow.network.SnowWebSocketClient(
+                    scope = repoScope,
+                    certPinStorage = activeCertPinStorage,
+                    tokenStorage = activeTokenStorage,
+                    identity = identity,
+                    useTls = true,
+                    context = appContext
+                ).apply { autoReconnectEnabled = false }
+                tempClient.connect(reachableLanIp, qrPort, qrHeadDevId, org.snow.network.ConnectionHandshakeMode.EXPLICIT_PAIRING_INITIATOR)
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline && tempClient.connectionState.value != ConnectionState.CONNECTED) {
+                    kotlinx.coroutines.delay(40L)
+                }
+                if (tempClient.connectionState.value == ConnectionState.CONNECTED) {
+                    val def = kotlinx.coroutines.CompletableDeferred<org.snow.protocol.SnowMessage>()
+                    tempClient.sendRequest("network_join_request", joinReqPayload) { def.complete(it) }
+                    val reply = kotlinx.coroutines.withTimeoutOrNull(8_000L) { def.await() }
+                    tempClient.disconnect()
+                    if (reply != null && reply.isSuccess) {
+                        val body = (reply.payload?.get("data") as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+                            ?: reply.payload ?: emptyMap()
+                        withContext(Dispatchers.Main) {
+                            applyJoinedRosterPayload(body, qrHeadDevId, qrFp)
+                            onComplete?.invoke(true, "JOINED", "Joined network $targetNetId!")
+                        }
+                        return@launch
+                    } else if (reply != null) {
+                        val err = reply.error?.message ?: "Join request rejected."
+                        withContext(Dispatchers.Main) {
+                            _joinNetworkStatus.value = err
+                            onComplete?.invoke(false, reply.error?.code ?: "ERROR", err)
+                        }
+                        return@launch
+                    }
+                } else {
+                    tempClient.disconnect()
+                }
+            }
+
+            // Pivot to Render Hub rendezvous E2E TLS tunnel
+            var lookupSnow = qrHeadSnowId
+            if (lookupSnow.isBlank() && qrRdvId.isBlank()) {
+                val bearer = hubBearerTokenProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() }
+                val hubBase = runCatching { getDefaultHubUrl(allowDevLoopback = allowDevLoopbackForTest) }.getOrNull().orEmpty()
+                if (bearer != null && hubBase.isNotBlank()) {
+                    runCatching {
+                        val req = okhttp3.Request.Builder()
+                            .url("$hubBase/v1/directory/resolve/${java.net.URLEncoder.encode(targetNetId, "UTF-8")}")
+                            .addHeader("Authorization", "Bearer $bearer")
+                            .get().build()
+                        okhttp3.OkHttpClient.Builder().callTimeout(4, java.util.concurrent.TimeUnit.SECONDS).build()
+                            .newCall(req).execute().use { resp ->
+                                if (resp.isSuccessful) {
+                                    val obj = org.json.JSONObject(resp.body?.string().orEmpty())
+                                    lookupSnow = obj.optString("head_snow_id").trim().uppercase(Locale.ROOT)
+                                        .ifBlank {
+                                            obj.optJSONArray("members")?.optJSONObject(0)?.optString("snow_id").orEmpty().trim().uppercase(Locale.ROOT)
+                                        }
+                                }
+                            }
+                    }
+                }
+            }
+
+            joinRendezvousOnboarding(
+                snowId = lookupSnow.takeIf { it.isNotBlank() },
+                pin = if (effectiveHtok == null) effectivePin else null,
+                handshakeToken = effectiveHtok,
+                allowDevLoopback = allowDevLoopbackForTest,
+                rendezvousId = qrRdvId.takeIf { it.isNotBlank() },
+                hubUrlOverride = qrHubUrl.takeIf { it.isNotBlank() }
+            ) { okRdv, rdvData, errRdv ->
+                if (!okRdv || rdvData == null) {
+                    val offlineMsg = errRdv ?: "Network Head is offline or rendezvous slot expired."
+                    _joinNetworkStatus.value = offlineMsg
+                    onComplete?.invoke(false, "NETWORK_HEAD_OFFLINE", offlineMsg)
+                    return@joinRendezvousOnboarding
+                }
+                val rws = (rdvData["relay_ws_url"] as? String)?.trim().orEmpty()
+                val hDevId = (rdvData["host_device_id"] as? String)?.trim().orEmpty()
+                val hFp = ((rdvData["host_cert_fingerprint"] as? String)?.takeIf { it.isNotBlank() } ?: qrFp)
+                    .replace(":", "").trim()
+                val bTok = (rdvData["bootstrap_token"] as? String)?.trim().orEmpty()
+                if (rws.isBlank() || hDevId.isBlank() || bTok.isBlank()) {
+                    onComplete?.invoke(false, "NETWORK_HEAD_OFFLINE", "Incomplete rendezvous parameters for Network Head.")
+                    return@joinRendezvousOnboarding
+                }
+                val usePub = rws.startsWith("wss://") && !rws.contains("127.0.0.1") && !rws.contains("localhost")
+                val tunClient = org.snow.network.RelayClient(
+                    relayUrl = rws,
+                    deviceId = identity.deviceId,
+                    groupId = targetNetId,
+                    ticket = "",
+                    targetPeerId = hDevId,
+                    certPinStorage = activeCertPinStorage,
+                    expectedPeerFingerprint = hFp.takeIf { it.length == 64 },
+                    isClientMode = (identity.deviceId < hDevId),
+                    scope = repoScope,
+                    bootstrapToken = bTok,
+                    networkId = targetNetId,
+                    usePublicCaForOuterRelay = usePub
+                ).apply {
+                    keyManagers = runCatching {
+                        org.snow.security.AndroidSelfSignedCertGenerator.loadOrCreate(activePeerHostCertStorage).keyManagers
+                    }.getOrNull()
+                }
+                tunClient.onTunnelFailed = { tunErr ->
+                    tunClient.disconnect()
+                    repoScope.launch(Dispatchers.Main) {
+                        _joinNetworkStatus.value = tunErr
+                        onComplete?.invoke(false, "ERROR", tunErr)
+                    }
+                }
+                tunClient.onTunnelEstablished = {
+                    tunClient.sendRequest(hDevId, "network_join_request", joinReqPayload) { resp ->
+                        tunClient.disconnect()
+                        repoScope.launch(Dispatchers.Main) {
+                            if (resp.isSuccess) {
+                                val body = (resp.payload?.get("data") as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+                                    ?: resp.payload ?: emptyMap()
+                                applyJoinedRosterPayload(body, hDevId, hFp)
+                                onComplete?.invoke(true, "JOINED", "Joined network $targetNetId!")
+                            } else {
+                                val err = resp.error?.message ?: "Network Head rejected join request."
+                                _joinNetworkStatus.value = err
+                                onComplete?.invoke(false, resp.error?.code ?: "ERROR", err)
+                            }
+                        }
+                    }
+                }
+                tunClient.connect()
+            }
+        }
+    }
+
+    @JvmOverloads
+    fun resolveNetworkJoinRequest(
+        requestId: String,
+        approve: Boolean,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from resolving join requests.")
+            return
+        }
+        val cleanReqId = requestId.trim()
+        val hostMgr = serviceRef?.peerHostManager
+        val rec = hostMgr?.getNetworkJoinRequest(cleanReqId)
+            ?: _pendingJoinRequests.value.firstOrNull { it.requestId == cleanReqId }
+        if (rec == null) {
+            onComplete?.invoke(false, "Join request '$cleanReqId' not found.")
+            return
+        }
+        val eng = activeConsentEngine()
+        val net = eng.getNetwork(rec.networkId)
+        if (net == null || net.effectiveHeadId() != identity.deviceId) {
+            onComplete?.invoke(false, "${org.snow.network.NetworkConsentEngine.ERR_HEAD_AUTHORITY_REQUIRED}: Only the Network Head can approve or deny join requests.")
+            return
+        }
+        hostMgr?.markNetworkJoinRequestResolved(cleanReqId, approve)
+        _pendingJoinRequests.value = _pendingJoinRequests.value.filterNot { it.requestId == cleanReqId }
+        if (!approve) {
+            val denyPayload = mapOf(
+                "request_id" to cleanReqId,
+                "network_id" to net.networkId,
+                "decision" to "deny",
+                "status" to "REJECTED",
+                "message" to "Join request declined by Network Head."
+            )
+            broadcastNetworkActionToMembers(listOf(rec.requesterDeviceId), "network_join_decision", denyPayload)
+            onComplete?.invoke(true, "Declined join request from ${rec.requesterName}.")
+            return
+        }
+        val admitRes = eng.admitMember(
+            networkId = net.networkId,
+            memberDeviceId = rec.requesterDeviceId,
+            memberSnowId = rec.requesterSnowId,
+            memberName = rec.requesterName,
+            memberType = rec.requesterType
+        )
+        if (!admitRes.success || admitRes.network == null) {
+            onComplete?.invoke(false, admitRes.errorMessage ?: "Failed admitting member.")
+            return
+        }
+        val updatedNet = admitRes.network
+        val rosterMap = updatedNet.toMap()
+        val decisionPayload = mapOf(
+            "request_id" to cleanReqId,
+            "network_id" to updatedNet.networkId,
+            "decision" to "approve",
+            "status" to "JOINED",
+            "roster" to rosterMap
+        )
+        onInboundNetworkRosterSynced(identity.deviceId, admitRes)
+        broadcastNetworkActionToMembers(listOf(rec.requesterDeviceId), "network_join_decision", decisionPayload)
+        broadcastNetworkActionToMembers(updatedNet.memberDeviceIds, "network_roster_sync", rosterMap)
+        refreshRoutingOnHub()
+        onComplete?.invoke(true, "Approved ${rec.requesterName} to join ${updatedNet.networkName}.")
     }
 
     fun setNetworkApprovalPolicy(
@@ -1679,21 +2708,16 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 val rawNets = container?.get("networks") as? List<*> ?: emptyList<Any>()
                 val parsedNets = rawNets.mapNotNull { entry ->
                     val m = entry as? Map<*, *> ?: return@mapNotNull null
-                    val nid = (m["network_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    val pol = (m["approval_policy"] as? String)?.trim()?.lowercase() ?: "all_members"
-                    val memberIds = (m["members"] as? List<*>)?.mapNotNull {
-                        when (it) {
-                            is Map<*, *> -> (it["device_id"] as? String)?.trim()
-                            else -> it?.toString()?.trim()
-                        }
-                    }.orEmpty()
+                    val summary = toSnowNetworkSummary(m) ?: return@mapNotNull null
                     appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE)
-                        .edit().putString("policy_$nid", pol).apply()
-                    SnowNetworkSummary(nid, pol, memberIds)
+                        .edit().putString("policy_${summary.networkId}", summary.approvalPolicy).apply()
+                    summary
                 }
                 if (parsedNets.isNotEmpty()) {
                     persistNetworkIdsSet((getAllEffectiveNetworkIds() + parsedNets.map { it.networkId }).distinct())
-                    _networksState.value = parsedNets
+                    val merged = (_networksState.value.associateBy { it.networkId } + parsedNets.associateBy { it.networkId }).values.toList()
+                    _networksState.value = merged
+                    persistNetworksSnapshot(merged)
                 }
                 if (container?.containsKey("pending_proposals") == true) {
                     val rawPending = container["pending_proposals"] as? List<*> ?: emptyList<Any>()
@@ -2017,6 +3041,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 ?: org.snow.network.AndroidPeerHostManager.DEFAULT_MEDIA_PORT
         }
         loadSavedDevices()
+        loadPersistedNetworks()
+        syncNetworksStateFromLocalData()
+        loadPersistedFederationGrants()
         refreshPhoneTelemetry()
         refreshPermanentIdentityState()
         _permissionProfileState.value = activePermissionProfile
@@ -2027,6 +3054,39 @@ class SnowUiRepository private constructor(private val appContext: Context) {
      */
     fun bindService(service: SnowForegroundService) {
         serviceRef = service
+        val mgr = service.peerHostManager
+        val mgrEng = mgr.getOrInitConsentEngine(identity.deviceId)
+        fallbackConsentEngine.listNetworksForDevice(identity.deviceId).forEach { net ->
+            mgrEng.seedNetwork(
+                networkId = net.networkId,
+                ownerDeviceId = net.effectiveHeadId(),
+                memberDeviceIds = net.memberDeviceIds,
+                networkName = net.networkName,
+                headDeviceId = net.effectiveHeadId(),
+                headSnowId = net.headSnowId,
+                headDeviceName = net.headDeviceName,
+                joinPolicy = net.joinPolicy
+            )
+        }
+        fallbackFederationManager.listGrants(activeOnly = false).forEach { grant ->
+            mgr.federationBridgeManager.upsertGrant(grant)
+        }
+        mgr.certPinStorageForJoin = activeCertPinStorage
+        mgr.onNetworkRosterSynced = { senderId, outcome ->
+            onInboundNetworkRosterSynced(senderId, outcome)
+        }
+        mgr.onNetworkJoinRequestReceived = { req ->
+            onInboundNetworkJoinRequest(req)
+        }
+        mgr.onNetworkJoinDecisionReceived = { payload ->
+            onInboundNetworkJoinDecision(payload)
+        }
+        mgr.onFederationGrantUpdated = { act, data ->
+            onInboundFederationGrantEvent(act, data)
+        }
+        mgr.activeFederationBridgeActiveProvider = {
+            _activeBridgeInvite.value != null
+        }
         observeClientFlows(service.client)
         observeDiscoveryFlow(service.discoveryManager)
         androidMcpSyncJob?.cancel()
@@ -2184,11 +3244,19 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             isInbound = true
         )
         inboundPeerSessions[cleanId] = session
-        applyNonConflictingNetworkAdoption(session.networkId)
-        val existingProfile = _savedDevices.value.firstOrNull {
+        val existingSaved = _savedDevices.value.firstOrNull {
             it.deviceId.equals(cleanId, ignoreCase = true) ||
                 (!session.snowId.isNullOrBlank() && it.snowId.equals(session.snowId, ignoreCase = true))
-        }?.permissionProfile
+        }
+        val effectiveRel = event.relationship?.trim()?.lowercase()?.takeIf {
+            it in setOf("member", "direct_peer", "external_network")
+        } ?: existingSaved?.relationship?.trim()?.lowercase()?.takeIf {
+            it in setOf("member", "direct_peer", "external_network")
+        } ?: "member"
+        if (effectiveRel == "member") {
+            applyNonConflictingNetworkAdoption(session.networkId)
+        }
+        val existingProfile = existingSaved?.permissionProfile
         val effectiveProfile = existingProfile?.takeIf { isExplicitPermissionProfileToken(it) && it != "not_allowed" }
             ?: if (event.isNewPairing) "full_control" else "full_control"
 
@@ -2202,9 +3270,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             peerDeviceId = cleanId,
             peerSnowId = session.snowId,
             peerPermissionProfile = effectiveProfile,
-            peerNetworkId = session.networkId,
+            peerNetworkId = if (effectiveRel == "direct_peer") null else session.networkId,
             peerTransferPort = session.transferPort,
-            peerRelationship = "member"
+            peerRelationship = effectiveRel
         )
         if (_selectedTargetDeviceId.value.isNullOrBlank()) {
             _selectedTargetDeviceId.value = cleanId
@@ -3484,6 +4552,23 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 } else {
                     state.peerNetworkId
                 }
+                val pairHost = client.currentTargetHost.takeIf { it.isNotBlank() } ?: connectedHost
+                if (pairHost.isNotBlank()) {
+                    recordSuccessfulConnection(
+                        host = pairHost,
+                        port = client.currentTargetPort,
+                        sessionId = state.sessionId,
+                        tier = state.trustTier,
+                        peerDeviceName = state.desktopName,
+                        peerDeviceType = state.deviceType,
+                        peerDeviceId = state.desktopId,
+                        peerSnowId = state.peerSnowId,
+                        peerPermissionProfile = state.permissionProfile,
+                        peerNetworkId = effectiveNet,
+                        peerRelationship = state.relationship,
+                        networkConflict = state.networkConflict
+                    )
+                }
                 client.setAuthenticated(
                     sessionId = state.sessionId,
                     trustTier = state.trustTier,
@@ -3546,7 +4631,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 if (_pendingNetworkDecision.value?.peerDeviceId.equals(targetDevice.deviceId, ignoreCase = true)) {
                     _pendingNetworkDecision.value = null
                 }
-                clearNetworkMembershipIfEmpty()
+                if (targetDevice.relationship.equals("member", ignoreCase = true)) {
+                    clearNetworkMembershipIfEmpty()
+                }
             }
         } else {
             clearSavedDevices()
@@ -3592,6 +4679,15 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         serviceRef?.client?.disconnect()
         _connectionState.value = ConnectionState.DISCONNECTED
         _uiConnectionState.value = ConnectionState.DISCONNECTED
+        activeConsentEngine().replaceAllNetworks(emptyList())
+        activeFederationManager().clearAll()
+        _networksState.value = emptyList()
+        _federationGrants.value = emptyList()
+        _activeBridgeInvite.value = null
+        _activeJoinInvite.value = null
+        _pendingJoinRequests.value = emptyList()
+        appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE).edit().clear().apply()
+        appContext.getSharedPreferences("snow_federation_state", Context.MODE_PRIVATE).edit().clear().apply()
         clearSavedDevices()
     }
 
@@ -3885,6 +4981,16 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             return
         }
 
+        val kind = payload.optString("kind", "").trim().lowercase()
+        if (kind == "network_join") {
+            val jNetId = payload.optString("network_id", "").trim()
+            val jPin = payload.optString("pin", "").trim().takeIf { it.isNotBlank() }
+            joinNetwork(networkId = jNetId, pin = jPin, qrJson = qrJson) { ok, _, msg ->
+                onComplete(ok, msg)
+            }
+            return
+        }
+
         val expSec = payload.optLong("exp", 0L)
         if (expSec > 0L && (System.currentTimeMillis() / 1000L) > expSec) {
             val err = "QR code has expired. Generate a fresh QR code on host."
@@ -4073,6 +5179,14 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     val auth = _authState.value
                     if (state == ConnectionState.CONNECTED && auth is AuthState.Authenticated) {
                         appendLog("INFO", TAG, "Device already authenticated with host. Onboarding complete.")
+                        val existingRel = _savedDevices.value.firstOrNull {
+                            it.deviceId.equals(auth.peerDeviceId ?: nodeId, true)
+                        }?.relationship
+                        val effPeerNet = if (existingRel.equals("direct_peer", true) || _selectedPairingMode.value == "pair_only") {
+                            null
+                        } else {
+                            auth.peerNetworkId ?: networkId.takeIf { it.isNotBlank() }
+                        }
                         recordSuccessfulConnection(
                             host = targetIp,
                             port = port,
@@ -4083,8 +5197,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                             peerDeviceId = auth.peerDeviceId?.takeIf { it.isNotBlank() } ?: nodeId,
                             peerSnowId = auth.peerSnowId ?: qrSnowId,
                             peerPermissionProfile = auth.permissionProfile,
-                            peerNetworkId = auth.peerNetworkId ?: networkId.takeIf { it.isNotBlank() },
-                            peerTransferPort = qrTransferPort
+                            peerNetworkId = effPeerNet,
+                            peerTransferPort = qrTransferPort,
+                            peerRelationship = existingRel ?: if (_selectedPairingMode.value == "pair_only") "direct_peer" else "member"
                         )
                         finishQr(true, null)
                         return@launch
@@ -4094,6 +5209,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                             when (pState) {
                                 is PairingState.Paired -> {
                                     appendLog("INFO", TAG, "QR pairing successful [tier=${pState.trustTier}]")
+                                    val isDirectPeer = pState.relationship.equals("direct_peer", ignoreCase = true) ||
+                                        pState.networkAction.equals("PAIR_ONLY", ignoreCase = true)
                                     recordSuccessfulConnection(
                                         host = targetIp,
                                         port = port,
@@ -4104,7 +5221,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                                         peerDeviceId = pState.desktopId.takeIf { it.isNotBlank() && it != "unknown" } ?: nodeId,
                                         peerSnowId = pState.peerSnowId ?: qrSnowId,
                                         peerPermissionProfile = pState.permissionProfile,
-                                        peerNetworkId = pState.hostNetworkId ?: pState.peerNetworkId ?: networkId.takeIf { it.isNotBlank() && !pState.networkConflict },
+                                        peerNetworkId = if (isDirectPeer) null else (pState.hostNetworkId ?: pState.peerNetworkId ?: networkId.takeIf { it.isNotBlank() && !pState.networkConflict }),
                                         peerTransferPort = qrTransferPort,
                                         peerRelationship = pState.relationship,
                                         networkConflict = pState.networkConflict
@@ -7614,9 +8731,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     pairReqData["client_network_id"] = localNet
                 }
             }
-            if (pairingMode != "join_network") {
-                pairReqData["pairing_mode"] = pairingMode
-            }
+            pairReqData["pairing_mode"] = pairingMode
             val dispatched = rc.sendRequest(hostDevId, "pair_request", pairReqData) { respMsg ->
                 val pState = pairingFlow.handlePairingResponse(respMsg, fallbackDeviceId = hostDevId)
                 if (pState is PairingState.Paired) {
@@ -10515,7 +11630,353 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         return serviceRef?.peerHostManager?.generatePairingPin()
     }
 
-    // --- Phase 30 / Stage 4A: Cross-Network Federation Parity ---
+    // --- Phase 30 / Stage 4A / v7.1.1 Pass 2: Cross-Network Mesh & Federation ---
+
+    private fun resolveActiveLocalNetworkForBridge(): SnowNetworkSummary? {
+        syncNetworksStateFromLocalData()
+        val adopted = _adoptedNetworkId.value?.trim()?.uppercase()
+        return _networksState.value.firstOrNull { !adopted.isNullOrBlank() && it.networkId == adopted }
+            ?: _networksState.value.firstOrNull()
+    }
+
+    @JvmOverloads
+    fun createFederationBridgeCode(
+        tier: String = "files_and_clipboard",
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, org.snow.network.FederationBridgeCode?, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, null, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from creating federation bridges.")
+            return
+        }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        if (activeNet == null) {
+            onComplete?.invoke(false, null, "Create or join a SNOW network before creating a Cross-Network Bridge.")
+            return
+        }
+        val res = activeFederationManager().createBridgeCode(
+            networkId = activeNet.networkId,
+            networkName = activeNet.networkName,
+            isLocalHead = activeNet.isLocalHead,
+            tier = tier,
+            principal = principal
+        )
+        if (!res.success || res.bridgeCode == null) {
+            onComplete?.invoke(false, null, res.errorMessage ?: "Failed creating federation bridge code.")
+            return
+        }
+        val codeObj = res.bridgeCode
+        _activeBridgeInvite.value = codeObj
+        val hostMgr = serviceRef?.peerHostManager
+        serviceRef?.ensureStandbyRelayForPairing()
+        if (hostMgr != null) {
+            repoScope.launch(Dispatchers.IO) {
+                hostMgr.openFederationRendezvousSlotSync(codeObj)
+                _activeBridgeInvite.value = codeObj
+                withContext(Dispatchers.Main) {
+                    onComplete?.invoke(true, codeObj, null)
+                }
+            }
+        } else {
+            onComplete?.invoke(true, codeObj, null)
+        }
+    }
+
+    @JvmOverloads
+    fun refreshFederationBridgeCode(
+        tier: String = _activeBridgeInvite.value?.tier ?: "files_and_clipboard",
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, org.snow.network.FederationBridgeCode?, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, null, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from refreshing bridge codes.")
+            return
+        }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        if (activeNet == null) {
+            onComplete?.invoke(false, null, "No active SNOW network.")
+            return
+        }
+        if (!activeNet.isLocalHead) {
+            onComplete?.invoke(false, null, "${org.snow.network.FederationBridgePolicy.ERR_HEAD_AUTHORITY_REQUIRED}: Only the Network Head can refresh bridge codes.")
+            return
+        }
+        val oldRdv = activeFederationManager().cancelActiveBridgeCode(isLocalHead = true, principal = principal)
+        serviceRef?.peerHostManager?.cancelRendezvousSlotAsync(oldRdv, activeNet.networkId)
+        _activeBridgeInvite.value = null
+        createFederationBridgeCode(tier = tier, principal = principal, onComplete = onComplete)
+    }
+
+    @JvmOverloads
+    fun cancelFederationBridgeCode(
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from cancelling bridge codes.")
+            return
+        }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        if (activeNet != null && !activeNet.isLocalHead) {
+            onComplete?.invoke(false, "${org.snow.network.FederationBridgePolicy.ERR_HEAD_AUTHORITY_REQUIRED}: Only the Network Head can cancel bridge codes.")
+            return
+        }
+        val oldRdv = activeFederationManager().cancelActiveBridgeCode(isLocalHead = true, principal = principal)
+        serviceRef?.peerHostManager?.cancelRendezvousSlotAsync(oldRdv, activeNet?.networkId.orEmpty())
+        _activeBridgeInvite.value = null
+        onComplete?.invoke(true, "Cancelled active federation bridge code.")
+    }
+
+    @JvmOverloads
+    fun connectFederationBridge(
+        targetNetworkId: String,
+        code: String,
+        tier: String = "files_and_clipboard",
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, org.snow.network.FederationBridgeGrant?, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, null, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from connecting federation bridges.")
+            return
+        }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        if (activeNet == null) {
+            onComplete?.invoke(false, null, "Create or join a SNOW network before bridging with another network.")
+            return
+        }
+        if (!activeNet.isLocalHead) {
+            onComplete?.invoke(false, null, "${org.snow.network.FederationBridgePolicy.ERR_HEAD_AUTHORITY_REQUIRED}: Only the Network Head can connect Cross-Network Bridges.")
+            return
+        }
+        val cleanTargetNet = targetNetworkId.trim().uppercase(Locale.ROOT)
+        if (!cleanTargetNet.matches(Regex("^SNW-NET-[A-F0-9]{8}$"))) {
+            onComplete?.invoke(false, null, "Enter a valid Target Network ID (SNW-NET-XXXXXXXX).")
+            return
+        }
+        if (cleanTargetNet == activeNet.networkId) {
+            onComplete?.invoke(false, null, "Cannot bridge a network to itself.")
+            return
+        }
+        val cleanDigits = code.filter(Char::isDigit)
+        if (cleanDigits.length != 9) {
+            onComplete?.invoke(false, null, "Bridge code must be 9 digits (XXX-XXX-XXX).")
+            return
+        }
+        val normTier = org.snow.network.FederationBridgePolicy.normalizeTier(tier, defaultTier = "invalid")
+        if (normTier == "invalid" || normTier == "not_allowed") {
+            onComplete?.invoke(false, null, "Select an allowed bridge tier (Full Control, Files & Clip, Files Only, or Clip Only).")
+            return
+        }
+
+        val localSnow = runCatching { getPermanentDeviceKeyIdentity().snowId }.getOrNull().orEmpty()
+        val localFp = _peerHostState.value.certFingerprint.replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+            .takeIf { it.length == 64 } ?: runCatching {
+            org.snow.security.AndroidSelfSignedCertGenerator.loadOrCreate(activePeerHostCertStorage).fingerprint
+                .replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+        }.getOrNull().orEmpty()
+        val localEngineNet = activeConsentEngine().getNetwork(activeNet.networkId)
+        val localRosterDevices = (localEngineNet?.toMap()?.get("members") as? List<*>) ?: activeNet.members.map {
+            mapOf("device_id" to it.deviceId, "snow_id" to it.snowId, "device_name" to it.deviceName, "device_type" to it.deviceType)
+        }
+        val handshakePayload = mapOf<String, Any?>(
+            "code" to cleanDigits,
+            "federation_code" to cleanDigits,
+            "source_network_id" to activeNet.networkId,
+            "source_network_name" to activeNet.networkName,
+            "target_network_id" to cleanTargetNet,
+            "head_device_id" to identity.deviceId,
+            "head_snow_id" to localSnow,
+            "head_device_name" to identity.deviceName,
+            "cert_fingerprint" to localFp,
+            "tier" to normTier,
+            "roster_devices" to localRosterDevices
+        )
+
+        fun recordPeerGrantFromResponse(respData: Map<String, Any?>, fallbackHostId: String, fallbackFp: String) {
+            val gId = (respData["grant_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "fedg-${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val peerNet = ((respData["network_id"] as? String) ?: cleanTargetNet).trim().uppercase(Locale.ROOT)
+            val peerName = (respData["network_name"] as? String)?.trim()?.ifBlank { peerNet } ?: peerNet
+            val peerHeadId = ((respData["head_device_id"] as? String) ?: fallbackHostId).trim()
+            val peerHeadSnow = (respData["head_snow_id"] as? String)?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            val peerFp = ((respData["cert_fingerprint"] as? String) ?: fallbackFp)
+                .replace(":", "").replace(" ", "").trim().uppercase(Locale.ROOT)
+            val effTier = org.snow.network.FederationBridgePolicy.intersectTiers(
+                normTier,
+                (respData["tier"] as? String) ?: normTier
+            )
+            val rawRoster = (respData["roster_devices"] as? List<*>) ?: emptyList<Any>()
+            val rDev = linkedSetOf<String>().apply { if (peerHeadId.isNotEmpty()) add(peerHeadId) }
+            val rSnow = linkedSetOf<String>().apply { if (peerHeadSnow.isNotEmpty()) add(peerHeadSnow) }
+            rawRoster.forEach { item ->
+                val m = item as? Map<*, *> ?: return@forEach
+                (m["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { rDev.add(it) }
+                (m["snow_id"] as? String)?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { rSnow.add(it) }
+            }
+            if (peerHeadId.isNotBlank() && peerFp.length == 64 && activeCertPinStorage.getPinnedFingerprintForDevice(peerHeadId) == null) {
+                activeCertPinStorage.pinFingerprintForDevice(peerHeadId, peerFp)
+            }
+            val grant = org.snow.network.FederationBridgeGrant(
+                grantId = gId,
+                localNetworkId = activeNet.networkId,
+                peerNetworkId = peerNet,
+                peerNetworkName = peerName,
+                peerHeadDeviceId = peerHeadId,
+                peerHeadSnowId = peerHeadSnow,
+                peerCertFingerprint = peerFp,
+                tier = effTier,
+                status = "ACTIVE",
+                rosterDeviceIds = rDev,
+                rosterSnowIds = rSnow
+            )
+            activeFederationManager().upsertGrant(grant)
+            persistFederationGrantsSnapshot()
+            refreshRoutingOnHub()
+            onComplete?.invoke(true, grant, null)
+        }
+
+        val testHook = customFederationHandshakeExecutorForTest
+        if (testHook != null) {
+            testHook.invoke(cleanTargetNet, cleanDigits, normTier) { ok, respData, err ->
+                if (ok && respData != null) {
+                    recordPeerGrantFromResponse(respData, (respData["head_device_id"] as? String).orEmpty(), (respData["cert_fingerprint"] as? String).orEmpty())
+                } else {
+                    onComplete?.invoke(false, null, err ?: "Federation handshake failed.")
+                }
+            }
+            return
+        }
+
+        // Redeem Render Hub federation rendezvous slot -> open E2E TLS tunnel -> send federation_bridge_handshake
+        joinRendezvousOnboarding(
+            federationCode = cleanDigits,
+            allowDevLoopback = allowDevLoopbackForTest
+        ) { okRdv, rdvData, errRdv ->
+            if (!okRdv || rdvData == null) {
+                onComplete?.invoke(false, null, errRdv ?: "Federation bridge code not found, expired, or locked.")
+                return@joinRendezvousOnboarding
+            }
+            val returnedNet = (rdvData["network_id"] as? String)?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            if (returnedNet.isNotEmpty() && returnedNet != cleanTargetNet) {
+                onComplete?.invoke(false, null, "Federation bridge network mismatch: code belongs to $returnedNet, not $cleanTargetNet.")
+                return@joinRendezvousOnboarding
+            }
+            val rws = (rdvData["relay_ws_url"] as? String)?.trim().orEmpty()
+            val hDevId = (rdvData["host_device_id"] as? String)?.trim().orEmpty()
+            val hFp = (rdvData["host_cert_fingerprint"] as? String)?.replace(":", "")?.trim().orEmpty()
+            val bTok = (rdvData["bootstrap_token"] as? String)?.trim().orEmpty()
+            if (rws.isBlank() || hDevId.isBlank() || bTok.isBlank()) {
+                onComplete?.invoke(false, null, "Incomplete rendezvous response for target Network Head.")
+                return@joinRendezvousOnboarding
+            }
+            val usePub = rws.startsWith("wss://") && !rws.contains("127.0.0.1") && !rws.contains("localhost")
+            val tunClient = org.snow.network.RelayClient(
+                relayUrl = rws,
+                deviceId = identity.deviceId,
+                groupId = cleanTargetNet,
+                ticket = "",
+                targetPeerId = hDevId,
+                certPinStorage = activeCertPinStorage,
+                expectedPeerFingerprint = hFp.takeIf { it.length == 64 },
+                isClientMode = (identity.deviceId < hDevId),
+                scope = repoScope,
+                bootstrapToken = bTok,
+                networkId = cleanTargetNet,
+                usePublicCaForOuterRelay = usePub
+            ).apply {
+                keyManagers = runCatching {
+                    org.snow.security.AndroidSelfSignedCertGenerator.loadOrCreate(activePeerHostCertStorage).keyManagers
+                }.getOrNull()
+            }
+            tunClient.onTunnelFailed = { tunErr ->
+                tunClient.disconnect()
+                repoScope.launch(Dispatchers.Main) {
+                    onComplete?.invoke(false, null, tunErr)
+                }
+            }
+            tunClient.onTunnelEstablished = {
+                tunClient.sendRequest(hDevId, "federation_bridge_handshake", handshakePayload) { resp ->
+                    tunClient.disconnect()
+                    repoScope.launch(Dispatchers.Main) {
+                        if (resp.isSuccess) {
+                            val body = (resp.payload?.get("data") as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+                                ?: resp.payload ?: emptyMap()
+                            recordPeerGrantFromResponse(body, hDevId, hFp)
+                        } else {
+                            onComplete?.invoke(false, null, resp.error?.message ?: "Federation handshake rejected by peer Head.")
+                        }
+                    }
+                }
+            }
+            tunClient.connect()
+        }
+    }
+
+    @JvmOverloads
+    fun updateFederationBridgeTier(
+        grantId: String,
+        tier: String,
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from updating bridge tiers.")
+            return
+        }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        val isHead = activeNet?.isLocalHead == true
+        val res = activeFederationManager().updateGrantTier(grantId, tier, isLocalHead = isHead, principal = principal)
+        if (!res.success || res.grant == null) {
+            onComplete?.invoke(false, res.errorMessage ?: "Failed updating federation tier.")
+            return
+        }
+        persistFederationGrantsSnapshot()
+        if (res.grant.peerHeadDeviceId.isNotBlank()) {
+            sendToActivePeerOrRelay(
+                "federation_tier_update",
+                mapOf("grant_id" to grantId, "tier" to res.grant.tier, "source_network_id" to res.grant.localNetworkId),
+                res.grant.peerHeadDeviceId
+            ) { _ -> }
+        }
+        refreshRoutingOnHub()
+        onComplete?.invoke(true, "Updated bridge tier to ${res.grant.tier}.")
+    }
+
+    @JvmOverloads
+    fun revokeFederationBridge(
+        grantId: String,
+        reason: String = "Revoked by Network Head",
+        principal: String = "OWNER_MANUAL",
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete?.invoke(false, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from revoking federation bridges.")
+            return
+        }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        val isHead = activeNet?.isLocalHead == true
+        val res = activeFederationManager().revokeGrant(grantId, isLocalHead = isHead, reason = reason, principal = principal)
+        if (!res.success || res.grant == null) {
+            onComplete?.invoke(false, res.errorMessage ?: "Failed revoking federation bridge.")
+            return
+        }
+        persistFederationGrantsSnapshot()
+        if (res.grant.peerHeadDeviceId.isNotBlank()) {
+            sendToActivePeerOrRelay(
+                "federation_revoke",
+                mapOf("grant_id" to grantId, "reason" to reason, "source_network_id" to res.grant.localNetworkId),
+                res.grant.peerHeadDeviceId
+            ) { _ -> }
+        }
+        refreshRoutingOnHub()
+        onComplete?.invoke(true, "Revoked bridge with ${res.grant.peerNetworkName}.")
+    }
+
+    fun onInboundFederationGrantEvent(action: String, data: Map<String, Any?>) {
+        persistFederationGrantsSnapshot()
+        refreshRoutingOnHub()
+        appendLog("INFO", TAG, "Federation state updated via $action")
+    }
 
     fun createFederationInvite(
         allowedCapabilities: List<String>? = null,
@@ -10583,9 +12044,11 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         activeOnly: Boolean = false,
         onComplete: (Boolean, List<Map<String, Any?>>?, String?) -> Unit
     ) {
+        val localGrants = activeFederationManager().listGrants(activeOnly = activeOnly).map { it.toMap() }
+        _federationGrants.value = activeFederationManager().listGrants(activeOnly = false).map { it.toMap() }
         val peerCtx = resolveTargetPeerContext()
         if (_uiConnectionState.value != ConnectionState.CONNECTED && peerCtx == null) {
-            onComplete(false, null, "Desktop not connected.")
+            onComplete(true, localGrants, null)
             return
         }
 
@@ -10593,11 +12056,11 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             repoScope.launch {
                 if (resp.isSuccess) {
                     @Suppress("UNCHECKED_CAST")
-                    val grants = resp.payload?.get("grants") as? List<Map<String, Any?>> ?: emptyList()
-                    onComplete(true, grants, null)
+                    val remoteGrants = resp.payload?.get("grants") as? List<Map<String, Any?>> ?: emptyList()
+                    val merged = (localGrants + remoteGrants).distinctBy { it["grant_id"]?.toString().orEmpty() }
+                    onComplete(true, merged, null)
                 } else {
-                    val err = resp.error?.message ?: "Failed to list federation grants."
-                    onComplete(false, null, err)
+                    onComplete(true, localGrants, null)
                 }
             }
         }
@@ -10608,6 +12071,11 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         reason: String = "Revoked by Android owner",
         onComplete: (Boolean, String?) -> Unit
     ) {
+        val localMatch = activeFederationManager().listGrants(activeOnly = false).any { it.grantId == grantId }
+        if (localMatch) {
+            revokeFederationBridge(grantId, reason = reason, principal = "OWNER_MANUAL", onComplete = onComplete)
+            return
+        }
         val peerCtx = resolveTargetPeerContext()
         if (_uiConnectionState.value != ConnectionState.CONNECTED && peerCtx == null) {
             onComplete(false, "Desktop not connected.")
@@ -10626,26 +12094,46 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
     }
 
+    @JvmOverloads
     fun federationKillSwitch(
         reason: String = "Emergency Global Kill Switch Activated from Android",
+        principal: String = "OWNER_MANUAL",
         onComplete: (Boolean, String?) -> Unit
     ) {
-        val peerCtx = resolveTargetPeerContext()
-        if (_uiConnectionState.value != ConnectionState.CONNECTED && peerCtx == null) {
-            onComplete(false, "Desktop not connected.")
+        if (org.snow.network.FederationBridgePolicy.isAiMcpPrincipal(principal)) {
+            onComplete(false, "${org.snow.network.FederationBridgePolicy.ERR_FORBIDDEN_FOR_AI_MCP}: AI_MCP is forbidden from triggering federation kill switch.")
             return
         }
-
-        sendToActivePeerOrRelay("federation_kill_switch", mapOf("reason" to reason), peerCtx?.deviceId) { resp ->
-            repoScope.launch {
-                if (resp.isSuccess) {
-                    onComplete(true, null)
-                } else {
-                    val err = resp.error?.message ?: "Failed to activate federation kill switch."
-                    onComplete(false, err)
-                }
-            }
+        val activeNet = resolveActiveLocalNetworkForBridge()
+        if (activeNet != null && !activeNet.isLocalHead) {
+            onComplete(false, "${org.snow.network.FederationBridgePolicy.ERR_HEAD_AUTHORITY_REQUIRED}: Only the Network Head can trigger the federation kill switch.")
+            return
         }
+        val activePeerHeads = activeFederationManager().listGrants(activeOnly = true)
+            .mapNotNull { it.peerHeadDeviceId.takeIf { id -> id.isNotBlank() } }
+            .distinct()
+        val oldRdv = _activeBridgeInvite.value?.rendezvousId
+        val (ok, err) = activeFederationManager().killSwitch(isLocalHead = true, reason = reason, principal = principal)
+        if (!ok) {
+            onComplete(false, err ?: "Failed executing federation kill switch.")
+            return
+        }
+        serviceRef?.peerHostManager?.cancelRendezvousSlotAsync(oldRdv, activeNet?.networkId.orEmpty())
+        _activeBridgeInvite.value = null
+        persistFederationGrantsSnapshot()
+        activePeerHeads.forEach { headId ->
+            sendToActivePeerOrRelay(
+                "federation_kill_switch",
+                mapOf("reason" to reason, "source_network_id" to (activeNet?.networkId.orEmpty())),
+                headId
+            ) { _ -> }
+        }
+        refreshRoutingOnHub()
+        val peerCtx = resolveTargetPeerContext()
+        if (_uiConnectionState.value == ConnectionState.CONNECTED || peerCtx != null) {
+            sendToActivePeerOrRelay("federation_kill_switch", mapOf("reason" to reason), peerCtx?.deviceId) { _ -> }
+        }
+        onComplete(true, null)
     }
 
     // --- Direct App Update Engine ---
@@ -10948,10 +12436,37 @@ data class PendingMembershipProposal(
     val proposalType: String = ""
 )
 
+data class SnowNetworkMemberSummary(
+    val deviceId: String,
+    val snowId: String = "",
+    val deviceName: String = deviceId,
+    val deviceType: String = "android",
+    val isHead: Boolean = false,
+    val role: String = if (isHead) "head" else "member"
+)
+
 data class SnowNetworkSummary(
     val networkId: String,
     val approvalPolicy: String = "all_members",
-    val memberDeviceIds: List<String> = emptyList()
+    val memberDeviceIds: List<String> = emptyList(),
+    val networkName: String = "SNOW Network",
+    val headDeviceId: String = "",
+    val headSnowId: String = "",
+    val headDeviceName: String = "",
+    val isLocalHead: Boolean = false,
+    val members: List<SnowNetworkMemberSummary> = emptyList(),
+    val joinPolicy: String = "head_only"
+)
+
+data class NetworkJoinInvite(
+    val networkId: String,
+    val networkName: String,
+    val pin: String,
+    val handshakeToken: String,
+    val qrJson: String,
+    val rendezvousId: String? = null,
+    val expiresAtMs: Long,
+    val ttlSeconds: Long = 120L
 )
 
 data class PendingNetworkDecision(

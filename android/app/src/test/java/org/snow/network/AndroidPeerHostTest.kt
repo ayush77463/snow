@@ -103,12 +103,13 @@ class AndroidPeerHostTest {
     }
 
     private fun startDirectServer(
-        port: Int,
+        @Suppress("UNUSED_PARAMETER") port: Int = 0,
         manifestProvider: () -> Map<String, Any?> = { emptyMap() }
     ): AndroidPeerHostServer {
         val certResult = org.snow.security.AndroidSelfSignedCertGenerator.generate()
+        // Use port=0 for atomic kernel-assigned ephemeral bind to avoid parallel test port races
         val s = AndroidPeerHostServer(
-            requestedPort = port,
+            requestedPort = 0,
             tokenStorage = mockTokenStorage,
             dispatcher = dispatcher,
             localDeviceId = "android-node-test-1",
@@ -117,6 +118,7 @@ class AndroidPeerHostTest {
             sslContext = certResult.sslContext
         )
         assertTrue("Direct AndroidPeerHostServer should bind", s.start())
+        assertTrue("Direct AndroidPeerHostServer boundPort should be > 0", s.boundPort > 0)
         peerHostServer = s
         testPort = s.boundPort
         return s

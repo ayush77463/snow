@@ -84,7 +84,7 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             identity=peer_a,
             expected_fingerprint=self.tls.fingerprint_sha256,
         )
-        res1 = await c1.connect(pin=pin1, client_network_id=None)
+        res1 = await c1.connect(pin=pin1, client_network_id=None, pairing_mode="join_network")
         await c1.close()
         self.assertTrue(res1.success, msg=res1.error)
         self.assertEqual(res1.network_action, "CONSENT_PENDING")
@@ -111,7 +111,7 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             identity=peer_b,
             expected_fingerprint=self.tls.fingerprint_sha256,
         )
-        res2 = await c2.connect(pin=pin2, client_network_id=None)
+        res2 = await c2.connect(pin=pin2, client_network_id=None, pairing_mode="join_network")
         await c2.close()
         self.assertTrue(res2.success)
         self.assertEqual(res2.network_action, "CONSENT_PENDING")
@@ -137,7 +137,7 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             identity=peer_c,
             expected_fingerprint=self.tls.fingerprint_sha256,
         )
-        res3 = await c3.connect(pin=pin3, client_network_id=formed_net)
+        res3 = await c3.connect(pin=pin3, client_network_id=formed_net, pairing_mode="join_network")
         await c3.close()
         self.assertTrue(res3.success)
         self.assertEqual(res3.network_action, "SAME_NETWORK")
@@ -157,7 +157,7 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             identity=peer_d,
             expected_fingerprint=self.tls.fingerprint_sha256,
         )
-        res4 = await c4.connect(pin=pin4, client_network_id=other_net)
+        res4 = await c4.connect(pin=pin4, client_network_id=other_net, pairing_mode="merge_network")
         self.assertTrue(res4.success)
         self.assertEqual(res4.network_action, "CONSENT_PENDING")
         self.assertTrue(res4.network_conflict)
@@ -216,7 +216,12 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             identity=peer_e,
             expected_fingerprint=self.tls.fingerprint_sha256,
         )
-        res5 = await c5.connect(pin=pin5, client_network_id="SNW-NET-CCCC3333", network_decision="keep_separate")
+        res5 = await c5.connect(
+            pin=pin5,
+            client_network_id="SNW-NET-CCCC3333",
+            pairing_mode="merge_network",
+            network_decision="keep_separate",
+        )
         await c5.close()
         self.assertTrue(res5.success)
         self.assertEqual(res5.network_action, "KEEP_SEPARATE")
@@ -289,7 +294,7 @@ class TestM42NetworkNegotiationAndDualOwnerMerge(unittest.IsolatedAsyncioTestCas
             identity=peer_x,
             expected_fingerprint=self.tls.fingerprint_sha256,
         )
-        res = await cx.connect(pin=pin, client_network_id="SNW-NET-DDDD4444")
+        res = await cx.connect(pin=pin, client_network_id="SNW-NET-DDDD4444", pairing_mode="join_network")
         await cx.close()
         self.assertTrue(res.success)
         self.assertEqual(res.network_action, "CONSENT_PENDING")

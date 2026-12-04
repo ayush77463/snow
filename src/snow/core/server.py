@@ -1,12 +1,14 @@
 """Asynchronous core server lifecycle for SNOW."""
 
 import asyncio
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import time
 from typing import Any, List, Optional
@@ -30,7 +32,7 @@ from snow.network.discovery import SnowDiscoveryService
 from snow.network.registry import NodeRegistry
 from snow.network.ws_server import SnowWebSocketServer
 from snow.protocol.models import MessageType, SnowMessage
-from snow.security.db import DatabaseManager
+from snow.security.db import DatabaseManager, hash_token
 from snow.security.identity import DeviceIdentity
 from snow.security.policy import PeerCapabilityPolicy
 from snow.transfer.http_server import SnowHttpTransferServer
@@ -1358,6 +1360,43 @@ class SnowCoreServer:
             pass
         return sorted(found)
 
+    def _get_federated_network_ids(self) -> list[str]:
+        """Return deduplicated sorted active canonical federated remote network IDs."""
+        from snow.relay.auth import is_valid_network_id
+        from snow.network.federation import parse_utc_timestamp
+
+        db = getattr(self, "db_manager", None)
+        if db is None or not hasattr(db, "list_federation_grants"):
+            return []
+        local_nets = set(self._get_all_active_network_ids())
+        now = datetime.now(timezone.utc)
+        found: set[str] = set()
+        try:
+            for g in db.list_federation_grants(active_only=True) or []:
+                if str(g.get("status") or "").upper() != "ACTIVE":
+                    continue
+                exp_raw = str(g.get("expires_timestamp") or "").strip()
+                if exp_raw:
+                    try:
+                        if now > parse_utc_timestamp(exp_raw):
+                            continue
+                    except Exception:
+                        pass
+                gid = str(g.get("grant_id") or "").strip()
+                if gid and hasattr(db, "get_setting"):
+                    try:
+                        tier = str(db.get_setting(f"federation_grant_tier:{gid}") or "").strip().lower()
+                        if tier == "not_allowed":
+                            continue
+                    except Exception:
+                        pass
+                nid = str(g.get("network_id") or "").strip().upper()
+                if is_valid_network_id(nid) and nid not in local_nets:
+                    found.add(nid)
+        except Exception:
+            pass
+        return sorted(found)
+
     def _load_instance_device_key(self):
         """Load DeviceKeyIdentity scoped to db_manager's directory if present, else default data dir."""
         from snow.security.identity import load_or_create_device_key_identity
@@ -1697,7 +1736,12 @@ class SnowCoreServer:
             ws_srv = getattr(self, "ws_server", None)
             cert_info = getattr(ws_srv, "certificate_info", None)
             local_fp = str(getattr(cert_info, "fingerprint_sha256", "") or "")
-            eff_client_net = client_network_id or self._get_shared_active_network_id() or None
+            effective_mode = str(pairing_mode or "pair_only").strip().lower() or "pair_only"
+            eff_client_net = (
+                None
+                if effective_mode == "pair_only"
+                else (client_network_id or self._get_shared_active_network_id() or None)
+            )
 
             pair_payload: dict[str, Any] = {
                 "device_id": local_dev_id,
@@ -1706,6 +1750,7 @@ class SnowCoreServer:
                 "platform": "windows",
                 "public_key": getattr(self.device_identity, "public_key_b64", ""),
                 "snow_id": local_canonical_snow,
+                "pairing_mode": effective_mode,
                 "manifest": build_windows_manifest().to_dict(),
             }
             if local_fp:
@@ -1714,7 +1759,7 @@ class SnowCoreServer:
                 pair_payload["pin"] = pin
             if handshake_token:
                 pair_payload["handshake_token"] = handshake_token
-            if network_id:
+            if network_id and effective_mode != "pair_only":
                 pair_payload["network_id"] = network_id
             if eff_client_net:
                 pair_payload["client_network_id"] = eff_client_net
@@ -1726,8 +1771,6 @@ class SnowCoreServer:
                 pair_payload["client_merge_approved"] = True
             if surviving_network_id:
                 pair_payload["surviving_network_id"] = surviving_network_id
-            if pairing_mode:
-                pair_payload["pairing_mode"] = pairing_mode
 
             pair_msg = SnowMessage.create_request(action="pair_request", data=pair_payload)
             sent_ok = await bs_client.send_message(host_dev_id, pair_msg)
@@ -1788,6 +1831,13 @@ class SnowCoreServer:
         resp_snow = str(pdata.get("snow_id") or host_snow_id or "").strip().upper()
         manifest_dict = pdata.get("manifest") if isinstance(pdata.get("manifest"), dict) else {}
 
+        pdata_action = str(pdata.get("network_action") or "").strip().upper()
+        pdata_rel = str(pdata.get("relationship") or "member").strip().lower()
+        final_res_net = (
+            None
+            if (pdata_action == "PAIR_ONLY" or pdata_rel == "direct_peer")
+            else (pdata.get("network_id") or bs_net_id or None)
+        )
         return await self._finalize_paired_peer(
             remote_id=remote_id,
             remote_name=remote_name,
@@ -1799,10 +1849,10 @@ class SnowCoreServer:
             host="",
             port=0,
             transport="remote_relay",
-            res_network_id=pdata.get("network_id") or bs_net_id or None,
+            res_network_id=final_res_net,
             network_action=pdata.get("network_action"),
             network_conflict=bool(pdata.get("network_conflict", False)),
-            relationship=str(pdata.get("relationship") or "member"),
+            relationship=pdata_rel,
             merge_tx_id=pdata.get("merge_tx_id"),
             host_network_id=pdata.get("host_network_id"),
             client_network_id=pdata.get("client_network_id"),
@@ -1827,19 +1877,21 @@ class SnowCoreServer:
         pairing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Establish outbound TLS/WSS peer connection (or Render Hub rendezvous), register in NodeRegistry and DB."""
+        effective_mode = str(pairing_mode or "pair_only").strip().lower() or "pair_only"
+        eff_cli_net = None if effective_mode == "pair_only" else client_network_id
         if use_rendezvous and not (host or "").strip():
             return await self._connect_peer_via_rendezvous(
                 snow_id=snow_id,
                 pin=pin,
                 handshake_token=handshake_token,
                 expected_fingerprint=expected_fingerprint,
-                network_id=network_id,
-                client_network_id=client_network_id,
+                network_id=network_id if effective_mode != "pair_only" else None,
+                client_network_id=eff_cli_net,
                 network_decision=network_decision,
                 merge_tx_id=merge_tx_id,
                 client_merge_approved=client_merge_approved,
                 surviving_network_id=surviving_network_id,
-                pairing_mode=pairing_mode,
+                pairing_mode=effective_mode,
             )
 
         if not (host or "").strip():
@@ -1858,13 +1910,13 @@ class SnowCoreServer:
             pin=pin,
             timeout=10.0,
             handshake_token=handshake_token,
-            network_id=network_id,
-            client_network_id=client_network_id,
+            network_id=network_id if effective_mode != "pair_only" else None,
+            client_network_id=eff_cli_net,
             network_decision=network_decision,
             merge_tx_id=merge_tx_id,
             client_merge_approved=client_merge_approved,
             surviving_network_id=surviving_network_id,
-            pairing_mode=pairing_mode,
+            pairing_mode=effective_mode,
         )
         if not res.success or not res.remote_device_id:
             await client.close()
@@ -2234,6 +2286,7 @@ class SnowCoreServer:
             all_net_ids = self._get_all_active_network_ids()
             shared_net_id = all_net_ids[0] if all_net_ids else self._get_shared_active_network_id()
             paired_snow_ids = self._get_paired_peer_snow_ids()
+            fed_net_ids = self._get_federated_network_ids()
         except Exception as exc:
             return False, "", "", f"Failed loading Ed25519 device identity: {exc}"
 
@@ -2257,6 +2310,8 @@ class SnowCoreServer:
                         ch_body["network_ids"] = all_net_ids
                     if paired_snow_ids:
                         ch_body["peer_snow_ids"] = paired_snow_ids
+                    if fed_net_ids:
+                        ch_body["federated_network_ids"] = fed_net_ids
                     async with sess.post(
                         f"{base}/v1/hub/challenge",
                         json=ch_body,
@@ -2272,14 +2327,33 @@ class SnowCoreServer:
                                 (ch_data or {}).get("error") or f"Hub challenge failed (HTTP {ch_resp.status})."
                             )
 
-                    sig_b64 = dev_key.sign_device_hub_challenge(
-                        ch_data,
-                        device_id=local_dev_id,
-                        network_id=shared_net_id,
-                        audience="render-hub-tunnel",
-                        network_ids=all_net_ids if all_net_ids else None,
-                        peer_snow_ids=paired_snow_ids if paired_snow_ids else None,
-                    )
+                    if fed_net_ids:
+                        from snow.relay.auth import canonical_device_hub_challenge_message
+                        ch_nets = ch_data.get("network_ids") if all_net_ids else None
+                        ch_peers = ch_data.get("peer_snow_ids") if paired_snow_ids else None
+                        msg = canonical_device_hub_challenge_message(
+                            challenge_id=str(ch_data.get("challenge_id") or ""),
+                            nonce=str(ch_data.get("nonce") or ""),
+                            expires_at=int(ch_data.get("expires_at") or 0),
+                            snow_id=dev_key.snow_id,
+                            public_key_b64=dev_key.public_key_b64,
+                            device_id=local_dev_id,
+                            network_id=shared_net_id,
+                            audience="render-hub-tunnel",
+                            network_ids=all_net_ids if all_net_ids else ch_nets,
+                            peer_snow_ids=paired_snow_ids if paired_snow_ids else ch_peers,
+                            federated_network_ids=fed_net_ids,
+                        )
+                        sig_b64 = dev_key.sign_message(msg)
+                    else:
+                        sig_b64 = dev_key.sign_device_hub_challenge(
+                            ch_data,
+                            device_id=local_dev_id,
+                            network_id=shared_net_id,
+                            audience="render-hub-tunnel",
+                            network_ids=all_net_ids if all_net_ids else None,
+                            peer_snow_ids=paired_snow_ids if paired_snow_ids else None,
+                        )
                     sess_body: dict[str, Any] = {
                         "challenge_id": ch_data["challenge_id"],
                         "network_id": shared_net_id,
@@ -2293,6 +2367,8 @@ class SnowCoreServer:
                         sess_body["network_ids"] = all_net_ids
                     if paired_snow_ids:
                         sess_body["peer_snow_ids"] = paired_snow_ids
+                    if fed_net_ids:
+                        sess_body["federated_network_ids"] = fed_net_ids
                     # Optional cryptographic ownership attestation if this host owns network_key.json
                     try:
                         from snow.security.identity import load_or_create_network_key_identity
@@ -2351,6 +2427,14 @@ class SnowCoreServer:
         rdv_id = str(entry.get("rendezvous_id") or "").strip()
         return rdv_id or None
 
+    def _resolve_active_hub_url(self) -> str:
+        """Resolve explicitly configured relay/hub URL before falling back to settings/env defaults."""
+        from snow.core.config import resolve_default_hub_url
+
+        cfg_url = str(getattr(getattr(self, "config", None), "relay_url", "") or "").strip()
+        active_url = str(getattr(self, "relay_url", "") or "").strip()
+        return active_url or cfg_url or resolve_default_hub_url(db_manager=getattr(self, "db_manager", None))
+
     async def open_rendezvous_for_pairing(
         self,
         pin: str = "",
@@ -2358,25 +2442,29 @@ class SnowCoreServer:
         trust_tier: str = "owner",
         ttl_seconds: float = 60.0,
         await_sync: Optional[bool] = None,
+        network_id: Optional[str] = None,
+        mode: str = "pairing",
+        federation_code: str = "",
+        max_uses: int = 1,
     ) -> Optional[str]:
-        """Open (or return deduplicated) Render Hub rendezvous slot for active QR/PIN pairing.
-
-        Never fails local LAN onboarding if the Render Hub is offline or unreachable.
-        """
+        """Open (or return deduplicated) Render Hub rendezvous slot for active QR/PIN/Join/Federation."""
         import hashlib
         import aiohttp
-        from snow.core.config import resolve_default_hub_url
 
-        hub_raw = resolve_default_hub_url(db_manager=getattr(self, "db_manager", None))
+        hub_raw = self._resolve_active_hub_url()
         if not hub_raw:
             return None
         _, hub_http_base = self._normalize_relay_ws_and_http_urls(hub_raw)
         if not (hub_http_base.startswith("https://") or hub_http_base.startswith("http://")):
             return None
 
-        cred_digest = hashlib.sha256(f"{pin}|{handshake_token}|{trust_tier}".encode("utf-8")).hexdigest()
+        clean_mode = str(mode or "pairing").strip().lower()
+        slot_attr = "_active_fed_rendezvous" if clean_mode == "federation" else "_active_rendezvous"
+        cred_digest = hashlib.sha256(
+            f"{clean_mode}|{network_id or ''}|{pin}|{handshake_token}|{federation_code}|{trust_tier}".encode("utf-8")
+        ).hexdigest()
         now = time.time()
-        existing = getattr(self, "_active_rendezvous", None)
+        existing = getattr(self, slot_attr, None)
         if (
             isinstance(existing, dict)
             and existing.get("cred_digest") == cred_digest
@@ -2415,20 +2503,26 @@ class SnowCoreServer:
                                 host_snow_id = self._load_instance_device_key().snow_id
                             except Exception:
                                 host_snow_id, _ = resolve_canonical_device_snow_id(fallback_identity=dev_ident)
+                            max_ttl = 600.0 if clean_mode == "federation" else 120.0
                             body: dict[str, Any] = {
-                                "mode": "pairing",
+                                "mode": clean_mode,
                                 "host_device_id": host_dev_id,
                                 "host_snow_id": host_snow_id,
-                                "ttl_seconds": min(120.0, max(10.0, float(ttl_seconds))),
+                                "ttl_seconds": min(max_ttl, max(10.0, float(ttl_seconds))),
                             }
-                            if hub_net_id:
-                                body["network_id"] = hub_net_id
+                            eff_net = str(network_id or hub_net_id or "").strip().upper()
+                            if eff_net:
+                                body["network_id"] = eff_net
                             if fp:
                                 body["cert_fingerprint"] = fp
-                            if pin:
-                                body["pin"] = pin
-                            if handshake_token:
-                                body["handshake_token"] = handshake_token
+                            if clean_mode == "federation":
+                                body["federation_code"] = federation_code
+                                body["max_uses"] = max(1, min(10, int(max_uses or 10)))
+                            else:
+                                if pin:
+                                    body["pin"] = pin
+                                if handshake_token:
+                                    body["handshake_token"] = handshake_token
                             async with sess.post(
                                 f"{hub_http_base}/v1/rendezvous/open",
                                 headers={"Authorization": f"Bearer {hub_token}"},
@@ -2443,14 +2537,14 @@ class SnowCoreServer:
                                 if resp.status == 200 and isinstance(res_data, dict) and res_data.get("success"):
                                     rdv_id = str(res_data.get("rendezvous_id") or "").strip()
                                     if rdv_id:
-                                        self._active_rendezvous = {
+                                        setattr(self, slot_attr, {
                                             "cred_digest": cred_digest,
                                             "rendezvous_id": rdv_id,
                                             "hub_http_base": hub_http_base,
                                             "hub_token": hub_token,
                                             "expires_at": float(res_data.get("expires_at") or (time.time() + ttl_seconds)),
-                                        }
-                                        logger.info("Opened Render Hub rendezvous slot %s", rdv_id)
+                                        })
+                                        logger.info("Opened Render Hub %s rendezvous slot %s", clean_mode, rdv_id)
                                         return rdv_id
                                 logger.warning("Hub rendezvous open returned HTTP %s: %s", resp.status, res_data)
                                 return None
@@ -2496,10 +2590,22 @@ class SnowCoreServer:
         self._active_rendezvous = None
         if not isinstance(entry, dict) or not entry.get("rendezvous_id"):
             return False
+        return await self._cancel_rendezvous_entry(entry)
+
+    async def cancel_federation_rendezvous(self) -> bool:
+        """Cancel any active Render Hub federation bridge rendezvous slot cleanly."""
+        entry = getattr(self, "_active_fed_rendezvous", None)
+        self._active_fed_rendezvous = None
+        if not isinstance(entry, dict) or not entry.get("rendezvous_id"):
+            return False
+        return await self._cancel_rendezvous_entry(entry)
+
+    async def _cancel_rendezvous_entry(self, entry: dict[str, Any]) -> bool:
+        import aiohttp
         hub_base = str(entry.get("hub_http_base") or "").rstrip("/")
         hub_tok = str(entry.get("hub_token") or "")
-        rdv_id = str(entry["rendezvous_id"])
-        if not hub_base or not hub_tok:
+        rdv_id = str(entry.get("rendezvous_id") or "")
+        if not hub_base or not hub_tok or not rdv_id:
             return False
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.5)) as sess:
@@ -2632,6 +2738,7 @@ class SnowCoreServer:
 
             all_net_ids = self._get_all_active_network_ids()
             paired_snow_ids = self._get_paired_peer_snow_ids()
+            fed_net_ids = self._get_federated_network_ids()
             staging_root = (
                 Path(self.storage_manager.root_dir) / ".relay_staging"
                 if getattr(self, "storage_manager", None) and getattr(self.storage_manager, "root_dir", None)
@@ -2650,6 +2757,7 @@ class SnowCoreServer:
                 snow_id=dev_snow,
                 network_ids=all_net_ids,
                 peer_snow_ids=paired_snow_ids,
+                federated_network_ids=fed_net_ids or None,
                 staging_dir=staging_root,
                 on_disconnected=_on_relay_drop,
             )
@@ -2805,13 +2913,16 @@ class SnowCoreServer:
             cur_net = str(getattr(self.relay_client, "network_id", "") or "").strip().upper()
             cur_nets = sorted(getattr(self.relay_client, "network_ids", []) or [])
             cur_peers = sorted(getattr(self.relay_client, "peer_snow_ids", []) or [])
+            cur_fed = sorted(getattr(self.relay_client, "federated_network_ids", []) or [])
             all_nets = self._get_all_active_network_ids()
             paired_peers = self._get_paired_peer_snow_ids()
+            fed_nets = self._get_federated_network_ids()
             if (
                 cur_group == desired_group_id
                 and cur_net == shared_net_id
                 and cur_nets == all_nets
                 and cur_peers == paired_peers
+                and cur_fed == fed_nets
             ):
                 return self.get_relay_status()
 
@@ -2834,11 +2945,14 @@ class SnowCoreServer:
                     if hub_http_base:
                         ok_hub, hub_tok, _, _ = await self._acquire_relay_hub_session(hub_http_base)
                         if ok_hub and hub_tok:
+                            upd_kwargs: dict[str, Any] = {"network_id": shared_net_id}
+                            if fed_nets or cur_fed:
+                                upd_kwargs["federated_network_ids"] = fed_nets
                             upd_ok = await update_fn(
                                 hub_tok,
                                 all_nets,
                                 paired_peers,
-                                network_id=shared_net_id,
+                                **upd_kwargs,
                             )
                             if upd_ok is True:
                                 self.relay_client.group_id = desired_group_id
@@ -3024,6 +3138,68 @@ class SnowCoreServer:
                                 logger.debug("Non-fatal error triggering relay resync after pairing: %s", exc)
                     return resp_msg
 
+        if action in ("network_join_request", "federation_bridge_handshake") and self.ws_server is not None:
+            has_join_cred = (
+                action == "network_join_request"
+                and isinstance(data, dict)
+                and bool(data.get("pin") or data.get("handshake_token"))
+            )
+            has_fed_code = (
+                action == "federation_bridge_handshake"
+                and isinstance(data, dict)
+                and bool(data.get("code") or data.get("federation_code"))
+            )
+            if paired is not None or has_join_cred or has_fed_code:
+                captured_bs: list[str] = []
+
+                class _RelayBsWs:
+                    async def send(self, payload_text: str) -> None:
+                        captured_bs.append(payload_text)
+
+                    async def close(self, *args: Any, **kwargs: Any) -> None:
+                        return None
+
+                class _RelayBsClient:
+                    def __init__(self) -> None:
+                        self.connection_id = f"relay:{source_id}"
+                        self.remote_address = ("relay", 0)
+                        self.websocket = _RelayBsWs()
+
+                req_data = dict(data) if isinstance(data, dict) else {}
+                req_data.setdefault("device_id", source_id)
+                if action == "federation_bridge_handshake":
+                    req_data.setdefault("peer_node_id", source_id)
+                if self.relay_client is not None:
+                    tunnels = getattr(self.relay_client, "_tunnels", None)
+                    if isinstance(tunnels, dict):
+                        tun = tunnels.get(source_id)
+                        peer_fp = getattr(tun, "peer_fingerprint", None) if tun else None
+                        if peer_fp:
+                            req_data.setdefault("cert_fingerprint", peer_fp)
+                            req_data.setdefault("peer_cert_fingerprint", peer_fp)
+                synth_sess = None
+                if paired is not None:
+                    from snow.security.session import SessionRecord
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    synth_sess = SessionRecord(
+                        session_id=f"relay-sess-{source_id}-{req.id}",
+                        device_id=source_id,
+                        connection_id=f"relay:{source_id}",
+                        created_at=now_iso,
+                        last_seen=now_iso,
+                        trust_tier=getattr(paired, "trust_tier", "peer"),
+                    )
+                if action == "network_join_request":
+                    await self.ws_server._handle_network_join_request(_RelayBsClient(), req, req_data, synth_sess)
+                else:
+                    await self.ws_server._handle_federation_bridge_handshake(_RelayBsClient(), req, req_data, synth_sess)
+                if captured_bs:
+                    try:
+                        return SnowMessage.from_json(captured_bs[-1])
+                    except Exception:
+                        pass
+                return None
+
         if not paired:
             logger.warning("Incoming relay request from unpaired peer [%s] rejected.", source_id)
             return SnowMessage.create_error(
@@ -3205,6 +3381,12 @@ class SnowCoreServer:
             "network_proposal_vote",
             "network_membership_proposal",
             "network_membership_vote",
+            "network_roster_sync",
+            "network_head_transfer",
+            "network_member_remove",
+            "network_join_request",
+            "network_join_decision",
+            "federation_bridge_handshake",
             "transport_mode_sync",
         }:
             rel_resp = await self.ws_server.dispatch_relay_request(source_id=source_id, message=req)
@@ -3693,6 +3875,756 @@ class SnowCoreServer:
         await self.ws_server.stop()
 
         logger.info("%s stopped cleanly.", self.config.app_name)
+
+    # ---------------------------------------------------------------------
+    # Pass 2 (FIX 3 / FIX 4 / FIX 5): Network Creation, Head, Join & Bridge
+    # ---------------------------------------------------------------------
+
+    def _local_head_metadata(self) -> tuple[str, str, str, str]:
+        """Return (device_id, canonical_snow_id, device_name, tls_cert_fingerprint)."""
+        from snow.security.identity import resolve_canonical_device_snow_id
+
+        dev_ident = getattr(self, "device_identity", None)
+        dev_id = str(getattr(dev_ident, "device_id", "") or "desktop-core").strip()
+        dev_name = str(getattr(dev_ident, "device_name", "") or "SNOW Desktop").strip()
+        try:
+            dev_snow = str(self._load_instance_device_key().snow_id or "").strip().upper()
+        except Exception:
+            dev_snow, _ = resolve_canonical_device_snow_id(fallback_identity=dev_ident)
+        ws_srv = getattr(self, "ws_server", None)
+        cert_info = getattr(ws_srv, "certificate_info", None)
+        fp = str(getattr(cert_info, "fingerprint_sha256", "") or "").strip()
+        return dev_id, dev_snow, dev_name, fp
+
+    def _resolve_federation_manager(self, network_id: str = "") -> Any:
+        """Return authoritative FederationManager bound to local device identity and active network."""
+        ws_srv = getattr(self, "ws_server", None)
+        if ws_srv is not None and hasattr(ws_srv, "_sync_federation_manager_identity"):
+            return ws_srv._sync_federation_manager_identity(network_id)
+        from snow.network.federation import FederationManager
+
+        dev_id, _, dev_name, fp = self._local_head_metadata()
+        clean_net = str(network_id or self._get_shared_active_network_id() or "").strip().upper()
+        net_row = self.db_manager.get_network(clean_net) if (clean_net and self.db_manager) else None
+        net_name = str((net_row or {}).get("network_name") or "My SNOW Network")
+        if ws_srv is not None and getattr(ws_srv, "federation_manager", None) is not None:
+            fed = ws_srv.federation_manager
+            fed.local_network_id = clean_net or fed.local_network_id
+            fed.local_network_name = net_name
+            fed.local_node_id = dev_id
+            fed.local_node_name = dev_name
+            if fp:
+                fed.local_cert_fingerprint = fp
+            return fed
+        return FederationManager(
+            db_manager=self.db_manager,
+            local_network_id=clean_net,
+            local_network_name=net_name,
+            local_node_id=dev_id,
+            local_node_name=dev_name,
+            local_cert_fingerprint=fp or "LOCAL_FINGERPRINT_PLACEHOLDER",
+        )
+
+    async def create_network(self, network_name: str = "My SNOW Network") -> dict[str, Any]:
+        """Explicitly create a new canonical SNW-NET-XXXXXXXX network with this PC as Head."""
+        if not self.db_manager or not hasattr(self.db_manager, "create_network"):
+            return {"success": False, "status": "NOT_AVAILABLE", "error": "Database manager unavailable."}
+        dev_id, dev_snow, dev_name, _ = self._local_head_metadata()
+        clean_name = str(network_name or "").strip() or "My SNOW Network"
+        net = self.db_manager.create_network(
+            network_name=clean_name,
+            head_device_id=dev_id,
+            head_snow_id=dev_snow,
+            head_device_name=dev_name,
+        )
+        self._resolve_federation_manager(net["network_id"])
+        if getattr(self, "network_manager", None) is not None:
+            try:
+                self.network_manager.get_network_identity()
+            except Exception:
+                pass
+        await self._trigger_relay_resync_safe()
+        return {"success": True, "status": "NETWORK_CREATED", "network": net}
+
+    async def transfer_network_head(self, network_id: str, new_head_device_id: str) -> dict[str, Any]:
+        """Transfer Network Head authority to another active member and sync roster."""
+        if not self.db_manager or not hasattr(self.db_manager, "transfer_network_head"):
+            return {"success": False, "status": "NOT_AVAILABLE", "error": "Database manager unavailable."}
+        dev_id, _, _, _ = self._local_head_metadata()
+        updated = self.db_manager.transfer_network_head(
+            network_id=network_id,
+            current_head_device_id=dev_id,
+            new_head_device_id=new_head_device_id,
+        )
+        ws_srv = getattr(self, "ws_server", None)
+        if ws_srv is not None and hasattr(ws_srv, "broadcast_network_roster_sync"):
+            await ws_srv.broadcast_network_roster_sync(
+                updated["network_id"],
+                event="HEAD_TRANSFERRED",
+                previous_head_device_id=dev_id,
+            )
+        await self._trigger_relay_resync_safe()
+        return {"success": True, "status": "HEAD_TRANSFERRED", "network": updated}
+
+    async def leave_or_remove_network_member(
+        self,
+        network_id: str,
+        target_device_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Leave a network (self) or remove a member (Head-only), auto-promoting Head if needed."""
+        if not self.db_manager or not hasattr(self.db_manager, "remove_network_member"):
+            return {"success": False, "status": "NOT_AVAILABLE", "error": "Database manager unavailable."}
+        dev_id, _, _, _ = self._local_head_metadata()
+        clean_target = str(target_device_id or dev_id).strip()
+        res = self.db_manager.remove_network_member(
+            network_id=network_id,
+            target_device_id=clean_target,
+            acting_device_id=dev_id,
+        )
+        ws_srv = getattr(self, "ws_server", None)
+        if ws_srv is not None and hasattr(ws_srv, "broadcast_network_roster_sync"):
+            await ws_srv.broadcast_network_roster_sync(
+                res["network_id"],
+                event="MEMBER_LEFT" if res["action"] == "LEFT" else "MEMBER_REMOVED",
+                removed_device_id=clean_target,
+                dissolved=bool(res.get("dissolved")),
+            )
+        await self._trigger_relay_resync_safe()
+        return {"success": True, "status": res["action"], **res}
+
+    async def generate_network_join_code(self, network_id: str) -> dict[str, Any]:
+        """Head-only: generate 120s 6-digit Network Join PIN, QR v2 JSON, and Render Hub rendezvous."""
+        from snow.core.network import get_active_ip_addresses
+        from snow.relay.auth import is_valid_network_id
+
+        clean_net = str(network_id or "").strip().upper()
+        if not is_valid_network_id(clean_net):
+            raise ValueError("Valid canonical SNW-NET-XXXXXXXX network_id is required.")
+        net_row = self.db_manager.get_network(clean_net) if self.db_manager else None
+        if not net_row or str(net_row.get("status") or "").upper() != "ACTIVE":
+            raise KeyError(f"Active network '{clean_net}' not found.")
+        dev_id, dev_snow, dev_name, fp = self._local_head_metadata()
+        actual_head = str(net_row.get("head_device_id") or net_row.get("owner_device_id") or "").strip()
+        if actual_head != dev_id:
+            raise PermissionError("HEAD_AUTHORITY_REQUIRED: Only the Network Head can generate Join PIN/QR codes.")
+
+        ws_srv = getattr(self, "ws_server", None)
+        pm = getattr(ws_srv, "pairing_manager", None) if ws_srv else None
+        if pm is None:
+            return {"success": False, "status": "NOT_AVAILABLE", "error": "PairingManager unavailable."}
+
+        ttl_sec = 120.0
+        pin = pm.generate_pin(display_to_stderr=False, trust_tier="peer")
+        htok = pm.issue_handshake_token(
+            host_device_id=dev_id,
+            network_id=clean_net,
+            trust_tier="peer",
+            ttl_seconds=ttl_sec,
+        )
+        exp_ts = int(time.time() + ttl_sec)
+        if ws_srv is not None:
+            if not hasattr(ws_srv, "_pending_join_tokens"):
+                ws_srv._pending_join_tokens = {}
+            if not hasattr(ws_srv, "_pending_join_pins"):
+                ws_srv._pending_join_pins = {}
+            ws_srv._pending_join_tokens[htok] = {"network_id": clean_net, "expires_at": exp_ts}
+            ws_srv._pending_join_pins[pin] = {"network_id": clean_net, "expires_at": exp_ts}
+
+        rdv_id = await self.open_rendezvous_for_pairing(
+            pin=pin,
+            handshake_token=htok,
+            trust_tier="peer",
+            ttl_seconds=ttl_sec,
+            await_sync=True,
+            network_id=clean_net,
+            mode="pairing",
+        )
+        candidate_ips = get_active_ip_addresses()
+        port = int(getattr(self.config, "port", 8765) or 8765)
+        hub_url = self._resolve_active_hub_url() or None
+        qr_payload: dict[str, Any] = {
+            "v": 2,
+            "kind": "network_join",
+            "network_id": clean_net,
+            "network_name": str(net_row.get("network_name") or "My SNOW Network"),
+            "head_device_id": dev_id,
+            "head_snow_id": dev_snow,
+            "head_device_name": dev_name,
+            "fp": fp,
+            "ips": candidate_ips,
+            "port": port,
+            "pin": pin,
+            "handshake_token": htok,
+            "hub_url": hub_url,
+            "rdv_id": rdv_id,
+            "exp": exp_ts,
+        }
+        return {
+            "success": True,
+            "status": "JOIN_CODE_GENERATED",
+            "network_id": clean_net,
+            "network_name": qr_payload["network_name"],
+            "head_device_id": dev_id,
+            "head_snow_id": dev_snow,
+            "pin": pin,
+            "handshake_token": htok,
+            "expires_in": int(ttl_sec),
+            "expires_at": exp_ts,
+            "rdv_id": rdv_id,
+            "hub_url": hub_url,
+            "qr_payload": qr_payload,
+        }
+
+    @staticmethod
+    async def _send_relay_rpc_request(
+        relay_client: Any,
+        target_device_id: str,
+        msg: "SnowMessage",
+        timeout: float = 12.0,
+    ) -> tuple[bool, Optional["SnowMessage"]]:
+        """Send a request over RelayTunnelClient and await its matching correlated response."""
+        sent_ok = await relay_client.send_message(target_device_id, msg)
+        if not sent_ok:
+            return False, None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = max(0.1, deadline - time.monotonic())
+            cand = await relay_client.receive_message(target_device_id, timeout=rem)
+            if cand is None:
+                break
+            if cand.correlation_id in (None, "", msg.id):
+                return True, cand
+        return True, None
+
+    async def _send_via_rendezvous_bootstrap(
+        self,
+        *,
+        join_payload: dict[str, Any],
+        action: str,
+        data: dict[str, Any],
+        expected_fingerprint: str = "",
+        hub_url: str = "",
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
+        """Redeem a Render Hub rendezvous slot and send one E2E TLS-pinned control request."""
+        import aiohttp
+        from snow.core.config import resolve_default_hub_url
+        from snow.network.relay_client import RelayTunnelClient
+        from snow.protocol.models import MessageType, SnowMessage
+
+        hub_raw = (hub_url or "").strip() or (self.relay_url or "").strip() or resolve_default_hub_url(
+            db_manager=getattr(self, "db_manager", None)
+        )
+        ws_hub_url, http_hub_base = self._normalize_relay_ws_and_http_urls(hub_raw)
+        if not (http_hub_base.startswith("http://") or http_hub_base.startswith("https://")):
+            return {"success": False, "status": "RENDEZVOUS_UNAVAILABLE", "error": "Render Hub URL is unavailable."}
+
+        local_dev_id, _, _, _ = self._local_head_metadata()
+        req_join = dict(join_payload)
+        req_join.setdefault("client_device_id", local_dev_id)
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8.0)) as sess:
+                async with sess.post(f"{http_hub_base}/v1/rendezvous/join", json=req_join) as resp:
+                    join_data = await resp.json(content_type=None)
+                    if resp.status != 200 or not isinstance(join_data, dict) or not join_data.get("success"):
+                        j_dict = join_data if isinstance(join_data, dict) else {}
+                        err_msg = str(j_dict.get("error") or f"Rendezvous join failed (HTTP {resp.status}).")
+                        j_status = str(j_dict.get("status") or "")
+                        if resp.status == 429 or j_status == "PAIRING_LOCKED":
+                            return {"success": False, "status": "PAIRING_LOCKED", "error": err_msg, "remaining_attempts": 0}
+                        return {"success": False, "status": j_status or "RENDEZVOUS_JOIN_FAILED", "error": err_msg}
+        except Exception as exc:
+            return {"success": False, "status": "RENDEZVOUS_UNREACHABLE", "error": f"Rendezvous join failed: {exc}"}
+
+        bootstrap_token = str(join_data.get("bootstrap_token") or "").strip()
+        host_dev_id = str(join_data.get("host_device_id") or "").strip()
+        host_snow_id = str(join_data.get("host_snow_id") or "").strip().upper()
+        bs_net_id = str(join_data.get("network_id") or "").strip().upper()
+        bs_group_id = bs_net_id or (f"dev_{host_snow_id}" if host_snow_id else "")
+        host_fp = str(join_data.get("host_cert_fingerprint") or expected_fingerprint or "").strip()
+        tunnel_ws_url = str(join_data.get("relay_ws_url") or ws_hub_url).strip()
+
+        if not bootstrap_token or not host_dev_id:
+            return {"success": False, "status": "RENDEZVOUS_JOIN_FAILED", "error": "Incomplete rendezvous grant."}
+
+        cert_path, key_path = self._resolve_tls_cert_and_key_paths()
+        if not os.path.exists(cert_path) or not os.path.exists(key_path):
+            return {"success": False, "status": "TLS_ERROR", "error": "Local TLS certificate or key file not found."}
+
+        bs_client = RelayTunnelClient(
+            relay_url=tunnel_ws_url,
+            device_id=local_dev_id,
+            group_id=bs_group_id,
+            ticket="",
+            cert_path=cert_path,
+            key_path=key_path,
+            bootstrap_token=bootstrap_token,
+            network_id=bs_net_id,
+        )
+        if host_fp:
+            bs_client.set_peer_pinned_fingerprint(host_dev_id, host_fp)
+
+        try:
+            connected = await bs_client.connect(timeout=8.0)
+            if not connected:
+                return {"success": False, "status": "RENDEZVOUS_CONNECT_FAILED", "error": "Failed opening bootstrap relay tunnel."}
+            msg = SnowMessage.create_request(action=action, data=data)
+            sent_ok, resp_msg = await self._send_relay_rpc_request(bs_client, host_dev_id, msg, timeout=timeout)
+            if not sent_ok:
+                return {"success": False, "status": "RENDEZVOUS_CONNECT_FAILED", "error": "Failed opening E2E TLS tunnel to host over relay."}
+            if resp_msg is None:
+                return {"success": False, "status": "TIMEOUT", "error": "Timed out awaiting host response over relay tunnel."}
+            tun = bs_client._tunnels.get(host_dev_id) if isinstance(getattr(bs_client, "_tunnels", None), dict) else None
+            verified_fp = str(getattr(tun, "peer_fingerprint", None) or host_fp or "")
+            if resp_msg.type == MessageType.ERROR:
+                err_obj = resp_msg.error if isinstance(resp_msg.error, dict) else {}
+                return {
+                    "success": False,
+                    "status": str(err_obj.get("code") or "REQUEST_REJECTED"),
+                    "error": str(err_obj.get("message") or "Host rejected request."),
+                }
+            payload = resp_msg.payload if isinstance(resp_msg.payload, dict) else {}
+            pdata = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            return {"success": True, "data": pdata, "peer_fingerprint": verified_fp, "host_device_id": host_dev_id}
+        except Exception as exc:
+            return {"success": False, "status": "RENDEZVOUS_ERROR", "error": f"Bootstrap relay call failed: {exc}"}
+        finally:
+            try:
+                await bs_client.disconnect()
+            except Exception:
+                pass
+
+    async def _send_control_lan_probe(
+        self,
+        *,
+        ips: list[str],
+        port: int,
+        action: str,
+        data: dict[str, Any],
+        expected_fingerprint: str = "",
+        timeout: float = 5.0,
+    ) -> Optional[dict[str, Any]]:
+        """Attempt direct LAN TLS SnowPeerClient RPC for Join/Bridge flows."""
+        from snow.network.peer_client import SnowPeerClient
+        from snow.protocol.models import MessageType, SnowMessage
+
+        for ip_cand in ips:
+            clean_ip = str(ip_cand or "").strip()
+            if not clean_ip:
+                continue
+            client = SnowPeerClient(
+                host=clean_ip,
+                port=int(port or 8765),
+                identity=self.device_identity,
+                expected_fingerprint=expected_fingerprint or None,
+                use_tls=True,
+            )
+            try:
+                conn_res = await client.connect(timeout=min(4.0, timeout))
+                if not conn_res.success:
+                    continue
+                req = SnowMessage.create_request(action=action, data=data)
+                resp = await client.send_message(req, timeout=timeout)
+                if resp.type == MessageType.ERROR:
+                    err_obj = resp.error if isinstance(resp.error, dict) else {}
+                    return {
+                        "success": False,
+                        "status": str(err_obj.get("code") or "REQUEST_REJECTED"),
+                        "error": str(err_obj.get("message") or "Host rejected request."),
+                    }
+                payload = resp.payload if isinstance(resp.payload, dict) else {}
+                pdata = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+                return {
+                    "success": True,
+                    "data": pdata,
+                    "peer_fingerprint": str(conn_res.cert_fingerprint or expected_fingerprint or ""),
+                }
+            except Exception:
+                continue
+            finally:
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+        return None
+
+    async def join_network(
+        self,
+        *,
+        network_id: str = "",
+        pin: str = "",
+        handshake_token: str = "",
+        qr_json: Any = None,
+        host: str = "",
+        port: int = 0,
+        head_snow_id: str = "",
+        head_device_id: str = "",
+        expected_fingerprint: str = "",
+        hub_url: str = "",
+    ) -> dict[str, Any]:
+        """Join an explicit network via Path A (Head Join PIN/QR) or Path B (Head-approval request)."""
+        from snow.relay.auth import is_valid_network_id
+        from snow.protocol.models import MessageType, SnowMessage
+
+        parsed_qr: dict[str, Any] = {}
+        if isinstance(qr_json, dict):
+            parsed_qr = dict(qr_json)
+        elif isinstance(qr_json, str) and qr_json.strip():
+            try:
+                parsed_qr = json.loads(qr_json.strip())
+            except Exception as exc:
+                return {"success": False, "status": "INVALID_QR", "error": f"Invalid Join Network QR JSON: {exc}"}
+
+        clean_net = str(network_id or parsed_qr.get("network_id") or "").strip().upper()
+        if not is_valid_network_id(clean_net):
+            return {"success": False, "status": "INVALID_NETWORK_ID", "error": "Valid SNW-NET-XXXXXXXX network_id is required."}
+
+        clean_pin = str(pin or parsed_qr.get("pin") or "").strip()
+        clean_htok = str(handshake_token or parsed_qr.get("handshake_token") or "").strip()
+        clean_head_id = str(head_device_id or parsed_qr.get("head_device_id") or "").strip()
+        clean_head_snow = str(head_snow_id or parsed_qr.get("head_snow_id") or "").strip().upper()
+        clean_fp = str(expected_fingerprint or parsed_qr.get("fp") or "").strip()
+        clean_hub = str(hub_url or parsed_qr.get("hub_url") or "").strip()
+        rdv_id = str(parsed_qr.get("rdv_id") or "").strip()
+        ips = list(parsed_qr.get("ips") or [])
+        if host and host.strip() and host.strip() not in ips:
+            ips.insert(0, host.strip())
+        target_port = int(port or parsed_qr.get("port") or 8765)
+
+        dev_id, dev_snow, dev_name, local_fp = self._local_head_metadata()
+        req_data: dict[str, Any] = {
+            "network_id": clean_net,
+            "device_id": dev_id,
+            "device_name": dev_name,
+            "snow_id": dev_snow,
+            "platform": "windows",
+            "cert_fingerprint": local_fp,
+        }
+        if clean_pin:
+            req_data["pin"] = clean_pin
+        if clean_htok:
+            req_data["handshake_token"] = clean_htok
+
+        rpc_res: Optional[dict[str, Any]] = None
+
+        if clean_pin or clean_htok:
+            # Path A: Try LAN first, fallback to Render Hub rendezvous bootstrap E2E tunnel
+            if ips:
+                rpc_res = await self._send_control_lan_probe(
+                    ips=ips,
+                    port=target_port,
+                    action="network_join_request",
+                    data=req_data,
+                    expected_fingerprint=clean_fp,
+                )
+            if rpc_res is None:
+                join_rdv: dict[str, Any] = {}
+                if rdv_id:
+                    join_rdv["rendezvous_id"] = rdv_id
+                if clean_head_snow:
+                    join_rdv["snow_id"] = clean_head_snow
+                if clean_htok:
+                    join_rdv["handshake_token"] = clean_htok
+                else:
+                    join_rdv["pin"] = clean_pin
+                rpc_res = await self._send_via_rendezvous_bootstrap(
+                    join_payload=join_rdv,
+                    action="network_join_request",
+                    data=req_data,
+                    expected_fingerprint=clean_fp,
+                    hub_url=clean_hub,
+                )
+        else:
+            # Path B: Paired peer requesting to join Head without PIN
+            net_rec = self.db_manager.get_network(clean_net) if self.db_manager else None
+            if not clean_head_id and net_rec:
+                clean_head_id = str(net_rec.get("head_device_id") or net_rec.get("owner_device_id") or "").strip()
+            if not clean_head_snow and net_rec:
+                clean_head_snow = str(net_rec.get("head_snow_id") or "").strip().upper()
+            head_label = str((net_rec or {}).get("head_device_name") or "").strip()
+            if not head_label and clean_head_id and self.db_manager:
+                p_head = self.db_manager.get_paired_device(clean_head_id)
+                if p_head:
+                    head_label = str(getattr(p_head, "device_name", "") or "").strip()
+            head_label = head_label or clean_head_id or "Network Head"
+
+            # 1) Try active outbound SnowPeerClient
+            pcli = self.peer_clients.get(clean_head_id) if clean_head_id else None
+            if pcli is not None and getattr(pcli, "is_connected", True):
+                try:
+                    resp = await pcli.send_message(SnowMessage.create_request(action="network_join_request", data=req_data), timeout=6.0)
+                    if resp.type == MessageType.ERROR:
+                        err_obj = resp.error if isinstance(resp.error, dict) else {}
+                        rpc_res = {"success": False, "status": str(err_obj.get("code") or "REQUEST_REJECTED"), "error": str(err_obj.get("message") or "Rejected.")}
+                    else:
+                        pl = resp.payload if isinstance(resp.payload, dict) else {}
+                        rpc_res = {"success": True, "data": pl.get("data") if isinstance(pl.get("data"), dict) else pl}
+                except Exception:
+                    rpc_res = None
+
+            # 2) Try paired relay_client tunnel to Head
+            if rpc_res is None and clean_head_id and self.relay_client is not None and getattr(self.relay_client, "_is_connected", False):
+                try:
+                    if self.db_manager:
+                        p_head_rec = self.db_manager.get_paired_device(clean_head_id)
+                        p_fp = getattr(p_head_rec, "cert_fingerprint", None) if p_head_rec else None
+                        if p_fp:
+                            self.relay_client.set_peer_pinned_fingerprint(clean_head_id, p_fp)
+                    sent_ok, resp = await self._send_relay_rpc_request(
+                        self.relay_client,
+                        clean_head_id,
+                        SnowMessage.create_request(action="network_join_request", data=req_data),
+                        timeout=6.0,
+                    )
+                    if sent_ok and resp is not None:
+                        if resp.type == MessageType.ERROR:
+                            err_obj = resp.error if isinstance(resp.error, dict) else {}
+                            rpc_res = {"success": False, "status": str(err_obj.get("code") or "REQUEST_REJECTED"), "error": str(err_obj.get("message") or "Rejected.")}
+                        else:
+                            pl = resp.payload if isinstance(resp.payload, dict) else {}
+                            rpc_res = {"success": True, "data": pl.get("data") if isinstance(pl.get("data"), dict) else pl}
+                except Exception:
+                    rpc_res = None
+
+            if rpc_res is None:
+                return {
+                    "success": False,
+                    "status": "NETWORK_HEAD_OFFLINE",
+                    "network_id": clean_net,
+                    "head_device_id": clean_head_id,
+                    "error": f"Network Head ({head_label}) is offline — connect or wake the Head device to approve joining.",
+                }
+
+        if not rpc_res or not rpc_res.get("success"):
+            return rpc_res or {"success": False, "status": "JOIN_FAILED", "error": "Failed joining network."}
+
+        pdata = rpc_res.get("data") if isinstance(rpc_res.get("data"), dict) else {}
+        j_status = str(pdata.get("status") or "JOINED").upper()
+        if j_status == "PENDING_HEAD_APPROVAL":
+            return {
+                "success": True,
+                "status": "PENDING_HEAD_APPROVAL",
+                "network_id": clean_net,
+                "request_id": pdata.get("request_id"),
+                "head_device_id": pdata.get("head_device_id") or clean_head_id,
+            }
+
+        # Enrolled (Path A)! Persist Head device trust & local roster cleanly
+        host_dev_id = str(pdata.get("host_device_id") or rpc_res.get("host_device_id") or clean_head_id).strip()
+        host_name = str(pdata.get("host_device_name") or parsed_qr.get("head_device_name") or host_dev_id).strip()
+        host_snow = str(pdata.get("host_snow_id") or clean_head_snow).strip().upper()
+        host_fp = str(rpc_res.get("peer_fingerprint") or pdata.get("cert_fingerprint") or clean_fp).strip()
+        issued_auth = str(pdata.get("auth_token") or "").strip()
+        if host_dev_id and self.db_manager and not self.db_manager.get_paired_device(host_dev_id):
+            tok_src = issued_auth or secrets.token_urlsafe(32)
+            self.db_manager.insert_paired_device(
+                device_id=host_dev_id,
+                device_name=host_name,
+                auth_token_hash=hash_token(tok_src),
+                trust_tier="peer",
+                platform="windows",
+                reachability_profile="ACTIVE_SESSION_PEER",
+                last_known_host=ips[0] if ips else None,
+                last_known_port=target_port if ips else None,
+                capabilities_json=json.dumps({"snow_id": host_snow} if host_snow else {}),
+                cert_fingerprint=host_fp or None,
+                network_id=clean_net,
+                relationship="member",
+            )
+            if host_snow and hasattr(self.db_manager, "set_setting"):
+                self.db_manager.set_setting(f"device_snow_id:{host_dev_id}", host_snow)
+
+        net_obj = pdata.get("network")
+        ws_srv = getattr(self, "ws_server", None)
+        if isinstance(net_obj, dict) and ws_srv is not None and hasattr(ws_srv, "apply_network_roster_locally"):
+            net_obj = ws_srv.apply_network_roster_locally(net_obj) or net_obj
+        await self._trigger_relay_resync_safe()
+        return {"success": True, "status": "JOINED", "network_id": clean_net, "network": net_obj}
+
+    async def decide_network_join(self, request_id: str, approve: bool) -> dict[str, Any]:
+        """Head-only: 1-tap approve or deny a pending Path B network join request."""
+        if not self.db_manager or not hasattr(self.db_manager, "resolve_network_join_request"):
+            return {"success": False, "status": "NOT_AVAILABLE", "error": "Database manager unavailable."}
+        dev_id, _, _, _ = self._local_head_metadata()
+        resolved = self.db_manager.resolve_network_join_request(
+            request_id=request_id,
+            acting_head_device_id=dev_id,
+            approve=approve,
+        )
+        net_id = str(resolved.get("network_id") or "").strip().upper()
+        cand_dev = str(resolved.get("candidate_device_id") or "").strip()
+        ws_srv = getattr(self, "ws_server", None)
+        if ws_srv is not None:
+            if approve and net_id and hasattr(ws_srv, "broadcast_network_roster_sync"):
+                await ws_srv.broadcast_network_roster_sync(
+                    net_id,
+                    event="MEMBER_JOINED",
+                    extra_device_ids=[cand_dev] if cand_dev else None,
+                )
+            if cand_dev and hasattr(ws_srv, "_push_control_event_to_targets"):
+                await ws_srv._push_control_event_to_targets(
+                    {cand_dev},
+                    "network_join_decision",
+                    {
+                        "request_id": request_id,
+                        "network_id": net_id,
+                        "approved": bool(approve),
+                        "head_device_id": dev_id,
+                        "network": resolved.get("network") if approve else None,
+                    },
+                )
+        if approve:
+            await self._trigger_relay_resync_safe()
+        return {"success": True, "status": resolved["status"], "request": resolved}
+
+    async def create_federation_bridge_code(
+        self,
+        *,
+        network_id: str = "",
+        permission_tier: str = "files_and_clipboard",
+        ttl_seconds: int = 600,
+        max_uses: int = 10,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Head-only: mint or atomically refresh a renewable 10-min 9-digit Bridge Code + Hub rendezvous."""
+        fed_mgr = self._resolve_federation_manager(network_id)
+        if refresh:
+            await self.cancel_federation_rendezvous()
+            inv = fed_mgr.refresh_bridge_code(
+                ttl_seconds=min(600, max(10, int(ttl_seconds or 600))),
+                max_uses=min(10, max(1, int(max_uses or 10))),
+                permission_tier=permission_tier or "files_and_clipboard",
+                principal="OWNER_MANUAL",
+            )
+        else:
+            inv = fed_mgr.create_bridge_code(
+                ttl_seconds=min(600, max(10, int(ttl_seconds or 600))),
+                max_uses=min(10, max(1, int(max_uses or 10))),
+                permission_tier=permission_tier or "files_and_clipboard",
+                principal="OWNER_MANUAL",
+            )
+        rdv_id = await self.open_rendezvous_for_pairing(
+            federation_code=inv["code"],
+            ttl_seconds=float(inv.get("ttl_seconds", 600)),
+            await_sync=True,
+            network_id=fed_mgr.local_network_id,
+            mode="federation",
+            max_uses=int(inv.get("max_uses", 10)),
+        )
+        inv["rendezvous_id"] = rdv_id
+        inv["hub_url"] = self._resolve_active_hub_url() or None
+        return inv
+
+    async def connect_federation_bridge(
+        self,
+        *,
+        target_network_id: str,
+        code: str,
+        host: str = "",
+        port: int = 0,
+        expected_fingerprint: str = "",
+        hub_url: str = "",
+    ) -> dict[str, Any]:
+        """Connect Network B's Head to Network A's Head via 9-digit Bridge Code (LAN or Hub Relay)."""
+        from snow.relay.auth import is_valid_network_id
+
+        clean_target_net = str(target_network_id or "").strip().upper()
+        if not is_valid_network_id(clean_target_net):
+            return {"success": False, "status": "INVALID_NETWORK_ID", "error": "Target network_id must be SNW-NET-XXXXXXXX."}
+
+        clean_code = re.sub(r"\D", "", str(code or ""))
+        if len(clean_code) != 9:
+            return {"success": False, "status": "INVALID_CODE_FORMAT", "error": "Federation bridge code must be 9 digits."}
+
+        fed_mgr = self._resolve_federation_manager()
+        fed_mgr._assert_human_owner_principal("OWNER_MANUAL")
+        fed_mgr._assert_network_head_authority()
+
+        local_net_id = str(fed_mgr.local_network_id or "").strip().upper()
+        if local_net_id == clean_target_net:
+            return {"success": False, "status": "INVALID_TARGET", "error": "Cannot bridge a network to itself."}
+
+        dev_id, dev_snow, dev_name, local_fp = self._local_head_metadata()
+        req_data: dict[str, Any] = {
+            "code": clean_code,
+            "target_network_id": clean_target_net,
+            "peer_network_id": local_net_id or f"DEV_{dev_snow or dev_id}",
+            "peer_network_name": fed_mgr.local_network_name,
+            "peer_node_id": dev_id,
+            "peer_node_name": dev_name,
+            "peer_snow_id": dev_snow,
+            "peer_cert_fingerprint": local_fp or fed_mgr.local_cert_fingerprint,
+        }
+
+        rpc_res: Optional[dict[str, Any]] = None
+        if (host or "").strip():
+            rpc_res = await self._send_control_lan_probe(
+                ips=[host.strip()],
+                port=int(port or 8765),
+                action="federation_bridge_handshake",
+                data=req_data,
+                expected_fingerprint=expected_fingerprint,
+            )
+        if rpc_res is None:
+            rpc_res = await self._send_via_rendezvous_bootstrap(
+                join_payload={
+                    "network_id": clean_target_net,
+                    "federation_code": clean_code,
+                },
+                action="federation_bridge_handshake",
+                data=req_data,
+                expected_fingerprint=expected_fingerprint,
+                hub_url=hub_url,
+            )
+
+        if not rpc_res or not rpc_res.get("success"):
+            return rpc_res or {"success": False, "status": "BRIDGE_FAILED", "error": "Failed connecting federation bridge."}
+
+        pdata = rpc_res.get("data") if isinstance(rpc_res.get("data"), dict) else {}
+        remote_net_id = str(pdata.get("network_id") or clean_target_net).strip().upper()
+        remote_net_name = str(pdata.get("network_name") or remote_net_id).strip()
+        remote_head_id = str(pdata.get("head_device_id") or rpc_res.get("host_device_id") or "").strip()
+        remote_head_name = str(pdata.get("head_device_name") or remote_head_id or "Remote Head").strip()
+        remote_fp = str(rpc_res.get("peer_fingerprint") or pdata.get("cert_fingerprint") or expected_fingerprint or "UNKNOWN_FP").strip()
+        auth_token = str(pdata.get("auth_token") or "").strip()
+        grant_id = str(pdata.get("grant_id") or uuid.uuid4()).strip()
+        exp_ts = str(pdata.get("expires_timestamp") or "").strip()
+        tier = str(pdata.get("permission_tier") or "files_and_clipboard").strip().lower()
+        allowed_caps = list(pdata.get("allowed_capabilities") or [])
+        allowed_devs = list(pdata.get("allowed_device_ids") or ([remote_head_id] if remote_head_id else [dev_id]))
+        auth_devices = list(pdata.get("authorized_devices") or [])
+
+        if not auth_token or not remote_head_id:
+            return {"success": False, "status": "BRIDGE_INCOMPLETE", "error": "Incomplete federation bridge grant from Head."}
+
+        fed_mgr.record_outbound_grant(
+            grant_id=grant_id,
+            peer_network_id=remote_net_id,
+            peer_network_name=remote_net_name,
+            peer_node_id=remote_head_id,
+            peer_node_name=remote_head_name,
+            peer_cert_fingerprint=remote_fp,
+            auth_token=auth_token,
+            expires_timestamp=exp_ts,
+            allowed_capabilities=allowed_caps,
+            allowed_device_ids=allowed_devs,
+            principal="OWNER_MANUAL",
+            permission_tier=tier,
+        )
+        await self._trigger_relay_resync_safe()
+        return {
+            "success": True,
+            "status": "FEDERATION_BRIDGED",
+            "grant_id": grant_id,
+            "network_id": remote_net_id,
+            "network_name": remote_net_name,
+            "head_device_id": remote_head_id,
+            "head_device_name": remote_head_name,
+            "permission_tier": tier,
+            "authorized_devices": auth_devices,
+            "expires_timestamp": exp_ts,
+        }
 
 
 if __name__ == "__main__":

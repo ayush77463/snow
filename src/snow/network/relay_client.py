@@ -79,6 +79,7 @@ class RelayTunnelClient:
         snow_id: Optional[str] = None,
         network_ids: Optional[Sequence[str]] = None,
         peer_snow_ids: Optional[Sequence[str]] = None,
+        federated_network_ids: Optional[Sequence[str]] = None,
         staging_dir: Optional[Union[str, Path]] = None,
         register_network_coordinator: Optional[bool] = None,
         on_disconnected: Optional[Callable[[Optional[str]], Any]] = None,
@@ -105,6 +106,11 @@ class RelayTunnelClient:
             str(p).strip().upper()
             for p in (peer_snow_ids or [])
             if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+        })
+        self.federated_network_ids = sorted({
+            str(n).strip().upper()
+            for n in (federated_network_ids or [])
+            if str(n or "").strip().upper().startswith("SNW-NET-")
         })
         self.staging_dir = (
             Path(staging_dir)
@@ -190,6 +196,8 @@ class RelayTunnelClient:
                     hello_payload["network_ids"] = list(self.network_ids)
                 if self.peer_snow_ids:
                     hello_payload["peer_snow_ids"] = list(self.peer_snow_ids)
+                if self.federated_network_ids:
+                    hello_payload["federated_network_ids"] = list(self.federated_network_ids)
                 if self.register_network_coordinator is not None:
                     hello_payload["register_network_coordinator"] = bool(self.register_network_coordinator)
             elif self.bootstrap_token:
@@ -210,6 +218,18 @@ class RelayTunnelClient:
             if not ack_data.get("success"):
                 await self.disconnect()
                 return False
+            if ack_data.get("peer_snow_ids") is not None:
+                self.peer_snow_ids = sorted({
+                    str(p).strip().upper()
+                    for p in (ack_data.get("peer_snow_ids") or [])
+                    if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+                })
+            if ack_data.get("federated_network_ids") is not None:
+                self.federated_network_ids = sorted({
+                    str(n).strip().upper()
+                    for n in (ack_data.get("federated_network_ids") or [])
+                    if str(n or "").strip().upper().startswith("SNW-NET-")
+                })
 
             self._is_connected = True
             self._receive_task = asyncio.create_task(self._read_loop())
@@ -232,6 +252,7 @@ class RelayTunnelClient:
         peer_snow_ids: Sequence[str],
         network_id: str = "",
         timeout: float = 5.0,
+        federated_network_ids: Optional[Sequence[str]] = None,
     ) -> bool:
         """Refresh active relay group & peer routing in-band without closing the tunnel socket."""
         if not self._is_connected or self._ws is None or self._ws.closed:
@@ -250,6 +271,11 @@ class RelayTunnelClient:
             for p in (peer_snow_ids or [])
             if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
         })
+        clean_fed = sorted({
+            str(n).strip().upper()
+            for n in (federated_network_ids or [])
+            if str(n or "").strip().upper().startswith("SNW-NET-")
+        })
         clean_net = str(network_id or "").strip().upper()
         payload: Dict[str, Any] = {
             "type": "update_routing",
@@ -257,6 +283,8 @@ class RelayTunnelClient:
             "network_ids": clean_nets,
             "peer_snow_ids": clean_peers,
         }
+        if clean_fed:
+            payload["federated_network_ids"] = clean_fed
         if clean_net:
             payload["network_id"] = clean_net
 
@@ -284,6 +312,15 @@ class RelayTunnelClient:
                     for p in (ack.get("peer_snow_ids") if ack.get("peer_snow_ids") is not None else clean_peers)
                     if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
                 })
+                fed_ack = ack.get("federated_network_ids")
+                if fed_ack is not None:
+                    self.federated_network_ids = sorted({
+                        str(n).strip().upper()
+                        for n in (fed_ack or [])
+                        if str(n or "").strip().upper().startswith("SNW-NET-")
+                    })
+                elif federated_network_ids is not None:
+                    self.federated_network_ids = clean_fed
                 if clean_net:
                     self.network_id = clean_net
                 return True

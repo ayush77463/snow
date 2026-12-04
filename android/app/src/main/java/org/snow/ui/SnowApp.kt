@@ -187,9 +187,17 @@ fun SnowApp(
     val networksList by repository.networksState.collectAsState()
     val membershipProposalsList by repository.pendingMembershipProposals.collectAsState()
     val selectedPairingMode by repository.selectedPairingMode.collectAsState()
+    val pendingJoinRequestsList by repository.pendingJoinRequests.collectAsState()
+    val activeJoinInvite by repository.activeJoinInvite.collectAsState()
+    val joinNetworkStatus by repository.joinNetworkStatus.collectAsState()
+    val activeBridgeInvite by repository.activeBridgeInvite.collectAsState()
+    val repoFederationGrants by repository.federationGrants.collectAsState()
 
     // Federation grants state
     var federationGrantsList by remember { mutableStateOf<List<Map<String, Any?>>>(emptyList()) }
+    val mergedFederationGrants = remember(repoFederationGrants, federationGrantsList) {
+        (repoFederationGrants + federationGrantsList).distinctBy { it["grant_id"]?.toString().orEmpty() }
+    }
 
     // App updates status
     var appUpdateStatusText by remember { mutableStateOf("") }
@@ -351,7 +359,7 @@ fun SnowApp(
 
     // Refresh federation grants when on devices tab or opening floating device selector island
     LaunchedEffect(currentTab, showDeviceIsland, connectionState) {
-        if ((currentTab == SnowTab.DEVICES || showDeviceIsland) && connectionState == ConnectionState.CONNECTED) {
+        if (currentTab == SnowTab.DEVICES || showDeviceIsland) {
             repository.listFederationGrants { success, grants, _ ->
                 if (success && grants != null) {
                     federationGrantsList = grants
@@ -632,7 +640,7 @@ fun SnowApp(
                             savedDevices = savedDevices,
                             discoveredPeers = discoveredPeers,
                             activeHost = activeHostFromEndpoint,
-                            federationGrants = federationGrantsList,
+                            federationGrants = mergedFederationGrants,
                             onConnectDevice = { dev: SavedDevice ->
                                 repository.selectTargetDevice(dev.deviceId)
                                 repository.connect(dev.host, dev.port, targetDeviceId = dev.deviceId)
@@ -682,6 +690,7 @@ fun SnowApp(
                             transportSnapshots = transportSnapshots,
                             connectedPeerSessions = connectedPeerSessions,
                             activeDeviceId = activeTargetId,
+                            localDeviceId = repository.identity.deviceId,
                             onSwitchDeviceTransport = { devId, mode ->
                                 scope.launch {
                                     val (ok, msg) = repository.switchDeviceTransport(devId, mode)
@@ -705,20 +714,125 @@ fun SnowApp(
                                     }
                                 }
                             },
+                            onCreateNetwork = { netName ->
+                                repository.createNetwork(netName) { _, _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onTransferNetworkHead = { netId, targetId ->
+                                repository.transferNetworkHead(netId, targetId) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onLeaveNetwork = { netId ->
+                                repository.leaveNetwork(netId) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onRemoveNetworkMember = { netId, memberId ->
+                                repository.removeNetworkMember(netId, memberId) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onGenerateNetworkJoinCode = { netId ->
+                                repository.generateNetworkJoinCode(netId) { ok, _, err ->
+                                    if (!ok && !err.isNullOrBlank()) {
+                                        Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            activeJoinInvite = activeJoinInvite,
+                            onDismissNetworkJoinInvite = {
+                                repository.clearActiveJoinInvite()
+                            },
+                            onJoinNetwork = { netId, pin ->
+                                repository.joinNetwork(netId, pin) { _, _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onScanJoinQr = onLaunchQrScanner,
+                            joinNetworkStatus = joinNetworkStatus,
+                            pendingJoinRequests = pendingJoinRequestsList,
+                            onResolveNetworkJoinRequest = { reqId, approve ->
+                                repository.resolveNetworkJoinRequest(reqId, approve) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            activeBridgeInvite = activeBridgeInvite,
+                            onCreateBridgeCode = { tier ->
+                                if (isGeneratingFederationCode) return@DevicesScreen
+                                isGeneratingFederationCode = true
+                                repository.createFederationBridgeCode(tier) { success, codeObj, msg ->
+                                    isGeneratingFederationCode = false
+                                    if (success && codeObj != null) {
+                                        generatedFederationCode = codeObj.code
+                                    } else if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onRefreshBridgeCode = { tier ->
+                                if (isGeneratingFederationCode) return@DevicesScreen
+                                isGeneratingFederationCode = true
+                                repository.refreshFederationBridgeCode(tier) { success, codeObj, msg ->
+                                    isGeneratingFederationCode = false
+                                    if (success && codeObj != null) {
+                                        generatedFederationCode = codeObj.code
+                                    } else if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onCancelBridgeCode = {
+                                repository.cancelFederationBridgeCode { _, msg ->
+                                    generatedFederationCode = null
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onConnectFederationBridge = { targetNetId, code, tier ->
+                                if (isJoiningFederation) return@DevicesScreen
+                                isJoiningFederation = true
+                                repository.connectFederationBridge(targetNetId, code, tier) { success, _, msg ->
+                                    isJoiningFederation = false
+                                    Toast.makeText(
+                                        context,
+                                        if (success) "Federation bridge connected!" else (msg ?: "Failed connecting bridge"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            onUpdateFederationBridgeTier = { grantId, tier ->
+                                repository.updateFederationBridgeTier(grantId, tier) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
                             isRelayConfigured = repository.isRemoteRelayEnabled() &&
                                 repository.getEffectiveRelayEndpointForHub().isNotBlank(),
                             onGenerateFederationCode = {
                                 if (isGeneratingFederationCode) return@DevicesScreen
                                 isGeneratingFederationCode = true
-                                repository.createFederationInvite { success, resMap, msg ->
+                                repository.createFederationBridgeCode("files_and_clipboard") { success, codeObj, msg ->
                                     isGeneratingFederationCode = false
-                                    if (success && resMap != null) {
-                                        val code = resMap["invite_code"] as? String ?: (resMap["code"] as? String)
-                                        if (code != null) {
-                                            generatedFederationCode = code
-                                        }
+                                    if (success && codeObj != null) {
+                                        generatedFederationCode = codeObj.code
                                     } else {
-                                        Toast.makeText(context, "Failed creating invite: $msg", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Failed creating bridge code: $msg", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             },
@@ -735,7 +849,7 @@ fun SnowApp(
                                 isFederationActionInFlight = true
                                 repository.revokeFederationGrant(grantId) { success, msg ->
                                     isFederationActionInFlight = false
-                                    Toast.makeText(context, if (success) "Grant revoked" else "Failed: $msg", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, if (success) "Bridge revoked" else "Failed: $msg", Toast.LENGTH_SHORT).show()
                                     if (success) {
                                         repository.listFederationGrants { _, grants, _ ->
                                             if (grants != null) federationGrantsList = grants
@@ -748,6 +862,7 @@ fun SnowApp(
                                 isFederationActionInFlight = true
                                 repository.federationKillSwitch { success, msg ->
                                     isFederationActionInFlight = false
+                                    generatedFederationCode = null
                                     Toast.makeText(context, if (success) "Federation kill switch triggered" else "Failed: $msg", Toast.LENGTH_SHORT).show()
                                 }
                             },
@@ -769,10 +884,8 @@ fun SnowApp(
                                 isDevicesRefreshing = true
                                 repository.refreshPhoneTelemetry()
                                 repository.refreshDiscovery(resumeUdp = true)
-                                if (connectionState == ConnectionState.CONNECTED) {
-                                    repository.listFederationGrants { ok, grants, _ ->
-                                        if (ok && grants != null) federationGrantsList = grants
-                                    }
+                                repository.listFederationGrants { ok, grants, _ ->
+                                    if (ok && grants != null) federationGrantsList = grants
                                 }
                                 scope.launch {
                                     delay(500L)
@@ -1080,7 +1193,7 @@ fun SnowApp(
                     onJoinAnotherNetwork = {
                         showConnectSheet = true
                     },
-                    federationGrants = federationGrantsList,
+                    federationGrants = mergedFederationGrants,
                     onFederationGrantClick = {
                         currentTab = SnowTab.DEVICES
                     },

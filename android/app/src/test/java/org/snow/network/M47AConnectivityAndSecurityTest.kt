@@ -163,6 +163,7 @@ class M47AConnectivityAndSecurityTest {
                     "device_id" to "forger-peer-1",
                     "device_name" to "Forger Phone",
                     "pin" to pin,
+                    "pairing_mode" to "join_network",
                     "client_network_id" to "SNW-NET-EVIL9999",
                     "network_decision" to "merge",
                     "client_merge_approved" to true,
@@ -559,7 +560,8 @@ class M47AConnectivityAndSecurityTest {
                         "device_id" to "4b8b8e21-2222-4222-8222-222222222222",
                         "device_name" to "Peer Phone",
                         "pin" to pin,
-                        "trust_tier" to "owner"
+                        "trust_tier" to "owner",
+                        "pairing_mode" to "join_network"
                     )
                 ) { msg ->
                     pairRespRef.set(msg)

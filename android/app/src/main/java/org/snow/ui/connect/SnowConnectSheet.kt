@@ -92,7 +92,7 @@ fun SnowConnectSheet(
     myNetworkId: String? = null,
     onConnectSnowIdStep1: ((String, (SnowIdStep1Result) -> Unit) -> Unit)? = null,
     onConnectSnowIdStep2: ((snowId: String, pin: String, onResult: (Boolean, String?, Int?) -> Unit) -> Unit)? = null,
-    selectedPairingMode: String = "join_network",
+    selectedPairingMode: String = "pair_only",
     onPairingModeChanged: (String) -> Unit = {}
 ) {
     if (!visible) return
@@ -184,8 +184,8 @@ fun SnowConnectSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
-                    "join_network" to "Join Network",
                     "pair_only" to "Pair Only",
+                    "join_network" to "Join Network",
                     "invite_peers" to "Invite Peers"
                 ).forEach { (modeKey, modeLabel) ->
                     val isSel = selectedPairingMode.equals(modeKey, ignoreCase = true)

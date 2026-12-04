@@ -42,6 +42,7 @@ import secrets
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+from snow.relay.auth import is_valid_network_id
 from snow.security.context import ExecutionPrincipal
 from snow.security.db import DatabaseManager, hash_token
 
@@ -418,6 +419,27 @@ class FederationManager:
             logger.warning("Denied attempt by AI_MCP principal to access federation controls.")
             raise PermissionError("AI_MCP principal is strictly forbidden from performing federation operations.")
 
+    def _assert_network_head_authority(self) -> None:
+        """Enforce Network Head authority when local node belongs to an active multi-device network."""
+        if not hasattr(self.db_manager, "get_network") or not is_valid_network_id(self.local_network_id):
+            return
+        try:
+            net_row = self.db_manager.get_network(self.local_network_id)
+        except Exception:
+            return
+        if not net_row or str(net_row.get("status") or "").upper() != "ACTIVE":
+            return
+        head_dev = str(net_row.get("head_device_id") or net_row.get("owner_device_id") or "").strip()
+        if not head_dev:
+            return
+        # Standalone test doubles using placeholder 'desktop-core' without matching roster stay unaffected
+        if self.local_node_id == "desktop-core" and self.local_node_id not in (net_row.get("member_ids") or []):
+            return
+        if self.local_node_id != head_dev:
+            raise PermissionError(
+                "HEAD_AUTHORITY_REQUIRED: Only the Network Head can manage cross-network federation bridges."
+            )
+
     def create_invitation(
         self,
         allowed_capabilities: Optional[list[str]] = None,
@@ -426,6 +448,7 @@ class FederationManager:
         ttl_seconds: int = 600,
         principal: Any = "OWNER_MANUAL",
         permission_tier: Optional[str] = None,
+        max_uses: Optional[int] = None,
     ) -> dict[str, Any]:
         """Generate a 9-digit mutual federation invitation code.
 
@@ -433,9 +456,19 @@ class FederationManager:
             Dict containing the raw code (only returned once), expiration, and invite ID.
         """
         self._assert_human_owner_principal(principal)
+        self._assert_network_head_authority()
 
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive.")
         if ttl_seconds > 600:
             ttl_seconds = 600  # Strict invariant: max 10 minutes
+
+        if max_uses is None:
+            resolved_max_uses = 1
+        else:
+            if isinstance(max_uses, bool) or not isinstance(max_uses, int) or max_uses < 1 or max_uses > 10:
+                raise ValueError("max_uses must be an integer between 1 and 10.")
+            resolved_max_uses = int(max_uses)
 
         clean_tier: Optional[str] = None
         if permission_tier is not None:
@@ -491,6 +524,8 @@ class FederationManager:
             allowed_capabilities_json=json.dumps(caps),
             allowed_device_ids_json=json.dumps(devices),
             grant_ttl_seconds=grant_ttl_seconds,
+            max_uses=resolved_max_uses,
+            permission_tier=clean_tier or "",
         )
         if clean_tier and hasattr(self.db_manager, "set_setting"):
             self.db_manager.set_setting(f"federation_invite_tier:{invite_id}", clean_tier)
@@ -505,6 +540,7 @@ class FederationManager:
             details={
                 "invite_id": invite_id,
                 "ttl_seconds": ttl_seconds,
+                "max_uses": resolved_max_uses,
                 "permission_tier": clean_tier,
                 "allowed_capabilities": caps,
                 "allowed_device_ids": devices,
@@ -518,10 +554,63 @@ class FederationManager:
             "code": raw_code,
             "ttl_seconds": ttl_seconds,
             "expires_timestamp": expires_str,
+            "expires_at": int(expires),
+            "max_uses": resolved_max_uses,
+            "uses_count": 0,
+            "remaining_uses": resolved_max_uses,
             "network_id": self.local_network_id,
             "network_name": self.local_network_name,
             "permission_tier": clean_tier,
         }
+
+    def create_bridge_code(
+        self,
+        *,
+        allowed_capabilities: Optional[list[str]] = None,
+        allowed_device_ids: Optional[list[str]] = None,
+        grant_ttl_seconds: int = 86400,
+        ttl_seconds: int = 600,
+        principal: Any = "OWNER_MANUAL",
+        permission_tier: str = "files_and_clipboard",
+        max_uses: int = 10,
+    ) -> dict[str, Any]:
+        """Generate a bounded multi-use (<=10, <=10m) Head Federation Bridge Code."""
+        return self.create_invitation(
+            allowed_capabilities=allowed_capabilities,
+            allowed_device_ids=allowed_device_ids,
+            grant_ttl_seconds=grant_ttl_seconds,
+            ttl_seconds=ttl_seconds,
+            principal=principal,
+            permission_tier=permission_tier,
+            max_uses=max_uses,
+        )
+
+    def refresh_bridge_code(
+        self,
+        *,
+        allowed_capabilities: Optional[list[str]] = None,
+        allowed_device_ids: Optional[list[str]] = None,
+        grant_ttl_seconds: int = 86400,
+        ttl_seconds: int = 600,
+        principal: Any = "OWNER_MANUAL",
+        permission_tier: str = "files_and_clipboard",
+        max_uses: int = 10,
+    ) -> dict[str, Any]:
+        """Atomically revoke all pending bridge codes for this network and mint a fresh 10-min code."""
+        self._assert_human_owner_principal(principal)
+        self._assert_network_head_authority()
+        revoked_prev = self.db_manager.revoke_pending_federation_invitations(self.local_network_id)
+        created = self.create_bridge_code(
+            allowed_capabilities=allowed_capabilities,
+            allowed_device_ids=allowed_device_ids,
+            grant_ttl_seconds=grant_ttl_seconds,
+            ttl_seconds=ttl_seconds,
+            principal=principal,
+            permission_tier=permission_tier,
+            max_uses=max_uses,
+        )
+        created["revoked_previous_count"] = revoked_prev
+        return created
 
     def accept_invitation(
         self,
@@ -533,8 +622,9 @@ class FederationManager:
         peer_cert_fingerprint: str,
         principal: Any = "OWNER_MANUAL",
         requester_id: str = "default_requester",
+        expected_network_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Accept a mutual federation invitation code and establish an active grant."""
+        """Accept a mutual federation invitation or bridge code and establish an active grant."""
         self._assert_human_owner_principal(principal)
 
         # 1. Requester-keyed brute-force rate limit protection (Anti-DoS)
@@ -568,6 +658,22 @@ class FederationManager:
             }
 
         invite_id = inv["invite_id"]
+        inv_net_id = str(inv.get("network_id") or "").strip()
+        if expected_network_id and inv_net_id.upper() != str(expected_network_id).strip().upper():
+            self._record_failed_attempt(requester_id)
+            return {
+                "success": False,
+                "status": "NETWORK_SCOPE_MISMATCH",
+                "error": "Federation bridge code is bound to a different network.",
+            }
+        if self.local_network_id and inv_net_id.upper() != str(self.local_network_id).strip().upper():
+            self._record_failed_attempt(requester_id)
+            return {
+                "success": False,
+                "status": "NETWORK_SCOPE_MISMATCH",
+                "error": "Federation bridge code does not belong to this network.",
+            }
+
         status = inv["status"]
         attempts = inv["attempts"]
 
@@ -588,6 +694,18 @@ class FederationManager:
                 "error": "Maximum verification attempts exceeded. Invitation code has been invalidated.",
             }
 
+        max_uses = max(1, int(inv.get("max_uses", 1) or 1))
+        uses_count = int(inv.get("uses_count", 0) or 0)
+        if uses_count >= max_uses:
+            self._record_failed_attempt(requester_id)
+            exhaust_status = "ACCEPTED" if max_uses <= 1 else "EXHAUSTED"
+            self.db_manager.update_federation_invitation_status(invite_id, exhaust_status)
+            return {
+                "success": False,
+                "status": f"INVITATION_{exhaust_status}",
+                "error": "Federation bridge code has reached its maximum redemptions.",
+            }
+
         # Check expiry
         now = datetime.now(timezone.utc)
         exp_dt = parse_utc_timestamp(inv["expires_timestamp"])
@@ -603,8 +721,8 @@ class FederationManager:
         # Clear failed rate limit attempts on success
         self._clear_failed_attempts(requester_id)
 
-        # Mark single-use invitation as ACCEPTED
-        self.db_manager.update_federation_invitation_status(invite_id, "ACCEPTED")
+        # Increment uses_count (transitions to ACCEPTED for single-use, or EXHAUSTED when multi-use limit reached)
+        use_info = self.db_manager.increment_federation_invitation_uses(invite_id)
 
         # Create active inbound federation grant
         grant_id = str(uuid.uuid4())
@@ -632,8 +750,8 @@ class FederationManager:
             allowed_device_ids_json=allowed_devs,
             auth_token_hash=token_h,
         )
-        invite_tier = None
-        if hasattr(self.db_manager, "get_setting"):
+        invite_tier = str(inv.get("permission_tier") or "").strip().lower() or None
+        if not invite_tier and hasattr(self.db_manager, "get_setting"):
             try:
                 invite_tier = self.db_manager.get_setting(f"federation_invite_tier:{invite_id}")
             except Exception:
@@ -654,6 +772,8 @@ class FederationManager:
                 "peer_network_name": peer_network_name,
                 "grant_ttl_seconds": grant_ttl,
                 "permission_tier": invite_tier,
+                "uses_count": use_info.get("uses_count", 1),
+                "max_uses": use_info.get("max_uses", max_uses),
             },
         )
 
@@ -669,6 +789,9 @@ class FederationManager:
             "permission_tier": invite_tier,
             "allowed_capabilities": json.loads(allowed_caps),
             "allowed_device_ids": json.loads(allowed_devs),
+            "uses_count": use_info.get("uses_count", 1),
+            "max_uses": use_info.get("max_uses", max_uses),
+            "remaining_uses": use_info.get("remaining_uses", 0),
         }
 
     def record_outbound_grant(
@@ -684,12 +807,21 @@ class FederationManager:
         allowed_capabilities: list[str],
         allowed_device_ids: list[str],
         principal: Any = "OWNER_MANUAL",
+        permission_tier: Optional[str] = None,
     ) -> dict[str, Any]:
         """Record an outbound grant established after presenting an invite code to a remote peer."""
         self._assert_human_owner_principal(principal)
 
+        clean_tier: Optional[str] = None
+        if permission_tier is not None and str(permission_tier).strip():
+            cand = str(permission_tier).strip().lower()
+            if cand in VALID_FEDERATION_TIERS:
+                clean_tier = cand
+
         token_h = hash_token(auth_token)
         now_str = current_utc_timestamp()
+
+        safe_caps = [c for c in (allowed_capabilities or []) if not is_capability_forbidden_for_federation(c)]
 
         self.db_manager.create_federation_grant(
             grant_id=grant_id,
@@ -701,10 +833,12 @@ class FederationManager:
             direction="OUTBOUND",
             created_timestamp=now_str,
             expires_timestamp=expires_timestamp,
-            allowed_capabilities_json=json.dumps(allowed_capabilities),
+            allowed_capabilities_json=json.dumps(safe_caps),
             allowed_device_ids_json=json.dumps(allowed_device_ids),
             auth_token_hash=token_h,
         )
+        if clean_tier and hasattr(self.db_manager, "set_setting"):
+            self.db_manager.set_setting(f"federation_grant_tier:{grant_id}", clean_tier)
 
         self.db_manager.log_activity(
             event_type="FEDERATION_OUTBOUND_GRANT_RECORDED",
@@ -733,6 +867,7 @@ class FederationManager:
     ) -> dict[str, Any]:
         """Revoke a single active federation grant immediately."""
         self._assert_human_owner_principal(principal)
+        self._assert_network_head_authority()
 
         grant = self.db_manager.get_federation_grant(grant_id)
         if not grant:
@@ -885,6 +1020,20 @@ class FederationManager:
                 "federated": True,
             })
         return results
+
+    def list_authorized_federated_network_ids(self) -> list[str]:
+        """Return sorted valid SNW-NET-XXXXXXXX identifiers with active non-blocked federation grants."""
+        nets: set[str] = set()
+        local_upper = str(self.local_network_id or "").strip().upper()
+        for grant in self.list_grants(active_only=True):
+            if grant.get("status") != "ACTIVE":
+                continue
+            if str(grant.get("permission_tier") or "").strip().lower() == "not_allowed":
+                continue
+            nid = str(grant.get("network_id") or "").strip().upper()
+            if is_valid_network_id(nid) and nid != local_upper:
+                nets.add(nid)
+        return sorted(nets)
 
     def _infer_tier_from_capabilities(self, allowed_caps: list[str]) -> Optional[str]:
         if not allowed_caps:

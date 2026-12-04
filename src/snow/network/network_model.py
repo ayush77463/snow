@@ -53,6 +53,9 @@ class NetworkIdentity:
     network_id: Optional[str] = None
     network_name: str = DEFAULT_NETWORK_NAME
     owner_id: str = ""
+    head_device_id: str = ""
+    head_snow_id: str = ""
+    head_device_name: str = ""
     created_timestamp: str = field(default_factory=current_utc_timestamp)
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,6 +63,9 @@ class NetworkIdentity:
             "network_id": self.network_id,
             "network_name": self.network_name,
             "owner_id": self.owner_id,
+            "head_device_id": self.head_device_id or self.owner_id,
+            "head_snow_id": self.head_snow_id,
+            "head_device_name": self.head_device_name,
             "created_timestamp": self.created_timestamp,
         }
 
@@ -71,10 +77,15 @@ class NetworkIdentity:
             if isinstance(raw_net_id, str) and is_valid_network_id(raw_net_id)
             else None
         )
+        owner = str(data.get("owner_id") or data.get("owner_device_id") or "")
+        head_dev = str(data.get("head_device_id") or owner or "")
         return cls(
             network_id=clean_net_id,
             network_name=data.get("network_name") or DEFAULT_NETWORK_NAME,
-            owner_id=data.get("owner_id") or "",
+            owner_id=owner,
+            head_device_id=head_dev,
+            head_snow_id=str(data.get("head_snow_id") or "").strip().upper(),
+            head_device_name=str(data.get("head_device_name") or "").strip(),
             created_timestamp=data.get("created_timestamp") or current_utc_timestamp(),
         )
 
@@ -160,10 +171,14 @@ class SnowNetworkManager:
         """Load active canonical network identity from SQLite without fabricating fake standalone IDs."""
         active = self.db_manager.get_active_network() if hasattr(self.db_manager, "get_active_network") else None
         if active and is_valid_network_id(active.get("network_id")):
+            owner_id = active.get("head_device_id") or active.get("owner_device_id") or self._resolve_owner_id()
             self._identity = NetworkIdentity(
                 network_id=str(active["network_id"]).strip().upper(),
                 network_name=active.get("network_name") or DEFAULT_NETWORK_NAME,
-                owner_id=active.get("owner_device_id") or self._resolve_owner_id(),
+                owner_id=owner_id,
+                head_device_id=str(active.get("head_device_id") or owner_id or ""),
+                head_snow_id=str(active.get("head_snow_id") or "").strip().upper(),
+                head_device_name=str(active.get("head_device_name") or "").strip(),
                 created_timestamp=active.get("created_timestamp") or current_utc_timestamp(),
             )
             return
@@ -209,10 +224,14 @@ class SnowNetworkManager:
             owner_device_id=owner,
             network_id=network_id,
         )
+        head_dev = str(rec.get("head_device_id") or rec.get("owner_device_id") or owner or "")
         self._identity = NetworkIdentity(
             network_id=rec["network_id"],
             network_name=rec["network_name"],
-            owner_id=rec["owner_device_id"],
+            owner_id=rec.get("owner_device_id") or head_dev,
+            head_device_id=head_dev,
+            head_snow_id=str(rec.get("head_snow_id") or "").strip().upper(),
+            head_device_name=str(rec.get("head_device_name") or "").strip(),
             created_timestamp=rec["created_timestamp"],
         )
         return self._identity

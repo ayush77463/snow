@@ -293,7 +293,7 @@ class SnowV711RepairRegressionTest {
             wsClient.setSocketFactory(sslCtx.socketFactory)
             assertTrue(wsClient.connectBlocking(5, TimeUnit.SECONDS))
 
-            wsClient.send(JsonSerialization.toJson(SnowMessage.createRequest("pair_request", mapOf("device_id" to "peer-c", "device_name" to "Phone C", "pin" to pin))))
+            wsClient.send(JsonSerialization.toJson(SnowMessage.createRequest("pair_request", mapOf("device_id" to "peer-c", "device_name" to "Phone C", "pin" to pin, "pairing_mode" to "join_network"))))
             val pairResp = pairInbox.poll(4, TimeUnit.SECONDS)!!
             assertTrue(pairResp.isSuccess)
             assertEquals("CONSENT_PENDING", pairResp.payload!!["network_action"])
@@ -1207,7 +1207,7 @@ class SnowV711RepairRegressionTest {
             runBlocking {
                 val (okLocal, _) = repo.switchDeviceTransport("peer-pool-2", "local_only")
                 assertTrue(okLocal)
-                assertEquals("auto", repo.savedDevices.value.first().connectionMode)
+                assertEquals("auto", repo.savedDevices.value.first { it.deviceId == "peer-pool-2" }.connectionMode)
             }
 
             // 4. Fail-closed onInboundTransportModeSync("remote"): when E2E relay verification fails, keep local mode & snapshot!
@@ -1221,7 +1221,7 @@ class SnowV711RepairRegressionTest {
             repo.onInboundTransportModeSync("peer-pool-2", "local", "remote")
             assertTrue(failDone.await(3, TimeUnit.SECONDS))
 
-            assertEquals("auto", repo.savedDevices.value.first().connectionMode)
+            assertEquals("auto", repo.savedDevices.value.first { it.deviceId == "peer-pool-2" }.connectionMode)
             assertEquals(TransportMode.AUTO, repo.activeTransportOrchestrator().getMode("peer-pool-2"))
             assertEquals(TransportRoute.WIFI_LAN, repo.activeTransportOrchestrator().snapshotFor("peer-pool-2").activeRoute)
 
@@ -1232,7 +1232,7 @@ class SnowV711RepairRegressionTest {
             repo.onInboundTransportModeSync("peer-pool-2", "local", "remote")
             assertTrue(passDone.await(3, TimeUnit.SECONDS))
 
-            assertEquals("remote", repo.savedDevices.value.first().connectionMode)
+            assertEquals("remote", repo.savedDevices.value.first { it.deviceId == "peer-pool-2" }.connectionMode)
             assertEquals(TransportMode.REMOTE_RELAY, repo.activeTransportOrchestrator().getMode("peer-pool-2"))
             assertEquals(TransportRoute.REMOTE_RELAY, repo.activeTransportOrchestrator().snapshotFor("peer-pool-2").activeRoute)
         } finally {

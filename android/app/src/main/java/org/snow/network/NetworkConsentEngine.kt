@@ -36,8 +36,18 @@ class NetworkConsentEngine(
     companion object {
         const val DEFAULT_PROPOSAL_TTL_MS = 5 * 60_000L
         const val POLICY_ALL_MEMBERS = "all_members"
+        const val JOIN_POLICY_HEAD_ONLY = "head_only"
+        const val ERR_HEAD_AUTHORITY_REQUIRED = "HEAD_AUTHORITY_REQUIRED"
+        const val ERR_FORBIDDEN_FOR_AI_MCP = "FORBIDDEN_FOR_AI_MCP"
+        const val ERR_NETWORK_NOT_FOUND = "NETWORK_NOT_FOUND"
+        const val ERR_TARGET_NOT_MEMBER = "TARGET_NOT_MEMBER"
         private val NETWORK_ID_REGEX = Regex("^SNW-NET-[A-Z0-9]{8}$")
         private val random = SecureRandom()
+
+        fun isAiMcpPrincipal(principal: String?): Boolean {
+            val clean = principal?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            return clean == "MCP" || clean == "AI_MCP" || clean.startsWith("AI_MCP")
+        }
 
         fun generateProposalId(): String {
             val bytes = ByteArray(6)
@@ -46,28 +56,74 @@ class NetworkConsentEngine(
         }
     }
 
+    data class MemberRecord(
+        val deviceId: String,
+        val snowId: String = "",
+        val deviceName: String = deviceId,
+        val deviceType: String = "android",
+        val joinedAtMs: Long = 0L
+    )
+
     data class AuthoritativeNetwork(
         val networkId: String,
         var ownerDeviceId: String,
         val memberDeviceIds: LinkedHashSet<String> = linkedSetOf(),
         val createdAtMs: Long = System.currentTimeMillis(),
-        var networkName: String = "SNOW Network"
+        var networkName: String = "SNOW Network",
+        var headDeviceId: String = ownerDeviceId,
+        var headSnowId: String = "",
+        var headDeviceName: String = "",
+        var joinPolicy: String = JOIN_POLICY_HEAD_ONLY,
+        val memberMeta: LinkedHashMap<String, MemberRecord> = linkedMapOf()
     ) {
-        fun toMap(): Map<String, Any?> = mapOf(
-            "network_id" to networkId,
-            "network_name" to networkName,
-            "owner_device_id" to ownerDeviceId,
-            "approval_policy" to POLICY_ALL_MEMBERS,
-            "member_count" to memberDeviceIds.size,
-            "member_ids" to memberDeviceIds.toList().sorted(),
-            "members" to memberDeviceIds.toList().sorted().map { devId ->
-                mapOf(
-                    "device_id" to devId,
-                    "role" to if (devId == ownerDeviceId) "owner" else "member"
-                )
+        fun effectiveHeadId(): String = headDeviceId.trim().ifBlank { ownerDeviceId.trim() }
+
+        fun toMap(): Map<String, Any?> {
+            val effHead = effectiveHeadId()
+            val orderedMembers = memberDeviceIds.toList().sortedBy { devId ->
+                memberMeta[devId]?.joinedAtMs ?: Long.MAX_VALUE
             }
-        )
+            val resolvedHeadSnow = headSnowId.ifBlank { memberMeta[effHead]?.snowId.orEmpty() }
+            val resolvedHeadName = headDeviceName.ifBlank { memberMeta[effHead]?.deviceName ?: effHead }
+            return mapOf(
+                "network_id" to networkId,
+                "network_name" to networkName,
+                "owner_device_id" to effHead,
+                "head_device_id" to effHead,
+                "head_snow_id" to resolvedHeadSnow,
+                "head_device_name" to resolvedHeadName,
+                "join_policy" to joinPolicy,
+                "approval_policy" to POLICY_ALL_MEMBERS,
+                "member_count" to orderedMembers.size,
+                "member_ids" to orderedMembers,
+                "members" to orderedMembers.map { devId ->
+                    val meta = memberMeta[devId]
+                    val isHeadMember = devId == effHead
+                    mapOf(
+                        "device_id" to devId,
+                        "snow_id" to (meta?.snowId ?: if (isHeadMember) resolvedHeadSnow else ""),
+                        "device_name" to (meta?.deviceName ?: if (isHeadMember && resolvedHeadName.isNotBlank()) resolvedHeadName else devId),
+                        "device_type" to (meta?.deviceType ?: "android"),
+                        "is_head" to isHeadMember,
+                        "role" to if (isHeadMember) "head" else "member",
+                        "joined_at_ms" to (meta?.joinedAtMs ?: createdAtMs)
+                    )
+                }
+            )
+        }
     }
+
+    data class NetworkMutationResult(
+        val success: Boolean,
+        val network: AuthoritativeNetwork? = null,
+        val networkId: String? = null,
+        val dissolved: Boolean = false,
+        val removedLocal: Boolean = false,
+        val removedDeviceId: String? = null,
+        val promotedHeadDeviceId: String? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null
+    )
 
     data class ConsentProposal(
         val proposalId: String,
@@ -153,24 +209,56 @@ class NetworkConsentEngine(
         networkId: String,
         ownerDeviceId: String = localDeviceId,
         memberDeviceIds: Collection<String> = emptyList(),
-        networkName: String = "SNOW Network"
+        networkName: String = "SNOW Network",
+        headDeviceId: String = ownerDeviceId,
+        headSnowId: String = "",
+        headDeviceName: String = "",
+        joinPolicy: String = JOIN_POLICY_HEAD_ONLY
     ): AuthoritativeNetwork? {
         val cleanNet = normalizeNetId(networkId) ?: return null
         val existing = networks[cleanNet]
-        val cleanOwner = ownerDeviceId.trim().ifBlank { localDeviceId }
+        val cleanHead = headDeviceId.trim().ifBlank { ownerDeviceId.trim().ifBlank { localDeviceId } }
         val cleanMembers = linkedSetOf<String>()
         memberDeviceIds.map { it.trim() }.filter { it.isNotEmpty() }.forEach { cleanMembers.add(it) }
+        val now = clockMillis()
         if (existing != null) {
-            existing.memberDeviceIds.addAll(cleanMembers)
-            if (existing.ownerDeviceId.isBlank()) existing.ownerDeviceId = cleanOwner
+            cleanMembers.forEach { mid ->
+                existing.memberDeviceIds.add(mid)
+                if (!existing.memberMeta.containsKey(mid)) {
+                    existing.memberMeta[mid] = MemberRecord(deviceId = mid, joinedAtMs = now)
+                }
+            }
+            if (existing.ownerDeviceId.isBlank()) existing.ownerDeviceId = cleanHead
+            if (existing.headDeviceId.isBlank()) existing.headDeviceId = existing.ownerDeviceId.ifBlank { cleanHead }
+            if (existing.headSnowId.isBlank() && headSnowId.isNotBlank()) existing.headSnowId = headSnowId.trim().uppercase(Locale.ROOT)
+            if (existing.headDeviceName.isBlank() && headDeviceName.isNotBlank()) existing.headDeviceName = headDeviceName.trim()
             return existing
+        }
+        val ordered = linkedSetOf<String>().apply {
+            if (cleanHead.isNotBlank()) add(cleanHead)
+            addAll(cleanMembers)
+        }
+        val meta = linkedMapOf<String, MemberRecord>()
+        ordered.forEachIndexed { idx, mid ->
+            val isH = mid == cleanHead
+            meta[mid] = MemberRecord(
+                deviceId = mid,
+                snowId = if (isH) headSnowId.trim().uppercase(Locale.ROOT) else "",
+                deviceName = if (isH && headDeviceName.isNotBlank()) headDeviceName.trim() else mid,
+                joinedAtMs = now + idx
+            )
         }
         val net = AuthoritativeNetwork(
             networkId = cleanNet,
-            ownerDeviceId = cleanOwner,
-            memberDeviceIds = cleanMembers.apply { if (cleanOwner.isNotBlank()) add(cleanOwner) },
-            createdAtMs = clockMillis(),
-            networkName = networkName
+            ownerDeviceId = cleanHead,
+            memberDeviceIds = ordered,
+            createdAtMs = now,
+            networkName = networkName.trim().ifBlank { "SNOW Network" },
+            headDeviceId = cleanHead,
+            headSnowId = headSnowId.trim().uppercase(Locale.ROOT),
+            headDeviceName = headDeviceName.trim(),
+            joinPolicy = joinPolicy.ifBlank { JOIN_POLICY_HEAD_ONLY },
+            memberMeta = meta
         )
         networks[cleanNet] = net
         return net
@@ -182,15 +270,350 @@ class NetworkConsentEngine(
         seeded.forEach { net ->
             val clean = normalizeNetId(net.networkId) ?: return@forEach
             val copy = LinkedHashSet(net.memberDeviceIds.map { it.trim() }.filter { it.isNotEmpty() })
-            networks[clean] = net.copy(networkId = clean, memberDeviceIds = copy)
+            val copyMeta = LinkedHashMap(net.memberMeta)
+            val effHead = net.headDeviceId.trim().ifBlank { net.ownerDeviceId.trim() }
+            networks[clean] = net.copy(
+                networkId = clean,
+                ownerDeviceId = effHead,
+                headDeviceId = effHead,
+                memberDeviceIds = copy,
+                memberMeta = copyMeta
+            )
         }
+    }
+
+    @Synchronized
+    fun isHead(networkId: String?, deviceId: String = localDeviceId): Boolean {
+        val net = getNetwork(networkId) ?: return false
+        val cleanDev = deviceId.trim()
+        return cleanDev.isNotEmpty() && net.effectiveHeadId() == cleanDev
+    }
+
+    @Synchronized
+    fun createExplicitNetwork(
+        name: String,
+        headDeviceId: String = localDeviceId,
+        headSnowId: String = "",
+        headDeviceName: String = "",
+        headDeviceType: String = "android",
+        principal: String = "OWNER_MANUAL",
+        explicitNetworkId: String? = null
+    ): NetworkMutationResult {
+        if (isAiMcpPrincipal(principal)) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_FORBIDDEN_FOR_AI_MCP,
+                errorMessage = "$ERR_FORBIDDEN_FOR_AI_MCP: AI_MCP is forbidden from creating networks."
+            )
+        }
+        val cleanHead = headDeviceId.trim().ifBlank { localDeviceId }
+        if (cleanHead.isBlank()) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ErrorCode.INVALID_PAYLOAD,
+                errorMessage = "Local device identity is required to create a network."
+            )
+        }
+        val cleanNetId = normalizeNetId(explicitNetworkId) ?: AndroidPeerHostManager.generateCanonicalNetworkId()
+        val cleanName = name.trim().ifBlank { "My SNOW Network" }
+        val cleanSnow = headSnowId.trim().uppercase(Locale.ROOT)
+        val cleanHeadName = headDeviceName.trim().ifBlank { cleanHead }
+        val now = clockMillis()
+        val meta = linkedMapOf(
+            cleanHead to MemberRecord(
+                deviceId = cleanHead,
+                snowId = cleanSnow,
+                deviceName = cleanHeadName,
+                deviceType = headDeviceType.trim().ifBlank { "android" },
+                joinedAtMs = now
+            )
+        )
+        val net = AuthoritativeNetwork(
+            networkId = cleanNetId,
+            ownerDeviceId = cleanHead,
+            memberDeviceIds = linkedSetOf(cleanHead),
+            createdAtMs = now,
+            networkName = cleanName,
+            headDeviceId = cleanHead,
+            headSnowId = cleanSnow,
+            headDeviceName = cleanHeadName,
+            joinPolicy = JOIN_POLICY_HEAD_ONLY,
+            memberMeta = meta
+        )
+        networks[cleanNetId] = net
+        return NetworkMutationResult(success = true, network = net, networkId = cleanNetId)
+    }
+
+    @Synchronized
+    fun transferHead(
+        networkId: String,
+        actingDeviceId: String,
+        targetDeviceId: String,
+        targetSnowId: String = "",
+        targetDeviceName: String = "",
+        principal: String = "OWNER_MANUAL"
+    ): NetworkMutationResult {
+        if (isAiMcpPrincipal(principal)) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_FORBIDDEN_FOR_AI_MCP,
+                errorMessage = "$ERR_FORBIDDEN_FOR_AI_MCP: AI_MCP is forbidden from transferring Network Head role."
+            )
+        }
+        val cleanNet = normalizeNetId(networkId)
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Invalid network ID.")
+        val net = networks[cleanNet]
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Network '$cleanNet' not found.")
+        val cleanActor = actingDeviceId.trim()
+        if (cleanActor.isBlank() || cleanActor != net.effectiveHeadId()) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_HEAD_AUTHORITY_REQUIRED,
+                errorMessage = "$ERR_HEAD_AUTHORITY_REQUIRED: Only the Network Head can transfer the Head role."
+            )
+        }
+        val cleanTarget = targetDeviceId.trim()
+        if (cleanTarget.isBlank() || cleanTarget !in net.memberDeviceIds) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_TARGET_NOT_MEMBER,
+                errorMessage = "Target device '$cleanTarget' is not an active member of network '$cleanNet'."
+            )
+        }
+        val existingMeta = net.memberMeta[cleanTarget]
+        val resolvedSnow = targetSnowId.trim().uppercase(Locale.ROOT).ifBlank { existingMeta?.snowId.orEmpty() }
+        val resolvedName = targetDeviceName.trim().ifBlank { existingMeta?.deviceName ?: cleanTarget }
+        net.headDeviceId = cleanTarget
+        net.ownerDeviceId = cleanTarget
+        net.headSnowId = resolvedSnow
+        net.headDeviceName = resolvedName
+        net.memberMeta[cleanTarget] = (existingMeta ?: MemberRecord(deviceId = cleanTarget, joinedAtMs = clockMillis())).copy(
+            snowId = resolvedSnow,
+            deviceName = resolvedName
+        )
+        return NetworkMutationResult(
+            success = true,
+            network = net,
+            networkId = cleanNet,
+            promotedHeadDeviceId = cleanTarget
+        )
+    }
+
+    @Synchronized
+    fun admitMember(
+        networkId: String,
+        memberDeviceId: String,
+        memberSnowId: String = "",
+        memberName: String = memberDeviceId,
+        memberType: String = "android"
+    ): NetworkMutationResult {
+        val cleanNet = normalizeNetId(networkId)
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Invalid network ID.")
+        val net = networks[cleanNet]
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Network '$cleanNet' not found.")
+        val cleanMember = memberDeviceId.trim()
+        if (cleanMember.isBlank()) {
+            return NetworkMutationResult(success = false, errorCode = ErrorCode.INVALID_PAYLOAD, errorMessage = "Missing member device ID.")
+        }
+        val now = clockMillis()
+        val existingMeta = net.memberMeta[cleanMember]
+        val resolvedSnow = memberSnowId.trim().uppercase(Locale.ROOT).ifBlank { existingMeta?.snowId.orEmpty() }
+        val resolvedName = memberName.trim().ifBlank { existingMeta?.deviceName ?: cleanMember }
+        val resolvedType = memberType.trim().lowercase(Locale.ROOT).ifBlank { existingMeta?.deviceType ?: "android" }
+        net.memberDeviceIds.add(cleanMember)
+        net.memberMeta[cleanMember] = MemberRecord(
+            deviceId = cleanMember,
+            snowId = resolvedSnow,
+            deviceName = resolvedName,
+            deviceType = resolvedType,
+            joinedAtMs = existingMeta?.joinedAtMs ?: now
+        )
+        return NetworkMutationResult(success = true, network = net, networkId = cleanNet)
+    }
+
+    @Synchronized
+    fun removeOrLeaveMember(
+        networkId: String,
+        actingDeviceId: String,
+        targetDeviceId: String = actingDeviceId,
+        principal: String = "OWNER_MANUAL"
+    ): NetworkMutationResult {
+        if (isAiMcpPrincipal(principal)) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_FORBIDDEN_FOR_AI_MCP,
+                errorMessage = "$ERR_FORBIDDEN_FOR_AI_MCP: AI_MCP is forbidden from removing or leaving networks."
+            )
+        }
+        val cleanNet = normalizeNetId(networkId)
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Invalid network ID.")
+        val net = networks[cleanNet]
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Network '$cleanNet' not found.")
+        val cleanActor = actingDeviceId.trim()
+        val cleanTarget = targetDeviceId.trim().ifBlank { cleanActor }
+        val isSelfLeave = cleanActor.isNotBlank() && cleanActor == cleanTarget
+        if (!isSelfLeave && cleanActor != net.effectiveHeadId()) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_HEAD_AUTHORITY_REQUIRED,
+                errorMessage = "$ERR_HEAD_AUTHORITY_REQUIRED: Only the Network Head can remove members."
+            )
+        }
+        if (cleanTarget.isBlank() || cleanTarget !in net.memberDeviceIds) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_TARGET_NOT_MEMBER,
+                errorMessage = "Device '$cleanTarget' is not a member of '$cleanNet'."
+            )
+        }
+        val wasHead = cleanTarget == net.effectiveHeadId()
+        net.memberDeviceIds.remove(cleanTarget)
+        net.memberMeta.remove(cleanTarget)
+        if (net.memberDeviceIds.isEmpty()) {
+            networks.remove(cleanNet)
+            return NetworkMutationResult(
+                success = true,
+                network = null,
+                networkId = cleanNet,
+                dissolved = true,
+                removedLocal = (cleanTarget == localDeviceId),
+                removedDeviceId = cleanTarget
+            )
+        }
+        var promotedId: String? = null
+        if (wasHead) {
+            val nextHead = net.memberDeviceIds.minByOrNull { devId ->
+                net.memberMeta[devId]?.joinedAtMs ?: Long.MAX_VALUE
+            } ?: net.memberDeviceIds.first()
+            val meta = net.memberMeta[nextHead]
+            net.headDeviceId = nextHead
+            net.ownerDeviceId = nextHead
+            net.headSnowId = meta?.snowId.orEmpty()
+            net.headDeviceName = meta?.deviceName ?: nextHead
+            promotedId = nextHead
+        }
+        return NetworkMutationResult(
+            success = true,
+            network = net,
+            networkId = cleanNet,
+            dissolved = false,
+            removedLocal = (cleanTarget == localDeviceId),
+            removedDeviceId = cleanTarget,
+            promotedHeadDeviceId = promotedId
+        )
+    }
+
+    @Synchronized
+    fun applyRosterSync(
+        senderDeviceId: String?,
+        rosterMap: Map<*, *>,
+        principal: String = "OWNER_MANUAL"
+    ): NetworkMutationResult {
+        if (isAiMcpPrincipal(principal)) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_FORBIDDEN_FOR_AI_MCP,
+                errorMessage = "$ERR_FORBIDDEN_FOR_AI_MCP: AI_MCP is forbidden from syncing network rosters."
+            )
+        }
+        val rawRoster = (rosterMap["roster"] as? Map<*, *>) ?: rosterMap
+        val cleanNet = normalizeNetId(rawRoster["network_id"] as? String)
+            ?: return NetworkMutationResult(success = false, errorCode = ERR_NETWORK_NOT_FOUND, errorMessage = "Invalid network_id in roster sync.")
+        val existing = networks[cleanNet]
+        val cleanSender = senderDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        if (existing != null && cleanSender != null && existing.effectiveHeadId().isNotBlank() &&
+            !cleanSender.equals(existing.effectiveHeadId(), ignoreCase = true)
+        ) {
+            return NetworkMutationResult(
+                success = false,
+                errorCode = ERR_HEAD_AUTHORITY_REQUIRED,
+                errorMessage = "$ERR_HEAD_AUTHORITY_REQUIRED: Only the authoritative Network Head can broadcast roster updates."
+            )
+        }
+        val dissolved = (rawRoster["dissolved"] as? Boolean) == true
+        val rawMembers = rawRoster["members"] as? List<*>
+        val parsedMembers = linkedSetOf<String>()
+        val parsedMeta = linkedMapOf<String, MemberRecord>()
+        val now = clockMillis()
+        if (rawMembers != null) {
+            rawMembers.forEachIndexed { idx, entry ->
+                when (entry) {
+                    is Map<*, *> -> {
+                        val did = (entry["device_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEachIndexed
+                        parsedMembers.add(did)
+                        parsedMeta[did] = MemberRecord(
+                            deviceId = did,
+                            snowId = (entry["snow_id"] as? String)?.trim()?.uppercase(Locale.ROOT).orEmpty(),
+                            deviceName = (entry["device_name"] as? String)?.trim()?.ifBlank { did } ?: did,
+                            deviceType = (entry["device_type"] as? String)?.trim()?.lowercase(Locale.ROOT)?.ifBlank { "android" } ?: "android",
+                            joinedAtMs = (entry["joined_at_ms"] as? Number)?.toLong() ?: (now + idx)
+                        )
+                    }
+                    else -> {
+                        val did = entry?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEachIndexed
+                        parsedMembers.add(did)
+                        parsedMeta[did] = MemberRecord(deviceId = did, joinedAtMs = now + idx)
+                    }
+                }
+            }
+        }
+        val rawIds = rawRoster["member_ids"] as? List<*>
+        rawIds?.forEachIndexed { idx, item ->
+            val did = item?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEachIndexed
+            parsedMembers.add(did)
+            if (!parsedMeta.containsKey(did)) {
+                parsedMeta[did] = MemberRecord(deviceId = did, joinedAtMs = now + idx)
+            }
+        }
+        val localRemoved = localDeviceId.isNotBlank() && parsedMembers.isNotEmpty() && localDeviceId !in parsedMembers
+        if (dissolved || parsedMembers.isEmpty() || localRemoved) {
+            networks.remove(cleanNet)
+            return NetworkMutationResult(
+                success = true,
+                network = null,
+                networkId = cleanNet,
+                dissolved = dissolved || parsedMembers.isEmpty(),
+                removedLocal = localRemoved
+            )
+        }
+        val newHeadId = ((rawRoster["head_device_id"] as? String) ?: (rawRoster["owner_device_id"] as? String))
+            ?.trim()?.takeIf { it.isNotBlank() } ?: parsedMembers.first()
+        if (newHeadId !in parsedMembers) {
+            parsedMembers.add(newHeadId)
+        }
+        val headMeta = parsedMeta[newHeadId]
+        val newHeadSnow = (rawRoster["head_snow_id"] as? String)?.trim()?.uppercase(Locale.ROOT)
+            ?.takeIf { it.isNotBlank() } ?: headMeta?.snowId.orEmpty()
+        val newHeadName = (rawRoster["head_device_name"] as? String)?.trim()
+            ?.takeIf { it.isNotBlank() } ?: headMeta?.deviceName ?: newHeadId
+        val netName = (rawRoster["network_name"] as? String)?.trim()?.ifBlank { "SNOW Network" }
+            ?: existing?.networkName ?: "SNOW Network"
+        val joinPol = (rawRoster["join_policy"] as? String)?.trim()?.lowercase(Locale.ROOT)
+            ?.ifBlank { JOIN_POLICY_HEAD_ONLY } ?: JOIN_POLICY_HEAD_ONLY
+
+        val updated = AuthoritativeNetwork(
+            networkId = cleanNet,
+            ownerDeviceId = newHeadId,
+            memberDeviceIds = parsedMembers,
+            createdAtMs = existing?.createdAtMs ?: now,
+            networkName = netName,
+            headDeviceId = newHeadId,
+            headSnowId = newHeadSnow,
+            headDeviceName = newHeadName,
+            joinPolicy = joinPol,
+            memberMeta = parsedMeta
+        )
+        networks[cleanNet] = updated
+        return NetworkMutationResult(success = true, network = updated, networkId = cleanNet)
     }
 
     @Synchronized
     fun removeMemberFromNetwork(networkId: String, memberDeviceId: String) {
         val cleanNet = normalizeNetId(networkId) ?: return
         val net = networks[cleanNet] ?: return
-        net.memberDeviceIds.remove(memberDeviceId.trim())
+        val cleanMem = memberDeviceId.trim()
+        net.memberDeviceIds.remove(cleanMem)
+        net.memberMeta.remove(cleanMem)
     }
 
     @Synchronized

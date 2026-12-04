@@ -195,7 +195,9 @@ class SnowPeerClient:
                         pair_payload["network_id"] = str(network_id).strip().upper()
                 else:
                     pair_payload["pin"] = pin.strip()
-                if client_network_id:
+                effective_mode = str(pairing_mode or "pair_only").strip().lower() or "pair_only"
+                pair_payload["pairing_mode"] = effective_mode
+                if client_network_id and effective_mode != "pair_only":
                     pair_payload["client_network_id"] = str(client_network_id).strip().upper()
                 if network_decision:
                     pair_payload["network_decision"] = str(network_decision).strip().lower()
@@ -205,8 +207,6 @@ class SnowPeerClient:
                     pair_payload["client_merge_approved"] = True
                 if surviving_network_id:
                     pair_payload["surviving_network_id"] = str(surviving_network_id).strip().upper()
-                if pairing_mode:
-                    pair_payload["pairing_mode"] = str(pairing_mode).strip().lower()
 
                 pair_req = SnowMessage.create_request(
                     action="pair_request",
@@ -423,6 +423,7 @@ class SnowPeerClient:
         timeout: float = 10.0,
         allow_usb_loopback: bool = False,
         use_tls: bool = True,
+        pairing_mode: Optional[str] = None,
     ) -> tuple[Optional["SnowPeerClient"], PeerConnectionResult]:
         """Validate QR v1/v2 payload and connect sequentially across ranked candidate IPs."""
         from snow.security.pairing import validate_qr_pairing_payload
@@ -458,6 +459,7 @@ class SnowPeerClient:
                 network_id=net_id,
                 client_network_id=client_network_id,
                 timeout=timeout,
+                pairing_mode=pairing_mode,
             )
             if res.success:
                 return client, res

@@ -2398,6 +2398,388 @@
                 showNotificationToast(errMsg, "warning");
             }
         });
+
+        initNetworkAndBridgeControls();
+    }
+
+    let selectedNetworkId = "";
+    let activeJoinCodeExpiresAt = 0;
+    let activeJoinCodeTimer = null;
+    let activeJoinQrJson = "";
+    let activeFedBridgeExpiresAt = 0;
+    let activeFedBridgeTimer = null;
+
+    function formatCountdownMmSs(secTotal) {
+        const s = Math.max(0, Math.floor(secTotal));
+        const mm = String(Math.floor(s / 60)).padStart(2, "0");
+        const ss = String(s % 60).padStart(2, "0");
+        return `${mm}:${ss}`;
+    }
+
+    function updateJoinCodeCountdown() {
+        const el = document.getElementById("network-join-countdown");
+        const box = document.getElementById("network-join-code-box");
+        if (!el || !activeJoinCodeExpiresAt) return;
+        const rem = Math.max(0, Math.ceil(activeJoinCodeExpiresAt - Date.now() / 1000));
+        el.textContent = rem > 0 ? formatCountdownMmSs(rem) : "Expired";
+        if (rem <= 0 && activeJoinCodeTimer) {
+            clearInterval(activeJoinCodeTimer);
+            activeJoinCodeTimer = null;
+            if (box) box.classList.add("d-none");
+        }
+    }
+
+    function updateFedBridgeCountdown() {
+        const el = document.getElementById("fed-bridge-countdown");
+        const box = document.getElementById("fed-bridge-code-box");
+        const refBtn = document.getElementById("btn-fed-bridge-refresh");
+        if (!el || !activeFedBridgeExpiresAt) return;
+        const rem = Math.max(0, Math.ceil(activeFedBridgeExpiresAt - Date.now() / 1000));
+        el.textContent = rem > 0 ? formatCountdownMmSs(rem) : "Expired";
+        if (rem <= 0 && activeFedBridgeTimer) {
+            clearInterval(activeFedBridgeTimer);
+            activeFedBridgeTimer = null;
+            if (box) box.classList.add("d-none");
+            if (refBtn) refBtn.classList.add("d-none");
+        }
+    }
+
+    function getSelectedActiveNetwork() {
+        const nets = Array.isArray(window.__snowActiveNetworks) ? window.__snowActiveNetworks : [];
+        if (nets.length === 0) return null;
+        return nets.find(n => n.network_id === selectedNetworkId) || nets[0];
+    }
+
+    function renderMyNetworkAndBridges() {
+        const nets = Array.isArray(window.__snowActiveNetworks) ? window.__snowActiveNetworks : [];
+        const joinReqs = Array.isArray(window.__snowJoinRequests) ? window.__snowJoinRequests : [];
+        const localDev = String(window.__snowLocalDeviceId || localHostDeviceId || "").trim();
+
+        const standalonePanel = document.getElementById("my-network-standalone-panel");
+        const activePanel = document.getElementById("my-network-active-panel");
+        const idBadge = document.getElementById("my-network-id-badge");
+        const roleBadge = document.getElementById("my-network-role-badge");
+        const selEl = document.getElementById("my-network-select");
+        const headLabelEl = document.getElementById("my-network-head-label");
+        const membersListEl = document.getElementById("my-network-members-list");
+        const headControlsEl = document.getElementById("my-network-head-controls");
+        const reqBox = document.getElementById("network-join-requests-box");
+        const reqList = document.getElementById("network-join-requests-list");
+
+        const bridgeCreateSec = document.getElementById("fed-bridge-create-section");
+        const bridgeNonHeadNote = document.getElementById("fed-bridge-nonhead-note");
+
+        if (nets.length === 0) {
+            standalonePanel?.classList.remove("d-none");
+            activePanel?.classList.add("d-none");
+            idBadge?.classList.add("d-none");
+            if (roleBadge) {
+                roleBadge.textContent = "Standalone";
+                roleBadge.className = "chip chip-sm chip-neutral";
+            }
+            bridgeCreateSec?.classList.remove("d-none");
+            bridgeNonHeadNote?.classList.add("d-none");
+            return;
+        }
+
+        standalonePanel?.classList.add("d-none");
+        activePanel?.classList.remove("d-none");
+        const curNet = getSelectedActiveNetwork();
+        if (!curNet) return;
+        selectedNetworkId = String(curNet.network_id || "");
+
+        if (selEl) {
+            const existingVals = Array.from(selEl.options).map(o => o.value).join(",");
+            const nextVals = nets.map(n => n.network_id).join(",");
+            if (existingVals !== nextVals) {
+                selEl.innerHTML = "";
+                nets.forEach(n => {
+                    const opt = document.createElement("option");
+                    opt.value = String(n.network_id || "");
+                    opt.textContent = `${n.network_name || n.network_id} (${n.network_id})`;
+                    selEl.appendChild(opt);
+                });
+            }
+            selEl.value = selectedNetworkId;
+        }
+
+        const headDevId = String(curNet.head_device_id || curNet.owner_device_id || "").trim();
+        const isLocalHead = Boolean(localDev && headDevId && localDev === headDevId) || Boolean(curNet.is_head);
+        if (idBadge) {
+            idBadge.textContent = selectedNetworkId;
+            idBadge.className = "chip chip-sm chip-cyan mono";
+            idBadge.classList.remove("d-none");
+        }
+        if (roleBadge) {
+            roleBadge.textContent = isLocalHead ? "Network Head" : "Member";
+            roleBadge.className = `chip chip-sm ${isLocalHead ? "chip-emerald" : "chip-cyan"}`;
+        }
+        if (headLabelEl) {
+            const hName = curNet.head_device_name || headDevId || "--";
+            const hSnow = curNet.head_snow_id ? ` (${curNet.head_snow_id})` : "";
+            headLabelEl.textContent = `Head: ${hName}${hSnow}`;
+        }
+
+        if (headControlsEl) {
+            headControlsEl.classList.toggle("d-none", !isLocalHead);
+        }
+        if (bridgeCreateSec && bridgeNonHeadNote) {
+            bridgeCreateSec.classList.toggle("d-none", !isLocalHead);
+            bridgeNonHeadNote.classList.toggle("d-none", isLocalHead);
+        }
+
+        if (membersListEl) {
+            membersListEl.innerHTML = "";
+            const members = Array.isArray(curNet.members) ? curNet.members : [];
+            members.forEach(m => {
+                const mDev = String(m.device_id || "").trim();
+                const mName = String(m.device_name || mDev || "Device");
+                const mSnow = String(m.snow_id || "").trim();
+                const isMemberHead = Boolean(m.is_head || (headDevId && mDev === headDevId));
+                const row = document.createElement("div");
+                row.className = "flex items-center justify-between gap-2 p-2 text-xs";
+                row.style.background = "var(--snow-bg-elevated)";
+                row.style.border = "1px solid var(--snow-border)";
+                row.style.borderRadius = "var(--snow-radius-sm)";
+                row.innerHTML = `
+                    <div class="flex flex-col min-w-0 flex-1">
+                        <div class="flex items-center gap-2">
+                            <strong class="truncate text-primary">${escapeHtml(mName)}</strong>
+                            ${isMemberHead ? '<span class="chip chip-sm chip-emerald">Network Head</span>' : ""}
+                        </div>
+                        <span class="mono text-muted truncate">${escapeHtml(mSnow || mDev)}</span>
+                    </div>
+                    <div class="flex items-center gap-1">
+                        ${(isLocalHead && !isMemberHead) ? '<button class="btn btn-xs btn-tonal btn-transfer-head" type="button">Make Head</button><button class="btn btn-xs btn-danger btn-remove-member" type="button">Remove</button>' : ""}
+                    </div>
+                `;
+                row.querySelector(".btn-transfer-head")?.addEventListener("click", async () => {
+                    const tr = await apiRequest("/api/networks/transfer-head", "POST", {
+                        network_id: selectedNetworkId,
+                        new_head_device_id: mDev,
+                    });
+                    if (tr && tr.success) {
+                        showNotificationToast(`Transferred Network Head to ${mName}.`, "success");
+                        refreshAllData();
+                    } else {
+                        showNotificationToast(tr?.error || "Transfer Head failed", "error");
+                    }
+                });
+                row.querySelector(".btn-remove-member")?.addEventListener("click", async () => {
+                    const rr = await apiRequest("/api/networks/remove-member", "POST", {
+                        network_id: selectedNetworkId,
+                        target_device_id: mDev,
+                    });
+                    if (rr && rr.success) {
+                        showNotificationToast(`Removed ${mName} from network.`, "info");
+                        refreshAllData();
+                    } else {
+                        showNotificationToast(rr?.error || "Remove member failed", "error");
+                    }
+                });
+                membersListEl.appendChild(row);
+            });
+        }
+
+        const netReqs = joinReqs.filter(r => String(r.network_id || "") === selectedNetworkId);
+        if (reqBox && reqList) {
+            if (!isLocalHead || netReqs.length === 0) {
+                reqBox.classList.add("d-none");
+                reqList.innerHTML = "";
+            } else {
+                reqBox.classList.remove("d-none");
+                reqList.innerHTML = "";
+                netReqs.forEach(jr => {
+                    const item = document.createElement("div");
+                    item.className = "flex items-center justify-between gap-2 p-2 text-xs";
+                    item.style.background = "var(--snow-bg-elevated)";
+                    item.style.border = "1px solid var(--snow-border)";
+                    item.style.borderRadius = "var(--snow-radius-sm)";
+                    item.innerHTML = `
+                        <div class="flex flex-col min-w-0 flex-1">
+                            <strong class="truncate text-primary">${escapeHtml(jr.candidate_device_name || jr.candidate_device_id)}</strong>
+                            <span class="mono text-muted truncate">${escapeHtml(jr.candidate_snow_id || jr.candidate_device_id)}</span>
+                        </div>
+                        <div class="flex gap-1">
+                            <button class="btn btn-xs btn-primary btn-jr-approve" type="button">Approve</button>
+                            <button class="btn btn-xs btn-danger btn-jr-deny" type="button">Deny</button>
+                        </div>
+                    `;
+                    item.querySelector(".btn-jr-approve")?.addEventListener("click", async () => {
+                        const r = await apiRequest("/api/networks/join-approve", "POST", { request_id: jr.request_id });
+                        showNotificationToast(r?.success ? "Approved join request." : (r?.error || "Approve failed"), r?.success ? "success" : "error");
+                        refreshAllData();
+                    });
+                    item.querySelector(".btn-jr-deny")?.addEventListener("click", async () => {
+                        const r = await apiRequest("/api/networks/join-deny", "POST", { request_id: jr.request_id });
+                        showNotificationToast(r?.success ? "Denied join request." : (r?.error || "Deny failed"), r?.success ? "info" : "error");
+                        refreshAllData();
+                    });
+                    reqList.appendChild(item);
+                });
+            }
+        }
+    }
+
+    function initNetworkAndBridgeControls() {
+        document.getElementById("my-network-select")?.addEventListener("change", (e) => {
+            selectedNetworkId = String(e.target.value || "").trim().toUpperCase();
+            renderMyNetworkAndBridges();
+        });
+
+        document.getElementById("btn-my-network-create")?.addEventListener("click", async () => {
+            const nameInp = document.getElementById("my-network-create-name");
+            const networkName = (nameInp?.value || "").trim() || "My SNOW Network";
+            const res = await apiRequest("/api/networks/create", "POST", { network_name: networkName });
+            if (res && res.success) {
+                if (nameInp) nameInp.value = "";
+                if (res.network?.network_id) selectedNetworkId = res.network.network_id;
+                showNotificationToast(`Created network ${selectedNetworkId} as Head.`, "success");
+                refreshAllData();
+            } else {
+                showNotificationToast(res?.error || "Failed creating network", "error");
+            }
+        });
+
+        document.getElementById("btn-my-network-leave")?.addEventListener("click", async () => {
+            if (!selectedNetworkId) return;
+            const res = await apiRequest("/api/networks/leave", "POST", { network_id: selectedNetworkId });
+            if (res && res.success) {
+                showNotificationToast("Left network cleanly.", "info");
+                selectedNetworkId = "";
+                refreshAllData();
+            } else {
+                showNotificationToast(res?.error || "Failed leaving network", "error");
+            }
+        });
+
+        document.getElementById("btn-network-join-code")?.addEventListener("click", async () => {
+            if (!selectedNetworkId) return;
+            const res = await apiRequest("/api/networks/join-code", "POST", { network_id: selectedNetworkId });
+            if (res && res.success) {
+                const box = document.getElementById("network-join-code-box");
+                const pinEl = document.getElementById("network-join-pin-value");
+                const prevEl = document.getElementById("network-join-qr-preview");
+                if (pinEl) pinEl.textContent = res.pin || "--";
+                activeJoinQrJson = res.qr_payload ? JSON.stringify(res.qr_payload) : "";
+                if (prevEl) prevEl.textContent = activeJoinQrJson || "QR ready";
+                box?.classList.remove("d-none");
+                activeJoinCodeExpiresAt = (Date.now() / 1000) + Number(res.expires_in || 120);
+                if (activeJoinCodeTimer) clearInterval(activeJoinCodeTimer);
+                updateJoinCodeCountdown();
+                activeJoinCodeTimer = setInterval(updateJoinCodeCountdown, 1000);
+                showNotificationToast("Generated 120s Join PIN & QR.", "success");
+            } else {
+                showNotificationToast(res?.error || "Failed generating join code", "error");
+            }
+        });
+
+        document.getElementById("btn-copy-network-join-qr")?.addEventListener("click", () => {
+            if (!activeJoinQrJson) return;
+            navigator.clipboard?.writeText(activeJoinQrJson).catch(() => {});
+            showNotificationToast("Copied Join Network QR JSON.", "success");
+        });
+
+        document.getElementById("btn-join-network-submit")?.addEventListener("click", async () => {
+            const netInp = document.getElementById("join-net-id-input");
+            const pinInp = document.getElementById("join-net-pin-input");
+            const qrInp = document.getElementById("join-net-qr-input");
+            const stEl = document.getElementById("join-network-status");
+            const payload = {
+                network_id: (netInp?.value || "").trim().toUpperCase(),
+                pin: (pinInp?.value || "").trim(),
+                qr_json: (qrInp?.value || "").trim() || null,
+            };
+            const res = await apiRequest("/api/networks/join", "POST", payload);
+            if (stEl) {
+                stEl.classList.remove("d-none");
+                if (res && res.success) {
+                    stEl.className = "text-xs text-emerald";
+                    stEl.textContent = res.status === "PENDING_HEAD_APPROVAL"
+                        ? "Join request sent — waiting for Network Head approval."
+                        : `Joined network ${res.network_id || payload.network_id}.`;
+                } else {
+                    stEl.className = "text-xs text-rose";
+                    stEl.textContent = res?.error || "Failed joining network.";
+                }
+            }
+            if (res && res.success) {
+                if (netInp) netInp.value = "";
+                if (pinInp) pinInp.value = "";
+                if (qrInp) qrInp.value = "";
+                showNotificationToast(res.status === "PENDING_HEAD_APPROVAL" ? "Waiting on Head approval." : "Joined network.", "success");
+                refreshAllData();
+            } else {
+                showNotificationToast(res?.error || "Failed joining network", "error");
+            }
+        });
+
+        async function mintOrRefreshBridgeCode(refresh) {
+            const tierSel = document.getElementById("fed-bridge-tier-select");
+            const tier = tierSel?.value || "files_and_clipboard";
+            const endpoint = refresh ? "/api/federation/bridge/refresh" : "/api/federation/bridge/create";
+            const res = await apiRequest(endpoint, "POST", {
+                network_id: selectedNetworkId,
+                permission_tier: tier,
+                ttl_seconds: 600,
+                max_uses: 10,
+            });
+            if (res && res.success) {
+                const box = document.getElementById("fed-bridge-code-box");
+                const codeEl = document.getElementById("fed-bridge-code-display");
+                const usesEl = document.getElementById("fed-bridge-uses-display");
+                const refBtn = document.getElementById("btn-fed-bridge-refresh");
+                if (codeEl) codeEl.textContent = res.code || "--";
+                if (usesEl) usesEl.textContent = `${res.uses_count ?? 0} / ${res.max_uses ?? 10} uses`;
+                box?.classList.remove("d-none");
+                refBtn?.classList.remove("d-none");
+                activeFedBridgeExpiresAt = (Date.now() / 1000) + Number(res.ttl_seconds || 600);
+                if (activeFedBridgeTimer) clearInterval(activeFedBridgeTimer);
+                updateFedBridgeCountdown();
+                activeFedBridgeTimer = setInterval(updateFedBridgeCountdown, 1000);
+                showNotificationToast(refresh ? "Refreshed 10-min Federation Bridge code." : "Generated 10-min Federation Bridge code.", "success");
+            } else {
+                showNotificationToast(res?.error || "Bridge code error", "error");
+            }
+        }
+
+        document.getElementById("btn-fed-bridge-create")?.addEventListener("click", () => mintOrRefreshBridgeCode(false));
+        document.getElementById("btn-fed-bridge-refresh")?.addEventListener("click", () => mintOrRefreshBridgeCode(true));
+
+        document.getElementById("btn-fed-bridge-connect")?.addEventListener("click", async () => {
+            const netInp = document.getElementById("fed-connect-net-id");
+            const codeInp = document.getElementById("fed-connect-code");
+            const targetNet = (netInp?.value || "").trim().toUpperCase();
+            const code = (codeInp?.value || "").trim();
+            const res = await apiRequest("/api/federation/bridge/connect", "POST", {
+                target_network_id: targetNet,
+                code: code,
+            });
+            if (res && res.success) {
+                if (netInp) netInp.value = "";
+                if (codeInp) codeInp.value = "";
+                showNotificationToast(`Bridged to ${res.network_name || targetNet}.`, "success");
+                refreshAllData();
+            } else {
+                showNotificationToast(res?.error || "Failed connecting federation bridge", "error");
+            }
+        });
+
+        document.getElementById("btn-fed-kill-switch")?.addEventListener("click", async () => {
+            const res = await apiRequest("/api/federation/kill-switch", "POST", { reason: "Kill Switch clicked in Web Dashboard" });
+            if (res && res.success) {
+                document.getElementById("fed-bridge-code-box")?.classList.add("d-none");
+                document.getElementById("btn-fed-bridge-refresh")?.classList.add("d-none");
+                if (activeFedBridgeTimer) {
+                    clearInterval(activeFedBridgeTimer);
+                    activeFedBridgeTimer = null;
+                }
+                showNotificationToast("All federation bridges terminated.", "warning");
+                refreshAllData();
+            } else {
+                showNotificationToast(res?.error || "Kill switch failed", "error");
+            }
+        });
     }
 
     function openMergeDecisionModal(conflictData) {
@@ -3205,11 +3587,13 @@
         }
     }
 
-    async function loadFederationGrants() {
+    function renderFederationGrants() {
         const container = document.getElementById("federation-grants-container");
-        const res = await apiRequest("/api/federation/grants");
-        federationGrants = (res && Array.isArray(res.grants)) ? res.grants : [];
         if (!container) return;
+        if (container.contains(document.activeElement)) return;
+        const sig = JSON.stringify((federationGrants || []).map(g => [g.grant_id, g.status, g.permission_tier]));
+        if (window.__snowFedGrantsSig === sig && container.childElementCount > 0) return;
+        window.__snowFedGrantsSig = sig;
         container.innerHTML = "";
 
         if (federationGrants.length > 0) {
@@ -3222,10 +3606,11 @@
                 const label = g.network_name || g.peer_node_name || g.peer_node_id || g.grant_id;
                 const status = g.status || "ACTIVE";
                 const curTier = g.permission_tier || "files_and_clipboard";
+                const netSub = g.network_id ? `${g.network_id} • ` : "";
                 row.innerHTML = `
                     <div class="flex flex-col min-w-0 flex-1">
                         <strong class="truncate text-primary">${escapeHtml(label)}</strong>
-                        <span class="text-muted">${escapeHtml(g.direction || "INBOUND")} • ${escapeHtml(status)}</span>
+                        <span class="text-muted truncate">${escapeHtml(netSub + (g.direction || "INBOUND") + " • " + status)}</span>
                     </div>
                     ${status === "ACTIVE" ? `
                         <select class="form-input text-xs fed-tier-select" style="width: auto; padding: 3px 6px;" title="Grant Permission Tier">
@@ -3235,7 +3620,7 @@
                             <option value="clipboard_only" ${curTier === "clipboard_only" ? "selected" : ""}>Clipboard Only</option>
                             <option value="not_allowed" ${curTier === "not_allowed" ? "selected" : ""}>Not Allowed</option>
                         </select>
-                        <button class="btn btn-xs btn-danger btn-revoke-grant">Revoke</button>
+                        <button class="btn btn-xs btn-danger btn-revoke-grant" type="button">Revoke</button>
                     ` : `<span class="chip chip-sm chip-neutral">${escapeHtml(status)}</span>`}
                 `;
                 row.querySelector(".fed-tier-select")?.addEventListener("change", async (e) => {
@@ -3245,6 +3630,7 @@
                     });
                     if (tierRes && tierRes.success) {
                         showNotificationToast(`Updated federation tier to ${e.target.value}.`, "success");
+                        window.__snowFedGrantsSig = "";
                         refreshAllData();
                     } else {
                         showNotificationToast(tierRes?.error || "Failed updating federation tier", "error");
@@ -3253,6 +3639,7 @@
                 row.querySelector(".btn-revoke-grant")?.addEventListener("click", async () => {
                     await apiRequest("/api/federation/revoke", "POST", { grant_id: g.grant_id });
                     showNotificationToast("Federation grant revoked.", "info");
+                    window.__snowFedGrantsSig = "";
                     refreshAllData();
                 });
                 container.appendChild(row);
@@ -3260,6 +3647,13 @@
         } else {
             container.innerHTML = `<span class="text-xs text-muted">No active federation grants.</span>`;
         }
+    }
+
+    async function loadFederationGrants() {
+        const res = await apiRequest("/api/federation/grants");
+        federationGrants = (res && Array.isArray(res.grants)) ? res.grants : [];
+        window.__snowFedGrantsSig = "";
+        renderFederationGrants();
     }
 
     // =========================================================================
@@ -5642,8 +6036,13 @@
                 pendingNetworkMergeProposals = [];
             }
             window.__snowActiveNetworks = (netsRes && netsRes.success && Array.isArray(netsRes.networks)) ? netsRes.networks : [];
+            window.__snowJoinRequests = (netsRes && netsRes.success && Array.isArray(netsRes.join_requests)) ? netsRes.join_requests : [];
+            if (netsRes && netsRes.local_device_id) {
+                window.__snowLocalDeviceId = netsRes.local_device_id;
+            }
             window.__snowMembershipProposals = (memberPropsRes && memberPropsRes.success && Array.isArray(memberPropsRes.proposals)) ? memberPropsRes.proposals : [];
             renderNetworkIdentityAndMerges();
+            renderMyNetworkAndBridges();
 
             const statusOk = Boolean(statusRes && statusRes.success && (statusRes.daemon_online ?? true));
             if (statusRes && statusRes.success) {
@@ -5682,6 +6081,7 @@
 
             if (fedRes && Array.isArray(fedRes.grants)) {
                 federationGrants = fedRes.grants;
+                renderFederationGrants();
             }
 
             // 2. Registered & Connected Devices (preserve non-empty telemetry across transient misses)

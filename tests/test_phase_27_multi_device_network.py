@@ -51,10 +51,23 @@ from snow.security.db import DatabaseManager, SCHEMA_VERSION, VALID_CONNECTION_M
 from snow.security.identity import DeviceIdentity
 
 
-def _get_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _allocate_free_ports(count: int) -> list[int]:
+    """Allocate `count` distinct localhost ephemeral ports while holding sockets open."""
+    socks: list[socket.socket] = []
+    ports: list[int] = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            socks.append(s)
+        return ports
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 class TestGroupANetworkIdentityAndPersistence(unittest.TestCase):
@@ -69,8 +82,8 @@ class TestGroupANetworkIdentityAndPersistence(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_01_schema_v5_migration_and_tables(self) -> None:
-        """Verify database initializes or migrates to SCHEMA_VERSION >= 5 (now v8) with all mesh tables."""
-        self.assertIn(SCHEMA_VERSION, (5, 6, 7, 8, 9))
+        """Verify database initializes or migrates to SCHEMA_VERSION >= 5 (now v10) with all mesh tables."""
+        self.assertIn(SCHEMA_VERSION, (5, 6, 7, 8, 9, 10))
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
 
@@ -435,29 +448,6 @@ class TestGroupCPeerConnectionAndFederation(unittest.IsolatedAsyncioTestCase):
             db1 = DatabaseManager(Path(td1) / "db1.db")
             db2 = DatabaseManager(Path(td2) / "db2.db")
 
-            cfg1 = CoreConfig(
-                bind_host="127.0.0.1",
-                port=_get_free_port(),
-                transfer_port=_get_free_port(),
-                ipc_port=_get_free_port(),
-                ipc_secret_path=str(Path(td1) / "ipc.secret"),
-                tls_enabled=True,
-                tls_cert_path=str(Path(td1) / "server.crt"),
-                tls_key_path=str(Path(td1) / "server.key"),
-                discovery_enabled=False,
-            )
-            cfg2 = CoreConfig(
-                bind_host="127.0.0.1",
-                port=_get_free_port(),
-                transfer_port=_get_free_port(),
-                ipc_port=_get_free_port(),
-                ipc_secret_path=str(Path(td2) / "ipc.secret"),
-                tls_enabled=True,
-                tls_cert_path=str(Path(td2) / "server.crt"),
-                tls_key_path=str(Path(td2) / "server.key"),
-                discovery_enabled=False,
-            )
-
             id1 = DeviceIdentity(
                 device_id=str(uuid.uuid4()),
                 device_name="Lenovo Primary",
@@ -469,11 +459,50 @@ class TestGroupCPeerConnectionAndFederation(unittest.IsolatedAsyncioTestCase):
                 created_at="2026-11-21T00:00:00Z",
             )
 
-            srv1 = SnowCoreServer(cfg1, db_manager=db1, device_identity=id1)
-            srv2 = SnowCoreServer(cfg2, db_manager=db2, device_identity=id2)
-
-            await srv1.start()
-            await srv2.start()
+            cfg2 = None
+            srv1 = None
+            srv2 = None
+            for attempt in range(4):
+                p1, t1, i1, p2, t2, i2 = _allocate_free_ports(6)
+                cfg1 = CoreConfig(
+                    bind_host="127.0.0.1",
+                    port=p1,
+                    transfer_port=t1,
+                    ipc_port=i1,
+                    ipc_secret_path=str(Path(td1) / "ipc.secret"),
+                    tls_enabled=True,
+                    tls_cert_path=str(Path(td1) / "server.crt"),
+                    tls_key_path=str(Path(td1) / "server.key"),
+                    discovery_enabled=False,
+                )
+                cfg2 = CoreConfig(
+                    bind_host="127.0.0.1",
+                    port=p2,
+                    transfer_port=t2,
+                    ipc_port=i2,
+                    ipc_secret_path=str(Path(td2) / "ipc.secret"),
+                    tls_enabled=True,
+                    tls_cert_path=str(Path(td2) / "server.crt"),
+                    tls_key_path=str(Path(td2) / "server.key"),
+                    discovery_enabled=False,
+                )
+                srv1 = SnowCoreServer(cfg1, db_manager=db1, device_identity=id1)
+                srv2 = SnowCoreServer(cfg2, db_manager=db2, device_identity=id2)
+                try:
+                    await srv1.start()
+                    await srv2.start()
+                    break
+                except OSError:
+                    try:
+                        await srv2.stop()
+                    except Exception:
+                        pass
+                    try:
+                        await srv1.stop()
+                    except Exception:
+                        pass
+                    if attempt == 3:
+                        raise
             try:
                 # Core B generates an owner pairing PIN
                 pin = srv2.ws_server.pairing_manager.generate_pin(display_to_stderr=False, trust_tier="owner")

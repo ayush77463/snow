@@ -79,7 +79,7 @@ class TestPhase30FederationManager(unittest.TestCase):
         with self.db_manager._get_connection() as conn:
             cur = conn.execute("PRAGMA user_version;")
             ver = cur.fetchone()[0]
-            self.assertIn(ver, (6, 7, 8, 9), "Schema version must be 6, 7, 8, or 9")
+            self.assertIn(ver, (6, 7, 8, 9, 10), "Schema version must be 6..10")
 
             # Check tables
             tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()]

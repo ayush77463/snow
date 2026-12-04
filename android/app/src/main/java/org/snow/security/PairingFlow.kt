@@ -98,7 +98,10 @@ class PairingFlow(
         return if (clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) clean else null
     }
 
-    private fun appendLocalPeerMetadata(requestData: MutableMap<String, Any>) {
+    private fun appendLocalPeerMetadata(
+        requestData: MutableMap<String, Any>,
+        includeNetworkId: Boolean = true
+    ) {
         requestData["device_type"] = "android"
         requestData["transfer_port"] = localTransferPortProvider?.invoke()?.takeIf { it in 1..65535 } ?: 8769
         localSnowIdProvider?.invoke()?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { cleanSnowId ->
@@ -107,10 +110,12 @@ class PairingFlow(
         normalizeSha256Hex(localPeerHostFingerprintProvider?.invoke())?.let { cleanFp ->
             requestData["cert_fingerprint"] = cleanFp
         }
-        localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
-            it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
-        }?.let { cleanClientNet ->
-            requestData["client_network_id"] = cleanClientNet
+        if (includeNetworkId) {
+            localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
+                it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
+            }?.let { cleanClientNet ->
+                requestData["client_network_id"] = cleanClientNet
+            }
         }
     }
 
@@ -135,7 +140,7 @@ class PairingFlow(
         pin: String,
         client: SnowWebSocketClient,
         targetDeviceId: String? = null,
-        pairingMode: String = "join_network",
+        pairingMode: String = "pair_only",
         onStateChanged: ((PairingState) -> Unit)? = null
     ): Boolean {
         // Enforce 6-digit format validation
@@ -174,18 +179,17 @@ class PairingFlow(
         val manifestMap = DeviceNode.buildAndroidManifest(null).toMap()
         val host = client.currentTargetHost
         val isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
+        val cleanMode = pairingMode.trim().lowercase().ifBlank { "pair_only" }
         val requestData = mutableMapOf<String, Any>(
             "device_id" to identity.deviceId,
             "device_name" to identity.deviceName,
             "pin" to cleanedPin,
             "manifest" to manifestMap,
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
-            "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
+            "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
+            "pairing_mode" to cleanMode
         )
-        if (pairingMode != "join_network") {
-            requestData["pairing_mode"] = pairingMode
-        }
-        appendLocalPeerMetadata(requestData)
+        appendLocalPeerMetadata(requestData, includeNetworkId = (cleanMode != "pair_only"))
 
         client.sendRequest(
             action = "pair_request",
@@ -209,7 +213,7 @@ class PairingFlow(
         networkId: String? = null,
         client: SnowWebSocketClient,
         targetDeviceId: String? = null,
-        pairingMode: String = "join_network",
+        pairingMode: String = "pair_only",
         onStateChanged: ((PairingState) -> Unit)? = null
     ): Boolean {
         val cleanToken = handshakeToken.trim()
@@ -237,21 +241,20 @@ class PairingFlow(
         val manifestMap = DeviceNode.buildAndroidManifest(null).toMap()
         val host = client.currentTargetHost
         val isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
+        val cleanMode = pairingMode.trim().lowercase().ifBlank { "pair_only" }
         val requestData = mutableMapOf<String, Any>(
             "device_id" to identity.deviceId,
             "device_name" to identity.deviceName,
             "handshake_token" to cleanToken,
             "manifest" to manifestMap,
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
-            "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
+            "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
+            "pairing_mode" to cleanMode
         )
-        if (!networkId.isNullOrBlank() && pairingMode != "pair_only") {
+        if (!networkId.isNullOrBlank()) {
             requestData["network_id"] = networkId.trim().uppercase()
         }
-        if (pairingMode != "join_network") {
-            requestData["pairing_mode"] = pairingMode
-        }
-        appendLocalPeerMetadata(requestData)
+        appendLocalPeerMetadata(requestData, includeNetworkId = (cleanMode != "pair_only"))
 
         client.sendRequest(
             action = "pair_request",

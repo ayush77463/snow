@@ -1542,7 +1542,8 @@ class SnowWebSocketClient(
                                     "device_name" to (identity?.deviceName ?: "Android-Device"),
                                     "manifest" to manifestMap,
                                     "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
-                                    "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
+                                    "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
+                                    "pairing_mode" to "pair_only"
                                 )
                             ) { pairResp ->
                                 if (isCurrentGeneration(generation, socketRef)) {
@@ -1589,7 +1590,8 @@ class SnowWebSocketClient(
                         "device_name" to (identity?.deviceName ?: "Android-Device"),
                         "manifest" to manifestMap,
                         "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
-                        "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
+                        "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
+                        "pairing_mode" to "pair_only"
                     )
                 ) { response ->
                     if (isCurrentGeneration(generation, socketRef)) {

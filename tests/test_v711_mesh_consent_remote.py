@@ -284,6 +284,7 @@ class TestV711UnifiedPerMemberNetworkConsent(unittest.IsolatedAsyncioTestCase):
                     "device_name": "PhoneC",
                     "platform": "android",
                     "pin": pin,
+                    "pairing_mode": "join_network",
                 },
             )
             await ws_srv._handle_pairing_request(cli_c, pair_msg, "pair_verify", pair_msg.payload["data"])
@@ -410,7 +411,7 @@ class TestV711UnifiedPerMemberNetworkConsent(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(with_voted[0]["has_voted"])
             self.assertEqual(["d-1"], with_voted[0]["approvers"])
 
-            # 2) Real WSS server: pair_request without pairing_mode (Case 2b) -> CONSENT_PENDING (NEVER silent ADOPTED),
+            # 2) Real WSS server: explicit pairing_mode="join_network" (Case 2b) -> CONSENT_PENDING (NEVER silent ADOPTED),
             #    networks_list & network_proposals_list succeed without TypeError, and merge_network works over WSS.
             db2 = DatabaseManager(root / "wss_real.db")
             host_id = "aaaaaaaa-1111-4111-8111-111111111111"
@@ -444,7 +445,7 @@ class TestV711UnifiedPerMemberNetworkConsent(unittest.IsolatedAsyncioTestCase):
 
             try:
                 async with websockets.connect(f"wss://127.0.0.1:{port}", ssl=ssl_ctx) as sock:
-                    # pair_request WITHOUT pairing_mode on standalone host + client_network_id (Case 2b)
+                    # pair_request with explicit pairing_mode="join_network" on standalone host + client_network_id (Case 2b)
                     req_pair = SnowMessage.create_request(
                         action="pair_request",
                         data={
@@ -453,6 +454,7 @@ class TestV711UnifiedPerMemberNetworkConsent(unittest.IsolatedAsyncioTestCase):
                             "platform": "android",
                             "pin": pin,
                             "client_network_id": "SNW-NET-EEEE5555",
+                            "pairing_mode": "join_network",
                         },
                     )
                     await sock.send(req_pair.to_json())

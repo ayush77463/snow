@@ -588,7 +588,7 @@ class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             db = DatabaseManager(Path(tmp) / "wf.db")
-            self.assertEqual(SCHEMA_VERSION, 9)
+            self.assertEqual(SCHEMA_VERSION, 10)
             conn = sqlite3.connect(db.db_path)
             try:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}

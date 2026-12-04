@@ -1593,8 +1593,12 @@ class SnowMcpBridge:
         merge_tx_id: Optional[str] = None,
         client_merge_approved: bool = False,
         surviving_network_id: Optional[str] = None,
+        pairing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Federate with another SNOW Desktop Core peer on the LAN."""
+        """Pair or connect with another SNOW peer on the LAN (defaults to direct_peer)."""
+        effective_mode = str(pairing_mode or "pair_only").strip().lower() or "pair_only"
+        eff_net_id = None if effective_mode == "pair_only" else network_id
+        eff_cli_net = None if effective_mode == "pair_only" else client_network_id
         if await self.daemon_manager.is_ipc_ready(timeout=0.1):
             res = await self.call(
                 "mesh_connect_peer",
@@ -1604,12 +1608,13 @@ class SnowMcpBridge:
                     "pin": pin,
                     "expected_fingerprint": expected_fingerprint,
                     "handshake_token": handshake_token,
-                    "network_id": network_id,
-                    "client_network_id": client_network_id,
+                    "network_id": eff_net_id,
+                    "client_network_id": eff_cli_net,
                     "network_decision": network_decision,
                     "merge_tx_id": merge_tx_id,
                     "client_merge_approved": client_merge_approved,
                     "surviving_network_id": surviving_network_id,
+                    "pairing_mode": effective_mode,
                 },
                 timeout=15.0,
             )
@@ -1628,12 +1633,13 @@ class SnowMcpBridge:
             pin=pin,
             timeout=10.0,
             handshake_token=handshake_token,
-            network_id=network_id,
-            client_network_id=client_network_id,
+            network_id=eff_net_id,
+            client_network_id=eff_cli_net,
             network_decision=network_decision,
             merge_tx_id=merge_tx_id,
             client_merge_approved=client_merge_approved,
             surviving_network_id=surviving_network_id,
+            pairing_mode=effective_mode,
         )
         if res.success and res.remote_device_id:
             remote_id = res.remote_device_id
@@ -2790,3 +2796,65 @@ class SnowMcpBridge:
             params["target"] = str(device_id).strip()
             params["device_id"] = str(device_id).strip()
         return await self._execute_local_or_ipc("android_device_controls", params)
+
+    # =========================================================================
+    # Pass 2 (FIX 3 / FIX 4 / FIX 5): Owner-Only Network & Federation Controls
+    # =========================================================================
+
+    def _require_owner_channel_err(self, action_label: str) -> Optional[dict[str, Any]]:
+        if not getattr(self, "is_owner_channel", False):
+            return {
+                "success": False,
+                "status": "POLICY_DENIED",
+                "error": f"AI_MCP principal is strictly forbidden from '{action_label}'. OWNER_MANUAL authority required.",
+            }
+        return None
+
+    async def _call_owner_network_ipc(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        denied = self._require_owner_channel_err(op)
+        if denied is not None:
+            return denied
+        if await self.daemon_manager.is_ipc_ready(timeout=0.15):
+            res = await self.call(op, payload=payload, timeout=15.0)
+            if res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                return res
+        return {"success": False, "status": "CORE_OFFLINE", "error": "Core daemon IPC is offline."}
+
+    async def network_create(self, network_name: str = "My SNOW Network") -> dict[str, Any]:
+        return await self._call_owner_network_ipc("network_create", {"network_name": network_name})
+
+    async def network_transfer_head(self, network_id: str, new_head_device_id: str) -> dict[str, Any]:
+        return await self._call_owner_network_ipc(
+            "network_transfer_head",
+            {"network_id": network_id, "new_head_device_id": new_head_device_id},
+        )
+
+    async def network_leave(self, network_id: str) -> dict[str, Any]:
+        return await self._call_owner_network_ipc("network_leave", {"network_id": network_id})
+
+    async def network_remove_member(self, network_id: str, target_device_id: str) -> dict[str, Any]:
+        return await self._call_owner_network_ipc(
+            "network_remove_member",
+            {"network_id": network_id, "target_device_id": target_device_id},
+        )
+
+    async def network_join_code(self, network_id: str) -> dict[str, Any]:
+        return await self._call_owner_network_ipc("network_join_code", {"network_id": network_id})
+
+    async def network_join(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._call_owner_network_ipc("network_join", dict(kwargs))
+
+    async def network_join_decide(self, request_id: str, approve: bool) -> dict[str, Any]:
+        return await self._call_owner_network_ipc(
+            "network_join_decide",
+            {"request_id": request_id, "approve": bool(approve)},
+        )
+
+    async def federation_bridge_create(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._call_owner_network_ipc("federation_bridge_create", dict(kwargs))
+
+    async def federation_bridge_refresh(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._call_owner_network_ipc("federation_bridge_refresh", dict(kwargs))
+
+    async def federation_bridge_connect(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._call_owner_network_ipc("federation_bridge_connect", dict(kwargs))

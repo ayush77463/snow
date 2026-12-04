@@ -172,6 +172,7 @@ class TestM47AConnectivityAndSecurity(unittest.IsolatedAsyncioTestCase):
                     "device_type": "android",
                     "pin": pin,
                     "client_network_id": "SNW-NET-CC33DD44",
+                    "pairing_mode": "merge_network",
                     "network_decision": "merge",
                     "client_merge_approved": True,
                     "host_owner_approved": True,

@@ -142,6 +142,7 @@ class TestMilestone1Unit1QrPairingAndSeparation(unittest.IsolatedAsyncioTestCase
                 "device_id": client_uuid,
                 "device_name": "Realme P4",
                 "handshake_token": validated["handshake_token"],
+                "pairing_mode": "join_network",
             },
         )
         await self.core.ws_server._handle_request(fake_client, req_msg)

@@ -245,6 +245,7 @@ class TestM42WinToWinAndRenderHubRendezvous(AioHTTPTestCase):
                     local_identity=peer_ident,
                     allow_usb_loopback=True,
                     timeout=3.0,
+                    pairing_mode="join_network",
                 )
             self.assertIsNotNone(client)
             self.assertTrue(pair_res.success, msg=pair_res.error)
@@ -425,6 +426,7 @@ class TestM42WinToWinAndRenderHubRendezvous(AioHTTPTestCase):
                         "device_id": client_uuid,
                         "device_name": "Remote Phone",
                         "pin": qr_2["pin"],
+                        "pairing_mode": "join_network",
                     },
                 ),
             )

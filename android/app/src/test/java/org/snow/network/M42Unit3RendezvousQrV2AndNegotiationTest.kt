@@ -453,7 +453,7 @@ class M42Unit3RendezvousQrV2AndNegotiationTest {
 
             val pairLatch = CountDownLatch(1)
             val pairedRef = AtomicReference<PairingState>()
-            repo.pairDevice(pin) { p ->
+            repo.pairDevice(pin, pairingMode = "join_network") { p ->
                 if (p is PairingState.Paired || p is PairingState.Error || p is PairingState.WrongPin) {
                     pairedRef.set(p)
                     pairLatch.countDown()

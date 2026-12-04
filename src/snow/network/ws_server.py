@@ -171,6 +171,9 @@ class SnowWebSocketServer:
         self._oauth_approval_bridge: Any = None
         # Devices manually disconnected by owner (hold auto-reconnect until Reconnect or re-pair)
         self.manually_disconnected_devices: set[str] = set()
+        # Pass 2 (FIX 4): Scoped 120s network join tokens & PINs issued by Head
+        self._pending_join_tokens: dict[str, dict[str, Any]] = {}
+        self._pending_join_pins: dict[str, dict[str, Any]] = {}
         # Phase 30 / Stage 4A: Cross-Network Federation Manager
         from snow.network.federation import FederationManager
         _init_active_net = (
@@ -184,8 +187,10 @@ class SnowWebSocketServer:
             or (_init_active_net.get("network_id") if _init_active_net else None)
             or "",
             local_network_name=getattr(self.config, "network_name", "My SNOW Network"),
-            local_node_id=getattr(self.config, "device_id", "desktop-core"),
-            local_node_name=getattr(self.config, "device_name", "Desktop Host"),
+            local_node_id=getattr(self.device_identity, "device_id", None)
+            or getattr(self.config, "device_id", "desktop-core"),
+            local_node_name=getattr(self.device_identity, "device_name", None)
+            or getattr(self.config, "device_name", "Desktop Host"),
         )
 
     def _sync_capability_engine(self) -> None:
@@ -651,6 +656,18 @@ class SnowWebSocketServer:
             await self._handle_pairing_request(client, message, action, data)
         elif action == "unpair_request":
             await self._handle_unpair_request(client, message, data)
+        elif action in ("network_join_request", "federation_bridge_handshake"):
+            self._pairing_in_progress.add(client.connection_id)
+            timer = self._auth_timers.pop(client.connection_id, None)
+            if timer and not timer.done():
+                timer.cancel()
+            session = None
+            if self.config.auth_required:
+                session = self.session_manager.get_session_by_connection(client.connection_id)
+            if action == "network_join_request":
+                await self._handle_network_join_request(client, message, data, session)
+            else:
+                await self._handle_federation_bridge_handshake(client, message, data, session)
         elif action == "network_merge_decision":
             session = None
             if self.config.auth_required:
@@ -919,6 +936,18 @@ class SnowWebSocketServer:
                 await self._handle_network_membership_proposal(client, message, data, session)
             elif action in ("network_membership_vote", "network_proposal_vote"):
                 await self._handle_network_membership_vote(client, message, data, session)
+            elif action == "network_join_request":
+                await self._handle_network_join_request(client, message, data, session)
+            elif action == "network_join_decision":
+                await self._handle_network_join_decision(client, message, data, session)
+            elif action == "network_roster_sync":
+                await self._handle_network_roster_sync(client, message, data, session)
+            elif action == "network_head_transfer":
+                await self._handle_network_head_transfer(client, message, data, session)
+            elif action == "network_member_remove":
+                await self._handle_network_member_remove(client, message, data, session)
+            elif action == "federation_bridge_handshake":
+                await self._handle_federation_bridge_handshake(client, message, data, session)
             elif action == "transport_mode_sync":
                 await self._handle_transport_mode_sync(client, message, data, session)
             elif action in (
@@ -1053,68 +1082,7 @@ class SnowWebSocketServer:
             return 0
 
         payload_data = {"event": str(event_type or "UPDATED").upper(), "proposal": proposal}
-        push_msg = SnowMessage.create_request(action="network_proposal_event", data=payload_data)
-        push_json = push_msg.to_json()
-
-        tasks: list[Any] = []
-        sent_devs: set[str] = set()
-
-        async def _send_ws(ws_obj: Any, dev_id: str) -> bool:
-            try:
-                await ws_obj.send(push_json)
-                return True
-            except Exception as exc:
-                logger.debug("Failed sending network_proposal_event to [%s]: %s", dev_id, exc)
-                return False
-
-        conn_mgr = getattr(self, "connection_manager", None)
-        sess_mgr = getattr(self, "session_manager", None)
-        if conn_mgr is not None and sess_mgr is not None:
-            for conn_item in conn_mgr.all_connections():
-                cli = conn_mgr.get(conn_item) if isinstance(conn_item, str) else conn_item
-                if not cli or not getattr(cli, "websocket", None) or getattr(cli.websocket, "state", 1) != 1:
-                    continue
-                conn_id = getattr(cli, "connection_id", conn_item)
-                sess = sess_mgr.get_session_by_connection(conn_id)
-                if sess is None or not getattr(sess, "device_id", None):
-                    continue
-                if sess.device_id in targets:
-                    sent_devs.add(sess.device_id)
-                    tasks.append(_send_ws(cli.websocket, sess.device_id))
-
-        cs = getattr(self, "core_server", None)
-        if cs is not None:
-            for peer_id, pcli in list(getattr(cs, "peer_clients", {}).items()):
-                if peer_id in targets and peer_id not in sent_devs:
-                    ws_obj = getattr(pcli, "websocket", None)
-                    if ws_obj is not None:
-                        sent_devs.add(peer_id)
-                        tasks.append(_send_ws(ws_obj, peer_id))
-
-            relay_cli = getattr(cs, "relay_client", None)
-            if relay_cli is not None and getattr(relay_cli, "_is_connected", False) and hasattr(relay_cli, "send_request"):
-                async def _send_relay(tid: str) -> bool:
-                    try:
-                        await asyncio.wait_for(
-                            relay_cli.send_request(
-                                tid,
-                                SnowMessage.create_request(action="network_proposal_event", data=payload_data),
-                                timeout=2.0,
-                            ),
-                            timeout=2.2,
-                        )
-                        return True
-                    except Exception as exc:
-                        logger.debug("Relay network_proposal_event push to %s skipped: %s", tid, exc)
-                        return False
-
-                for tid in sorted(targets - sent_devs):
-                    tasks.append(_send_relay(tid))
-
-        if not tasks:
-            return 0
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        return sum(1 for r in results if r is True)
+        return await self._push_control_event_to_targets(targets, "network_proposal_event", payload_data)
 
     async def _handle_networks_list(
         self, client, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
@@ -3377,8 +3345,14 @@ class SnowWebSocketServer:
                 resp_network_id: Optional[str] = None
                 membership_proposal_id: Optional[str] = None
                 created_proposal: Optional[dict[str, Any]] = None
-                pairing_mode = str(data.get("pairing_mode") or "").strip().lower()
-                require_mutual_consent = pairing_mode != "pair_only"
+                pairing_mode = str(data.get("pairing_mode") or "").strip().lower() or "pair_only"
+                require_mutual_consent = pairing_mode in (
+                    "join_network",
+                    "invite_peers",
+                    "merge_network",
+                    "merge_networks",
+                    "form_network",
+                )
 
                 if pairing_mode == "pair_only":
                     paired_net_id = None
@@ -6216,6 +6190,9 @@ class SnowWebSocketServer:
                 payload={"action": "federation_update_tier", **res, "status": "success"},
             )
             await client.websocket.send(resp.to_json())
+            cs = getattr(self, "core_server", None)
+            if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+                asyncio.create_task(cs._trigger_relay_resync_safe())
         except Exception as exc:
             err = SnowMessage.create_error(
                 code=ErrorCode.INVALID_PAYLOAD if isinstance(exc, ValueError) else ErrorCode.INTERNAL_ERROR,
@@ -6296,6 +6273,9 @@ class SnowWebSocketServer:
                 payload={"action": "federation_revoke", **res, "status": "success"},
             )
             await client.websocket.send(resp.to_json())
+            cs = getattr(self, "core_server", None)
+            if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+                asyncio.create_task(cs._trigger_relay_resync_safe())
         except Exception as exc:
             logger.error("Failed revoking federation grant: %s", exc)
             err = SnowMessage.create_error(
@@ -6327,6 +6307,9 @@ class SnowWebSocketServer:
                 payload={"action": "federation_kill_switch", **res, "status": "success"},
             )
             await client.websocket.send(resp.to_json())
+            cs = getattr(self, "core_server", None)
+            if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+                asyncio.create_task(cs._trigger_relay_resync_safe())
         except Exception as exc:
             logger.error("Failed activating global federation kill switch: %s", exc)
             err = SnowMessage.create_error(
@@ -6335,3 +6318,707 @@ class SnowWebSocketServer:
                 correlation_id=message.id,
             )
             await client.websocket.send(err.to_json())
+
+    # ---------------------------------------------------------------------
+    # Pass 2 (FIX 3 / FIX 4 / FIX 5): Network Head, Roster Sync, Join & Bridge
+    # ---------------------------------------------------------------------
+
+    def _trigger_core_resync_async(self) -> None:
+        cs = getattr(self, "core_server", None)
+        if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+            try:
+                asyncio.create_task(cs._trigger_relay_resync_safe())
+            except Exception:
+                pass
+
+    def _sync_federation_manager_identity(self, network_id: str = "") -> Any:
+        fed = self.federation_manager
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or fed.local_node_id or "desktop-core").strip()
+        local_dev_name = str(getattr(self.device_identity, "device_name", "") or fed.local_node_name or "Desktop Host").strip()
+        fed.local_node_id = local_dev_id
+        fed.local_node_name = local_dev_name
+        cert_info = getattr(self, "certificate_info", None)
+        if cert_info and getattr(cert_info, "fingerprint_sha256", None):
+            fed.local_cert_fingerprint = str(cert_info.fingerprint_sha256)
+        clean_net = str(network_id or "").strip().upper()
+        if clean_net:
+            net_row = self.db_manager.get_network(clean_net) if hasattr(self.db_manager, "get_network") else None
+            fed.local_network_id = clean_net
+            if net_row and net_row.get("network_name"):
+                fed.local_network_name = str(net_row["network_name"])
+        else:
+            dev_nets = self.db_manager.list_device_networks(local_dev_id) if hasattr(self.db_manager, "list_device_networks") else []
+            active_net = dev_nets[0] if dev_nets else (self.db_manager.get_active_network() if hasattr(self.db_manager, "get_active_network") else None)
+            if active_net and active_net.get("network_id"):
+                fed.local_network_id = str(active_net["network_id"]).strip().upper()
+                fed.local_network_name = str(active_net.get("network_name") or fed.local_network_name)
+        return fed
+
+    def apply_network_roster_locally(
+        self,
+        roster: dict[str, Any],
+        *,
+        removed_device_id: str = "",
+        dissolved: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Persist an authoritative Head-issued network roster snapshot into local SQLite."""
+        from snow.relay.auth import is_valid_network_id
+
+        if not isinstance(roster, dict):
+            return None
+        net_id = str(roster.get("network_id") or "").strip().upper()
+        if not is_valid_network_id(net_id):
+            return None
+        net_name = str(roster.get("network_name") or "My SNOW Network").strip() or "My SNOW Network"
+        head_dev = str(roster.get("head_device_id") or roster.get("owner_device_id") or "").strip()
+        head_snow = str(roster.get("head_snow_id") or "").strip().upper()
+        head_name = str(roster.get("head_device_name") or "").strip()
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or "").strip()
+
+        raw_members = roster.get("members") or []
+        member_ids: list[str] = []
+        for m in raw_members:
+            if isinstance(m, dict):
+                mid = str(m.get("device_id") or "").strip()
+            else:
+                mid = str(m or "").strip()
+            if mid:
+                member_ids.append(mid)
+        if not dissolved and head_dev and head_dev not in member_ids:
+            member_ids.insert(0, head_dev)
+
+        now_str = datetime.now(timezone.utc).isoformat()
+        target_status = "DISSOLVED" if (dissolved or not member_ids) else "ACTIVE"
+        removed_clean = str(removed_device_id or "").strip()
+        if local_dev_id and (removed_clean == local_dev_id or (target_status == "ACTIVE" and local_dev_id not in member_ids)):
+            # Local node was removed or left; ensure our local membership row marks non-active
+            pass
+
+        with self.db_manager._lock, self.db_manager._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO networks (
+                    network_id, network_name, owner_device_id,
+                    head_device_id, head_snow_id, head_device_name,
+                    status, merged_into_network_id, approval_policy,
+                    created_timestamp, updated_timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'head_only', ?, ?)
+                ON CONFLICT(network_id) DO UPDATE SET
+                    network_name = excluded.network_name,
+                    owner_device_id = excluded.owner_device_id,
+                    head_device_id = excluded.head_device_id,
+                    head_snow_id = excluded.head_snow_id,
+                    head_device_name = excluded.head_device_name,
+                    status = excluded.status,
+                    updated_timestamp = excluded.updated_timestamp;
+                """,
+                (
+                    net_id,
+                    net_name,
+                    head_dev,
+                    head_dev,
+                    head_snow,
+                    head_name,
+                    target_status,
+                    str(roster.get("created_timestamp") or now_str),
+                    now_str,
+                ),
+            )
+            active_set = set(member_ids)
+            prev_rows = conn.execute(
+                "SELECT device_id FROM network_memberships WHERE network_id = ? AND status = 'ACTIVE';",
+                (net_id,),
+            ).fetchall()
+            for pr in prev_rows:
+                pdev = str(pr["device_id"] or "").strip()
+                if pdev and (dissolved or pdev not in active_set):
+                    st = "LEFT" if (pdev == removed_clean and removed_clean == local_dev_id) else "REMOVED"
+                    conn.execute(
+                        "UPDATE network_memberships SET status = ?, role = 'member' WHERE network_id = ? AND device_id = ?;",
+                        (st, net_id, pdev),
+                    )
+            if not dissolved:
+                for mid in member_ids:
+                    role = "head" if mid == head_dev else "member"
+                    conn.execute(
+                        """
+                        INSERT INTO network_memberships (
+                            network_id, device_id, role, permission_profile, status, joined_timestamp
+                        ) VALUES (?, ?, ?, ?, 'ACTIVE', ?)
+                        ON CONFLICT(network_id, device_id) DO UPDATE SET
+                            role = excluded.role,
+                            status = 'ACTIVE';
+                        """,
+                        (net_id, mid, role, "full_control" if role == "head" else None, now_str),
+                    )
+                for m in raw_members:
+                    if not isinstance(m, dict):
+                        continue
+                    msid = str(m.get("snow_id") or "").strip().upper()
+                    mid = str(m.get("device_id") or "").strip()
+                    if mid and msid and hasattr(self.db_manager, "set_setting"):
+                        try:
+                            self.db_manager.set_setting(f"device_snow_id:{mid}", msid)
+                        except Exception:
+                            pass
+            if local_dev_id and local_dev_id in active_set and not dissolved:
+                if conn.execute("SELECT 1 FROM network_identity LIMIT 1;").fetchone() is None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO network_identity (network_id, network_name, owner_id, created_timestamp) VALUES (?, ?, ?, ?);",
+                        (net_id, net_name, head_dev, now_str),
+                    )
+        if hasattr(self, "federation_manager") and self.federation_manager is not None:
+            if not dissolved and local_dev_id in member_ids:
+                self.federation_manager.local_network_id = net_id
+                self.federation_manager.local_network_name = net_name
+        return self.db_manager.get_network(net_id)
+
+    async def _push_control_event_to_targets(
+        self,
+        targets: set[str],
+        action: str,
+        payload_data: dict[str, Any],
+    ) -> int:
+        """Push a control request event over live WSS, outbound peer_clients, or Relay E2E tunnel."""
+        local_id = str(getattr(self.device_identity, "device_id", "") or "").strip()
+        clean_targets = {str(t).strip() for t in targets if str(t or "").strip() and str(t).strip() != local_id}
+        if not clean_targets:
+            return 0
+        push_msg = SnowMessage.create_request(action=action, data=payload_data)
+        push_json = push_msg.to_json()
+        tasks: list[Any] = []
+        sent_devs: set[str] = set()
+
+        async def _send_ws(ws_obj: Any, dev_id: str) -> bool:
+            try:
+                await ws_obj.send(push_json)
+                return True
+            except Exception as exc:
+                logger.debug("Failed sending %s to [%s]: %s", action, dev_id, exc)
+                return False
+
+        conn_mgr = getattr(self, "connection_manager", None)
+        sess_mgr = getattr(self, "session_manager", None)
+        if conn_mgr is not None and sess_mgr is not None:
+            for conn_item in conn_mgr.all_connections():
+                cli = conn_mgr.get(conn_item) if isinstance(conn_item, str) else conn_item
+                if not cli or not getattr(cli, "websocket", None) or getattr(cli.websocket, "state", 1) != 1:
+                    continue
+                conn_id = getattr(cli, "connection_id", conn_item)
+                sess = sess_mgr.get_session_by_connection(conn_id)
+                if sess is not None and getattr(sess, "device_id", None) in clean_targets:
+                    sent_devs.add(sess.device_id)
+                    tasks.append(_send_ws(cli.websocket, sess.device_id))
+
+        cs = getattr(self, "core_server", None)
+        if cs is not None:
+            for peer_id, pcli in list(getattr(cs, "peer_clients", {}).items()):
+                if peer_id in clean_targets and peer_id not in sent_devs:
+                    ws_obj = getattr(pcli, "_ws", None) or getattr(pcli, "websocket", None)
+                    if ws_obj is not None:
+                        sent_devs.add(peer_id)
+                        tasks.append(_send_ws(ws_obj, peer_id))
+
+            relay_cli = getattr(cs, "relay_client", None)
+            has_send_msg = relay_cli is not None and hasattr(relay_cli, "send_message")
+            has_send_req = relay_cli is not None and hasattr(relay_cli, "send_request")
+            if relay_cli is not None and getattr(relay_cli, "_is_connected", False) and (has_send_msg or has_send_req):
+                async def _send_relay(tid: str) -> bool:
+                    try:
+                        if self.db_manager and hasattr(relay_cli, "set_peer_pinned_fingerprint"):
+                            rec = self.db_manager.get_paired_device(tid)
+                            fp = getattr(rec, "cert_fingerprint", None) if rec else None
+                            if fp:
+                                relay_cli.set_peer_pinned_fingerprint(tid, fp)
+                        msg = SnowMessage.create_request(action=action, data=payload_data)
+                        if has_send_msg:
+                            sent = await asyncio.wait_for(
+                                relay_cli.send_message(tid, msg),
+                                timeout=4.0,
+                            )
+                            return bool(sent)
+                        await asyncio.wait_for(
+                            relay_cli.send_request(tid, msg, timeout=2.5),
+                            timeout=2.8,
+                        )
+                        return True
+                    except Exception as exc:
+                        logger.debug("Relay %s push to %s skipped: %s", action, tid, exc)
+                        return False
+
+                for tid in sorted(clean_targets - sent_devs):
+                    tasks.append(_send_relay(tid))
+
+        if not tasks:
+            return 0
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        return sum(1 for r in results if r is True)
+
+    async def broadcast_network_roster_sync(
+        self,
+        network_id: str,
+        *,
+        event: str = "ROSTER_UPDATED",
+        extra_device_ids: Optional[list[str]] = None,
+        removed_device_id: str = "",
+        dissolved: bool = False,
+        previous_head_device_id: str = "",
+    ) -> int:
+        """Broadcast authoritative Head roster & Head identity snapshot to online members."""
+        net = self.db_manager.get_network(network_id) if hasattr(self.db_manager, "get_network") else None
+        if not net:
+            return 0
+        targets: set[str] = set(net.get("member_ids") or [])
+        for eid in (extra_device_ids or []):
+            if str(eid or "").strip():
+                targets.add(str(eid).strip())
+        if removed_device_id:
+            targets.add(str(removed_device_id).strip())
+        payload_data: dict[str, Any] = {
+            "event": str(event or "ROSTER_UPDATED").upper(),
+            "network_id": net["network_id"],
+            "network_name": net.get("network_name") or "My SNOW Network",
+            "head_device_id": net.get("head_device_id") or net.get("owner_device_id") or "",
+            "head_snow_id": net.get("head_snow_id") or "",
+            "head_device_name": net.get("head_device_name") or "",
+            "members": net.get("members") or [],
+            "dissolved": bool(dissolved or net.get("status") == "DISSOLVED"),
+            "removed_device_id": str(removed_device_id or "").strip(),
+            "previous_head_device_id": str(previous_head_device_id or "").strip(),
+            "created_timestamp": net.get("created_timestamp") or "",
+        }
+        return await self._push_control_event_to_targets(targets, "network_roster_sync", payload_data)
+
+    async def _handle_network_join_request(
+        self, client: Any, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Handle Join Network Path A (PIN/QR immediate admission) & Path B (Head-approval queue)."""
+        from snow.relay.auth import is_valid_network_id
+        from snow.security.identity import is_valid_snow_id, resolve_canonical_device_snow_id
+
+        net_id = str(data.get("network_id") or "").strip().upper()
+        if not is_valid_network_id(net_id):
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="Valid canonical SNW-NET-XXXXXXXX network_id is required.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        net_row = self.db_manager.get_network(net_id) if hasattr(self.db_manager, "get_network") else None
+        if not net_row or str(net_row.get("status") or "").upper() != "ACTIVE":
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message=f"Active network '{net_id}' not found on this device.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        local_dev_id = str(self.device_identity.device_id or "").strip()
+        head_dev_id = str(net_row.get("head_device_id") or net_row.get("owner_device_id") or "").strip()
+        if head_dev_id != local_dev_id:
+            err = SnowMessage.create_error(
+                code=ErrorCode.UNAUTHORIZED,
+                message="HEAD_AUTHORITY_REQUIRED: Only the Network Head can approve or admit members.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        cand_dev = str((session.device_id if session else None) or data.get("device_id") or "").strip()
+        if not cand_dev:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="Valid candidate device_id is required.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+        cand_name = str(data.get("device_name") or cand_dev[:12]).strip()
+        cand_snow = str(data.get("snow_id") or "").strip().upper()
+        cand_fp = str(data.get("cert_fingerprint") or "").replace(":", "").replace(" ", "").strip().upper()
+        pin = str(data.get("pin") or "").strip()
+        htok = str(data.get("handshake_token") or "").strip()
+
+        if pin or htok:
+            # Verify Path A Join credential bound specifically to target net_id when tracked
+            now_mono = time.time()
+            if htok:
+                meta = self._pending_join_tokens.get(htok)
+                if meta is not None:
+                    if now_mono > float(meta.get("expires_at", 0.0)):
+                        self._pending_join_tokens.pop(htok, None)
+                    elif str(meta.get("network_id") or "") != net_id:
+                        err = SnowMessage.create_error(
+                            code=ErrorCode.UNAUTHORIZED,
+                            message="NETWORK_SCOPE_MISMATCH: Join token belongs to a different network.",
+                            correlation_id=message.id,
+                        )
+                        await client.websocket.send(err.to_json())
+                        return
+                result = self.pairing_manager.verify_handshake_token(
+                    token=htok,
+                    host_device_id=local_dev_id,
+                    client_device_id=cand_dev,
+                    network_id=net_id,
+                )
+            else:
+                meta = self._pending_join_pins.get(pin)
+                if meta is not None and now_mono <= float(meta.get("expires_at", 0.0)):
+                    if str(meta.get("network_id") or "") != net_id:
+                        err = SnowMessage.create_error(
+                            code=ErrorCode.UNAUTHORIZED,
+                            message="NETWORK_SCOPE_MISMATCH: Join PIN belongs to a different network.",
+                            correlation_id=message.id,
+                        )
+                        await client.websocket.send(err.to_json())
+                        return
+                result = self.pairing_manager.verify_pin(pin, client_device_id=cand_dev)
+
+            if not result.is_success:
+                err = SnowMessage.create_error(
+                    code=result.error_code or ErrorCode.UNAUTHORIZED,
+                    message=result.message,
+                    correlation_id=message.id,
+                )
+                await client.websocket.send(err.to_json())
+                return
+
+            if htok:
+                self._pending_join_tokens.pop(htok, None)
+            if pin:
+                self._pending_join_pins.pop(pin, None)
+
+            # Enroll device into network & optionally persist paired record if unpaired
+            issued_auth = ""
+            if not self.db_manager.get_paired_device(cand_dev):
+                issued_auth = secrets.token_urlsafe(32)
+                plat = str(data.get("platform") or data.get("device_type") or "windows").strip().lower()
+                caps = data.get("manifest") if isinstance(data.get("manifest"), dict) else {}
+                if is_valid_snow_id(cand_snow):
+                    caps["snow_id"] = cand_snow
+                self.db_manager.insert_paired_device(
+                    device_id=cand_dev,
+                    device_name=cand_name,
+                    auth_token_hash=hash_token(issued_auth),
+                    trust_tier="peer",
+                    platform=plat,
+                    reachability_profile="ACTIVE_SESSION_PEER",
+                    capabilities_json=json.dumps(caps),
+                    cert_fingerprint=cand_fp or None,
+                    network_id=net_id,
+                    relationship="member",
+                )
+            else:
+                self.db_manager.assign_device_network(cand_dev, net_id, "member")
+
+            if is_valid_snow_id(cand_snow) and hasattr(self.db_manager, "set_setting"):
+                try:
+                    self.db_manager.set_setting(f"device_snow_id:{cand_dev}", cand_snow)
+                except Exception:
+                    pass
+
+            self.db_manager.add_network_membership(net_id, cand_dev, role="member")
+            updated_net = self.db_manager.get_network(net_id)
+            local_snow, _ = resolve_canonical_device_snow_id(fallback_identity=self.device_identity)
+            cert_info = getattr(self, "certificate_info", None)
+            host_fp = str(getattr(cert_info, "fingerprint_sha256", "") or "")
+            resp_payload = {
+                "status": "JOINED",
+                "network_id": net_id,
+                "network": updated_net,
+                "host_device_id": local_dev_id,
+                "host_device_name": self.device_identity.device_name,
+                "host_snow_id": local_snow,
+                "cert_fingerprint": host_fp,
+            }
+            if issued_auth:
+                resp_payload["auth_token"] = issued_auth
+            resp = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={"status": "success", "action": "network_join_request", "data": resp_payload},
+            )
+            await client.websocket.send(resp.to_json())
+            asyncio.create_task(self.broadcast_network_roster_sync(net_id, event="MEMBER_JOINED", extra_device_ids=[cand_dev]))
+            self._trigger_core_resync_async()
+            return
+
+        # Path B: Paired peer join request without PIN -> queue for 1-tap Head approval
+        if session is None and not self.db_manager.get_paired_device(cand_dev):
+            err = SnowMessage.create_error(
+                code=ErrorCode.UNAUTHORIZED,
+                message="Join Network without PIN/QR requires an authenticated paired device.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        req_rec = self.db_manager.create_network_join_request(
+            network_id=net_id,
+            candidate_device_id=cand_dev,
+            candidate_device_name=cand_name,
+            candidate_snow_id=cand_snow,
+            candidate_public_key=str(data.get("public_key") or ""),
+            candidate_cert_fingerprint=cand_fp,
+        )
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={
+                "status": "success",
+                "action": "network_join_request",
+                "data": {
+                    "status": "PENDING_HEAD_APPROVAL",
+                    "request_id": req_rec["request_id"],
+                    "network_id": net_id,
+                    "head_device_id": local_dev_id,
+                    "request": req_rec,
+                },
+            },
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_network_join_decision(
+        self, client: Any, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Apply Head join decision notification on the joining candidate device."""
+        approved = bool(data.get("approved", False))
+        net_data = data.get("network")
+        net_id = str(data.get("network_id") or (net_data or {}).get("network_id") or "").strip().upper()
+        sender_id = str((session.device_id if session else None) or data.get("head_device_id") or "").strip()
+        existing = self.db_manager.get_network(net_id) if (net_id and hasattr(self.db_manager, "get_network")) else None
+        if existing and str(existing.get("status") or "").upper() == "ACTIVE":
+            exp_head = str(existing.get("head_device_id") or existing.get("owner_device_id") or "").strip()
+            if exp_head and sender_id and exp_head != sender_id:
+                err = SnowMessage.create_error(
+                    code=ErrorCode.UNAUTHORIZED,
+                    message="HEAD_AUTHORITY_REQUIRED: Only Network Head can issue join decisions.",
+                    correlation_id=message.id,
+                )
+                await client.websocket.send(err.to_json())
+                return
+        if approved and isinstance(net_data, dict):
+            self.apply_network_roster_locally(net_data)
+            self._trigger_core_resync_async()
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={"status": "success", "action": "network_join_decision", "data": {"approved": approved, "network_id": net_id}},
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_network_roster_sync(
+        self, client: Any, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Synchronize Head-authoritative network roster & Head identity to this member node."""
+        net_id = str(data.get("network_id") or "").strip().upper()
+        sender_id = str((session.device_id if session else None) or "").strip()
+        existing = self.db_manager.get_network(net_id) if (net_id and hasattr(self.db_manager, "get_network")) else None
+        if existing and str(existing.get("status") or "").upper() == "ACTIVE":
+            cur_head = str(existing.get("head_device_id") or existing.get("owner_device_id") or "").strip()
+            prev_head = str(data.get("previous_head_device_id") or "").strip()
+            is_authorized_head = bool(sender_id and (sender_id == cur_head or (prev_head and sender_id == prev_head and prev_head == cur_head)))
+            if cur_head and not is_authorized_head:
+                err = SnowMessage.create_error(
+                    code=ErrorCode.UNAUTHORIZED,
+                    message="HEAD_AUTHORITY_REQUIRED: Only Network Head can push network_roster_sync.",
+                    correlation_id=message.id,
+                )
+                await client.websocket.send(err.to_json())
+                return
+        updated = self.apply_network_roster_locally(
+            data,
+            removed_device_id=str(data.get("removed_device_id") or "").strip(),
+            dissolved=bool(data.get("dissolved", False)),
+        )
+        self._trigger_core_resync_async()
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={"status": "success", "action": "network_roster_sync", "data": {"network": updated}},
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_network_head_transfer(
+        self, client: Any, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Handle Head-authenticated request to transfer Network Head role."""
+        caller_dev = str((session.device_id if session else None) or "").strip()
+        net_id = str(data.get("network_id") or "").strip().upper()
+        new_head = str(data.get("new_head_device_id") or "").strip()
+        try:
+            updated = self.db_manager.transfer_network_head(
+                network_id=net_id,
+                current_head_device_id=caller_dev,
+                new_head_device_id=new_head,
+                new_head_snow_id=str(data.get("new_head_snow_id") or "").strip().upper(),
+                new_head_device_name=str(data.get("new_head_device_name") or "").strip(),
+            )
+            asyncio.create_task(
+                self.broadcast_network_roster_sync(
+                    net_id,
+                    event="HEAD_TRANSFERRED",
+                    previous_head_device_id=caller_dev,
+                )
+            )
+            self._trigger_core_resync_async()
+            resp = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={"status": "success", "action": "network_head_transfer", "data": {"network": updated}},
+            )
+            await client.websocket.send(resp.to_json())
+        except PermissionError as pex:
+            err = SnowMessage.create_error(code=ErrorCode.UNAUTHORIZED, message=str(pex), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+        except Exception as exc:
+            err = SnowMessage.create_error(code=ErrorCode.INVALID_PAYLOAD, message=str(exc), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+
+    async def _handle_network_member_remove(
+        self, client: Any, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Handle Head removing a member or an active member leaving a network."""
+        caller_dev = str((session.device_id if session else None) or "").strip()
+        net_id = str(data.get("network_id") or "").strip().upper()
+        target_dev = str(data.get("target_device_id") or caller_dev).strip()
+        try:
+            res = self.db_manager.remove_network_member(
+                network_id=net_id,
+                target_device_id=target_dev,
+                acting_device_id=caller_dev,
+            )
+            asyncio.create_task(
+                self.broadcast_network_roster_sync(
+                    net_id,
+                    event="MEMBER_LEFT" if res["action"] == "LEFT" else "MEMBER_REMOVED",
+                    removed_device_id=target_dev,
+                    dissolved=bool(res.get("dissolved")),
+                )
+            )
+            self._trigger_core_resync_async()
+            resp = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={"status": "success", "action": "network_member_remove", "data": res},
+            )
+            await client.websocket.send(resp.to_json())
+        except PermissionError as pex:
+            err = SnowMessage.create_error(code=ErrorCode.UNAUTHORIZED, message=str(pex), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+        except Exception as exc:
+            err = SnowMessage.create_error(code=ErrorCode.INVALID_PAYLOAD, message=str(exc), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+
+    async def _handle_federation_bridge_handshake(
+        self, client: Any, message: SnowMessage, data: dict[str, Any], session: Optional[SessionRecord]
+    ) -> None:
+        """Redeem Head Federation Bridge Code over E2E LAN/Relay tunnel & establish reciprocal bridge grants."""
+        from snow.security.identity import resolve_canonical_device_snow_id
+
+        raw_code = str(data.get("code") or data.get("federation_code") or "").strip()
+        clean_code = re.sub(r"\D", "", raw_code)
+        if len(clean_code) != 9:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="Bridge code must contain exactly 9 digits.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        target_net = str(data.get("target_network_id") or "").strip().upper()
+        fed_mgr = self._sync_federation_manager_identity(target_net)
+        peer_net_id = str(data.get("peer_network_id") or "").strip().upper()
+        peer_net_name = str(data.get("peer_network_name") or "Remote Network").strip()
+        peer_node_id = str((session.device_id if session else None) or data.get("peer_node_id") or "").strip()
+        peer_node_name = str(data.get("peer_node_name") or peer_node_id or "Remote Host").strip()
+        peer_fp = str(data.get("peer_cert_fingerprint") or "").replace(":", "").replace(" ", "").strip().upper()
+        requester_key = peer_node_id or str(getattr(client, "connection_id", "unknown"))
+
+        if not peer_net_id or not peer_node_id:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="peer_network_id and peer_node_id are required for federation bridge handshake.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        try:
+            acc = fed_mgr.accept_invitation(
+                code=clean_code,
+                peer_network_id=peer_net_id,
+                peer_network_name=peer_net_name,
+                peer_node_id=peer_node_id,
+                peer_node_name=peer_node_name,
+                peer_cert_fingerprint=peer_fp or "UNKNOWN_FP",
+                principal="OWNER_MANUAL",
+                requester_id=requester_key,
+                expected_network_id=target_net or fed_mgr.local_network_id,
+            )
+        except PermissionError as pex:
+            err = SnowMessage.create_error(code=ErrorCode.UNAUTHORIZED, message=str(pex), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+            return
+
+        if not acc.get("success"):
+            err_code = ErrorCode.UNAUTHORIZED if "RATE_LIMIT" in str(acc.get("status", "")) or "LOCK" in str(acc.get("status", "")) else ErrorCode.INVALID_PAYLOAD
+            err = SnowMessage.create_error(
+                code=err_code,
+                message=str(acc.get("error") or "Federation bridge verification failed."),
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        # Build Head A's authorized device list to share cleanly with Network B (zero credentials)
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or fed_mgr.local_node_id).strip()
+        local_dev_name = str(getattr(self.device_identity, "device_name", "") or fed_mgr.local_node_name).strip()
+        local_snow, _ = resolve_canonical_device_snow_id(fallback_identity=self.device_identity)
+        cert_info = getattr(self, "certificate_info", None)
+        host_fp = str(getattr(cert_info, "fingerprint_sha256", "") or fed_mgr.local_cert_fingerprint or "").strip()
+
+        net_row = self.db_manager.get_network(fed_mgr.local_network_id) if hasattr(self.db_manager, "get_network") else None
+        auth_devices: list[dict[str, Any]] = []
+        if net_row and isinstance(net_row.get("members"), list):
+            for m in net_row["members"]:
+                if isinstance(m, dict) and m.get("device_id"):
+                    auth_devices.append({
+                        "device_id": m["device_id"],
+                        "device_name": m.get("device_name") or m["device_id"],
+                        "snow_id": m.get("snow_id") or "",
+                        "is_head": bool(m.get("is_head", False)),
+                    })
+        if not any(d.get("device_id") == local_dev_id for d in auth_devices):
+            auth_devices.insert(0, {
+                "device_id": local_dev_id,
+                "device_name": local_dev_name,
+                "snow_id": local_snow,
+                "is_head": True,
+            })
+
+        self._trigger_core_resync_async()
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={
+                "status": "success",
+                "action": "federation_bridge_handshake",
+                "data": {
+                    "grant_id": acc["grant_id"],
+                    "auth_token": acc["auth_token"],
+                    "expires_timestamp": acc["expires_timestamp"],
+                    "permission_tier": acc.get("permission_tier") or "files_and_clipboard",
+                    "allowed_capabilities": acc.get("allowed_capabilities") or [],
+                    "allowed_device_ids": acc.get("allowed_device_ids") or [local_dev_id],
+                    "network_id": fed_mgr.local_network_id,
+                    "network_name": fed_mgr.local_network_name,
+                    "head_device_id": local_dev_id,
+                    "head_device_name": local_dev_name,
+                    "head_snow_id": local_snow,
+                    "cert_fingerprint": host_fp,
+                    "authorized_devices": auth_devices,
+                    "uses_count": acc.get("uses_count", 1),
+                    "max_uses": acc.get("max_uses", 10),
+                    "remaining_uses": acc.get("remaining_uses", 0),
+                },
+            },
+        )
+        await client.websocket.send(resp.to_json())

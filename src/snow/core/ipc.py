@@ -706,12 +706,17 @@ class SnowIpcServer:
                             nets = db_mgr.list_networks(status=req_status)
                     else:
                         nets = db_mgr.list_networks(status=req_status) if hasattr(db_mgr, "list_networks") else []
+                    join_reqs = (
+                        db_mgr.list_network_join_requests(status="PENDING")
+                        if hasattr(db_mgr, "list_network_join_requests")
+                        else []
+                    )
                     return {
                         "version": IPC_PROTOCOL_VERSION,
                         "request_id": request_id,
                         "success": True,
                         "status": "SUCCESS",
-                        "data": {"networks": nets},
+                        "data": {"networks": nets, "join_requests": join_reqs},
                     }, now_authed
 
                 if op == "network_policy_update":
@@ -892,8 +897,10 @@ class SnowIpcServer:
                         connect_kwargs["use_rendezvous"] = use_rendezvous
                     if accepts_kw or "snow_id" in sig_cp.parameters:
                         connect_kwargs["snow_id"] = snow_id
-                    if (accepts_kw or "pairing_mode" in sig_cp.parameters) and payload.get("pairing_mode"):
-                        connect_kwargs["pairing_mode"] = str(payload.get("pairing_mode") or "").strip().lower()
+                    if accepts_kw or "pairing_mode" in sig_cp.parameters:
+                        connect_kwargs["pairing_mode"] = (
+                            str(payload.get("pairing_mode") or "pair_only").strip().lower() or "pair_only"
+                        )
                 except Exception:
                     pass
                 res = await self.core_server.connect_peer(**connect_kwargs)
@@ -954,6 +961,113 @@ class SnowIpcServer:
                     "success": False,
                     "status": "UNSUPPORTED_OPERATION",
                     "error": "Peer client manager unavailable on this Core instance.",
+                }, now_authed
+
+        if op in (
+            "network_create",
+            "network_transfer_head",
+            "network_leave",
+            "network_remove_member",
+            "network_join_code",
+            "network_join",
+            "network_join_decide",
+            "federation_bridge_create",
+            "federation_bridge_refresh",
+            "federation_bridge_connect",
+        ):
+            if not ctx or ctx.principal != ExecutionPrincipal.OWNER_MANUAL:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": "Operation requires OWNER_MANUAL authority; AI_MCP is forbidden.",
+                }, now_authed
+
+            cs = self.core_server
+            try:
+                if op == "network_create":
+                    net_name = str(payload.get("network_name") or "My SNOW Network").strip()
+                    res = await cs.create_network(net_name) if cs and hasattr(cs, "create_network") else {"success": False, "error": "Core server unavailable."}
+                elif op == "network_transfer_head":
+                    res = await cs.transfer_network_head(
+                        str(payload.get("network_id") or "").strip().upper(),
+                        str(payload.get("new_head_device_id") or "").strip(),
+                    )
+                elif op == "network_leave":
+                    res = await cs.leave_or_remove_network_member(
+                        str(payload.get("network_id") or "").strip().upper(),
+                        target_device_id=None,
+                    )
+                elif op == "network_remove_member":
+                    res = await cs.leave_or_remove_network_member(
+                        str(payload.get("network_id") or "").strip().upper(),
+                        target_device_id=str(payload.get("target_device_id") or "").strip(),
+                    )
+                elif op == "network_join_code":
+                    res = await cs.generate_network_join_code(
+                        str(payload.get("network_id") or "").strip().upper(),
+                    )
+                elif op == "network_join":
+                    res = await cs.join_network(
+                        network_id=str(payload.get("network_id") or "").strip().upper(),
+                        pin=str(payload.get("pin") or "").strip(),
+                        handshake_token=str(payload.get("handshake_token") or "").strip(),
+                        qr_json=payload.get("qr_json"),
+                        host=str(payload.get("host") or "").strip(),
+                        port=int(payload.get("port") or 0),
+                        head_snow_id=str(payload.get("head_snow_id") or "").strip().upper(),
+                        head_device_id=str(payload.get("head_device_id") or "").strip(),
+                        expected_fingerprint=str(payload.get("expected_fingerprint") or "").strip(),
+                        hub_url=str(payload.get("hub_url") or "").strip(),
+                    )
+                elif op == "network_join_decide":
+                    res = await cs.decide_network_join(
+                        request_id=str(payload.get("request_id") or "").strip(),
+                        approve=bool(payload.get("approve", False)),
+                    )
+                elif op in ("federation_bridge_create", "federation_bridge_refresh"):
+                    res = await cs.create_federation_bridge_code(
+                        network_id=str(payload.get("network_id") or "").strip().upper(),
+                        permission_tier=str(payload.get("permission_tier") or "files_and_clipboard").strip().lower(),
+                        ttl_seconds=int(payload.get("ttl_seconds") or 600),
+                        max_uses=int(payload.get("max_uses") or 10),
+                        refresh=(op == "federation_bridge_refresh"),
+                    )
+                else:
+                    res = await cs.connect_federation_bridge(
+                        target_network_id=str(payload.get("target_network_id") or "").strip().upper(),
+                        code=str(payload.get("code") or "").strip(),
+                        host=str(payload.get("host") or "").strip(),
+                        port=int(payload.get("port") or 0),
+                        expected_fingerprint=str(payload.get("expected_fingerprint") or "").strip(),
+                        hub_url=str(payload.get("hub_url") or "").strip(),
+                    )
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": bool(res.get("success", False)),
+                    "status": str(res.get("status") or ("SUCCESS" if res.get("success") else "ERROR")),
+                    "data": res if res.get("success") else res,
+                    "error": res.get("error"),
+                }, now_authed
+            except PermissionError as pex:
+                p_msg = str(pex)
+                st = "HEAD_AUTHORITY_REQUIRED" if "HEAD_AUTHORITY_REQUIRED" in p_msg else "POLICY_DENIED"
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": st,
+                    "error": p_msg,
+                }, now_authed
+            except Exception as exc:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "INVALID_ARGUMENT",
+                    "error": str(exc),
                 }, now_authed
 
         if op == "federation_revoke":
@@ -4148,6 +4262,11 @@ class SnowIpcServer:
                     relay_closed = True
             except Exception as e:
                 logger.debug("Error closing relay tunnel for %s: %s", peer_node_id, e)
+        if self.core_server is not None and hasattr(self.core_server, "_trigger_relay_resync_safe"):
+            try:
+                asyncio.create_task(self.core_server._trigger_relay_resync_safe())
+            except Exception:
+                pass
 
         # 6. Secret-safe audit logging with genuine authenticated principal
         db_mgr.log_activity(
@@ -4262,6 +4381,8 @@ class SnowIpcServer:
                 logger.debug("Failed cleaning federated nodes from registry: %s", reg_err)
 
         # 5. Secret-safe audit logging with genuine authenticated principal
+        if self.core_server and hasattr(self.core_server, "_trigger_relay_resync_safe"):
+            self.core_server._trigger_relay_resync_safe()
         db_mgr.log_activity(
             event_type="FEDERATION_GLOBAL_KILL_SWITCH",
             principal=str(ctx.principal),
