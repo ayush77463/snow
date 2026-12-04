@@ -276,6 +276,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         checkScreenCaptureRequest(intent)
+        handleDeepLinkIntent(intent)
     }
 
     fun selectTab(tabId: Int) {
@@ -286,6 +287,20 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         checkScreenCaptureRequest(intent)
+        handleDeepLinkIntent(intent)
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme.equals("snow", ignoreCase = true) &&
+            uri.host.equals("oauth", ignoreCase = true) &&
+            uri.path?.startsWith("/approve") == true
+        ) {
+            val reqId = uri.getQueryParameter("request_id")
+            SafeLog.i(TAG, "Opening Pending Approvals from snow://oauth/approve (request_id=${reqId ?: "none"})")
+            repository.requestOpenApprovalsSheet(reqId)
+            intent.data = null
+        }
     }
 
     private fun checkScreenCaptureRequest(intent: Intent?) {

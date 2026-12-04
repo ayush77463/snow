@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import ssl
 import tempfile
 import time
 from typing import Any, Awaitable, BinaryIO, Callable, Dict, Optional, Sequence, Set, Tuple, Union
@@ -106,6 +107,11 @@ class RelayTunnelClient:
             for p in (peer_snow_ids or [])
             if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
         })
+        self.hub_network_ids: list[str] = []
+        self.hub_peer_snow_ids: list[str] = []
+        self._pending_routing_future: Optional[asyncio.Future[Dict[str, Any]]] = None
+        self._routing_lock: asyncio.Lock = asyncio.Lock()
+        self._dispatching_pairs: Set[Tuple[str, str]] = set()
         self.staging_dir = (
             Path(staging_dir)
             if staging_dir
@@ -210,6 +216,18 @@ class RelayTunnelClient:
                 return False
 
             self._is_connected = True
+            if isinstance(ack_data.get("network_ids"), list):
+                self.hub_network_ids = sorted({
+                    str(n).strip().upper()
+                    for n in ack_data["network_ids"]
+                    if str(n or "").strip()
+                })
+            if isinstance(ack_data.get("peer_snow_ids"), list):
+                self.hub_peer_snow_ids = sorted({
+                    str(p).strip().upper()
+                    for p in ack_data["peer_snow_ids"]
+                    if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+                })
             self._receive_task = asyncio.create_task(self._read_loop())
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
             logger.info("Connected and authenticated to relay %s as [%s]", self.relay_url, self.device_id)
@@ -248,6 +266,105 @@ class RelayTunnelClient:
         self._incoming_queues.clear()
         self._handshake_events.clear()
         self._cleanup_all_file_transfers()
+        if self._pending_routing_future is not None and not self._pending_routing_future.done():
+            self._pending_routing_future.set_result({"success": False, "error": "Disconnected."})
+        self._pending_routing_future = None
+
+    def needs_routing_refresh(
+        self,
+        network_ids: Sequence[str],
+        peer_snow_ids: Sequence[str],
+    ) -> bool:
+        """Return True if Hub-confirmed routing differs from desired network_ids / peer_snow_ids."""
+        target_nets = sorted({
+            str(n).strip().upper()
+            for n in (network_ids or [])
+            if str(n or "").strip()
+        })
+        target_peers = sorted({
+            str(p).strip().upper()
+            for p in (peer_snow_ids or [])
+            if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+        })
+        return bool(target_nets != self.hub_network_ids or target_peers != self.hub_peer_snow_ids)
+
+    async def update_routing(
+        self,
+        hub_token: str,
+        network_ids: Sequence[str],
+        peer_snow_ids: Sequence[str],
+        network_id: Optional[str] = None,
+        timeout: float = 8.0,
+    ) -> bool:
+        """Atomically refresh network_ids / peer_snow_ids on the active relay WS without reconnecting."""
+        if not self._is_connected or self._ws is None or self._ws.closed:
+            return False
+        clean_tok = str(hub_token or "").strip()
+        if not clean_tok:
+            return False
+
+        norm_nets = sorted({
+            str(n).strip().upper()
+            for n in (network_ids or [])
+            if str(n or "").strip()
+        })
+        norm_peers = sorted({
+            str(p).strip().upper()
+            for p in (peer_snow_ids or [])
+            if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+        })
+        clean_net = str(network_id or "").strip().upper()
+
+        async with self._routing_lock:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+            self._pending_routing_future = fut
+            payload: Dict[str, Any] = {
+                "type": "update_routing",
+                "hub_token": clean_tok,
+                "network_ids": norm_nets,
+                "peer_snow_ids": norm_peers,
+            }
+            if clean_net:
+                payload["network_id"] = clean_net
+            try:
+                await self._ws.send_json(payload)
+                ack = await asyncio.wait_for(fut, timeout=timeout)
+            except Exception as exc:
+                logger.warning("In-band update_routing failed: %s", exc)
+                return False
+            finally:
+                if self._pending_routing_future is fut:
+                    self._pending_routing_future = None
+
+            if not isinstance(ack, dict) or not ack.get("success"):
+                return False
+
+            self.hub_token = clean_tok
+            self.hub_network_ids = sorted({
+                str(n).strip().upper()
+                for n in (ack.get("network_ids") if isinstance(ack.get("network_ids"), list) else norm_nets)
+                if str(n or "").strip()
+            })
+            self.hub_peer_snow_ids = sorted({
+                str(p).strip().upper()
+                for p in (ack.get("peer_snow_ids") if isinstance(ack.get("peer_snow_ids"), list) else norm_peers)
+                if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+            })
+            self.network_ids = list(self.hub_network_ids)
+            self.peer_snow_ids = list(self.hub_peer_snow_ids)
+            ack_net = str(ack.get("network_id") or "").strip().upper()
+            if ack_net:
+                self.network_id = ack_net
+                self.group_id = ack_net
+            elif clean_net:
+                self.network_id = clean_net
+                self.group_id = clean_net
+            else:
+                self.network_id = None
+                if self.snow_id:
+                    self.group_id = f"dev_{self.snow_id}"
+            return True
 
     def _cleanup_all_file_transfers(self, peer_id: Optional[str] = None) -> None:
         for key in list(self._incoming_file_transfers.keys()):
@@ -308,21 +425,22 @@ class RelayTunnelClient:
         except Exception as exc:
             logger.debug("RelayTunnelClient heartbeat loop ended: %s", exc)
 
-    async def close_tunnel(self, peer_id: str) -> bool:
+    async def close_tunnel(self, peer_id: str, preserve_pin: bool = False) -> bool:
         """Safely close and clean up an active E2E relay tunnel for a specific peer.
 
         Safely:
         1. Locates tunnel belonging to peer_id.
         2. Terminates active inner TLS 1.3 tunnel.
         3. Removes entries from _tunnels, _handshake_events, _incoming_queues,
-           _pinned_fingerprints, and _peer_cert_paths.
+           and (unless preserve_pin=True) _pinned_fingerprints and _peer_cert_paths.
         4. Releases associated BIO resources.
         5. Is idempotent and safe if tunnel does not exist or is called repeatedly.
         6. Returns True if a tunnel was located and closed, False otherwise.
         """
         tunnel = self._tunnels.pop(peer_id, None)
-        self._pinned_fingerprints.pop(peer_id, None)
-        self._peer_cert_paths.pop(peer_id, None)
+        if not preserve_pin:
+            self._pinned_fingerprints.pop(peer_id, None)
+            self._peer_cert_paths.pop(peer_id, None)
         queue = self._incoming_queues.pop(peer_id, None)
         event = self._handshake_events.pop(peer_id, None)
         self._cleanup_all_file_transfers(peer_id=peer_id)
@@ -687,8 +805,17 @@ class RelayTunnelClient:
                             continue
                         await self._handle_incoming_relay_bytes(source_id, raw_bytes)
 
+                    elif mtype == "routing_updated":
+                        if self._pending_routing_future is not None and not self._pending_routing_future.done():
+                            self._pending_routing_future.set_result(data)
                     elif mtype == "relay_error":
                         logger.warning("Relay error: %s (%s)", data.get("message"), data.get("error_code"))
+                        if (
+                            data.get("error_code") == "ROUTING_UPDATE_DENIED"
+                            and self._pending_routing_future is not None
+                            and not self._pending_routing_future.done()
+                        ):
+                            self._pending_routing_future.set_result({"success": False, **data})
                     elif mtype == "pong":
                         continue
 
@@ -699,6 +826,8 @@ class RelayTunnelClient:
             disconnect_reason = str(e)
         finally:
             self._is_connected = False
+            if self._pending_routing_future is not None and not self._pending_routing_future.done():
+                self._pending_routing_future.set_result({"success": False, "error": disconnect_reason or "Disconnected"})
             if self._heartbeat_task and self._heartbeat_task is not asyncio.current_task() and not self._heartbeat_task.done():
                 self._heartbeat_task.cancel()
             if not self._manual_disconnect and self.on_disconnected is not None:
@@ -711,13 +840,25 @@ class RelayTunnelClient:
         """Process incoming raw inner TLS bytes from a peer."""
         # Check for out-of-band tunnel init signal
         if raw_bytes == TUNNEL_INIT_SIGNAL:
+            if source_id in self._tunnels:
+                await self.close_tunnel(source_id, preserve_pin=True)
             if not is_tls_server_role(self.device_id, source_id):
                 # We are client: initiate handshake by sending ClientHello
                 logger.debug("Received tunnel init prompt from [%s]. Initiating client handshake...", source_id)
                 asyncio.create_task(self.initiate_e2e_tunnel(source_id))
             return
 
+        looks_like_client_hello = (
+            len(raw_bytes) >= 6
+            and raw_bytes[0] == 0x16
+            and raw_bytes[1] == 0x03
+            and raw_bytes[5] == 0x01
+        )
         tunnel = self._tunnels.get(source_id)
+        if tunnel is not None and tunnel.handshake_done and looks_like_client_hello:
+            logger.debug("Peer [%s] initiated fresh TLS ClientHello over stale tunnel; resetting tunnel.", source_id)
+            await self.close_tunnel(source_id, preserve_pin=True)
+            tunnel = None
         if not tunnel:
             # Incoming handshake from peer: initialize tunnel with deterministic role
             is_server = is_tls_server_role(self.device_id, source_id)
@@ -765,6 +906,11 @@ class RelayTunnelClient:
         # Decrypt any application data
         if tunnel.handshake_done:
             decrypted = tunnel.decrypt_application_data()
+            peer_sent_shutdown = False
+            try:
+                peer_sent_shutdown = bool(tunnel.ssl_obj.get_shutdown() & ssl.SSL_RECEIVED_SHUTDOWN)
+            except Exception:
+                peer_sent_shutdown = False
             if decrypted:
                 if decrypted.startswith(MEDIA_FRAME_MAGIC):
                     try:
@@ -781,9 +927,13 @@ class RelayTunnelClient:
                                 asyncio.create_task(self.media_frame_handler(source_id, meta, jpeg_bytes))
                     except Exception as me:
                         logger.warning("Failed parsing encrypted screen frame from [%s]: %s", source_id, me)
+                    if peer_sent_shutdown:
+                        await self.close_tunnel(source_id, preserve_pin=True)
                     return
                 if decrypted.startswith(FILE_CHUNK_MAGIC):
                     await self._handle_incoming_file_chunk(source_id, decrypted[len(FILE_CHUNK_MAGIC):])
+                    if peer_sent_shutdown:
+                        await self.close_tunnel(source_id, preserve_pin=True)
                     return
                 try:
                     msg_obj = SnowMessage.from_json(decrypted.decode("utf-8"))
@@ -793,6 +943,8 @@ class RelayTunnelClient:
                         fut = self._pending_file_acks.pop(ack_tid, None) if ack_tid else None
                         if fut is not None and not fut.done():
                             fut.set_result(ack_payload)
+                        if peer_sent_shutdown:
+                            await self.close_tunnel(source_id, preserve_pin=True)
                         return
                     queue = self._incoming_queues.setdefault(source_id, asyncio.Queue())
                     await queue.put(msg_obj)
@@ -801,6 +953,8 @@ class RelayTunnelClient:
                         asyncio.create_task(self._dispatch_incoming_request(source_id, msg_obj))
                 except Exception as de:
                     logger.warning("Failed parsing decrypted message from [%s]: %s", source_id, de)
+            if peer_sent_shutdown:
+                await self.close_tunnel(source_id, preserve_pin=True)
 
     async def _send_file_ack(self, target_id: str, payload: Dict[str, Any]) -> None:
         try:
@@ -1007,9 +1161,22 @@ class RelayTunnelClient:
         """Asynchronously dispatch an incoming request and return the response."""
         if not self.request_dispatcher:
             return
+        dispatch_key = (source_id, str(req.id or ""))
+        self._dispatching_pairs.add(dispatch_key)
         try:
             resp = await self.request_dispatcher(source_id, req)
             if isinstance(resp, SnowMessage):
                 await self.send_message(source_id, resp)
+                if (
+                    req.action in ("pair_request", "pair_verify")
+                    and resp.type == MessageType.RESPONSE
+                    and isinstance(resp.payload, dict)
+                    and resp.payload.get("status") == "success"
+                ):
+                    # Ephemeral bootstrap tunnel closes cleanly AFTER pair response transmission,
+                    # preserving the pinned fingerprint so the peer's next E2E tunnel connects cleanly.
+                    await self.close_tunnel(source_id, preserve_pin=True)
         except Exception as exc:
             logger.warning("Error dispatching incoming relay request from [%s]: %s", source_id, exc)
+        finally:
+            self._dispatching_pairs.discard(dispatch_key)

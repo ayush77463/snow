@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import html
 import inspect
@@ -29,7 +30,12 @@ from aiohttp import web
 
 from snow import __version__ as SNOW_VERSION
 from snow.mcp.bridge import SnowMcpBridge
-from snow.mcp.oauth import OAuthServer
+from snow.mcp.oauth import (
+    OAuthServer,
+    VALID_TOKEN_ENDPOINT_AUTH_METHODS,
+    validate_oauth_redirect_uri,
+    validate_oauth_scopes,
+)
 from snow.mcp.registry import get_capability_metadata, list_capabilities
 from snow.mcp.server import create_snow_mcp_server
 
@@ -256,6 +262,30 @@ class RemoteMcpGateway:
         self.oauth_server.issuer = self.issuer
         logger.info("Synchronized Remote MCP Gateway public URL: %s (issuer=%s)", self.public_url, self.issuer)
 
+    def _resolve_request_issuer(self, request: web.Request) -> str:
+        """Resolve canonical issuer/base URL dynamically from trusted Render Hub forwarded headers."""
+        direct_ip = get_client_ip(request, trusted_proxies=None)
+        is_trusted_proxy = direct_ip in self.trusted_proxies
+        if is_trusted_proxy:
+            fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+            raw_prefix = (request.headers.get("X-Forwarded-Prefix") or "").strip().rstrip("/")
+            clean_prefix = (
+                raw_prefix
+                if re.match(r"^/u/(SNW-NET-[A-F0-9]{8}|SNW-[A-Z0-9]{4}-[A-Z0-9]{4})$", raw_prefix)
+                else ""
+            )
+            if fwd_host:
+                proto = fwd_proto if fwd_proto in ("http", "https") else (
+                    "https" if self.issuer.startswith("https://") else "http"
+                )
+                return f"{proto}://{fwd_host}{clean_prefix}".rstrip("/")
+            if clean_prefix:
+                parsed = urllib.parse.urlparse(self.issuer)
+                if parsed.scheme and parsed.netloc:
+                    return f"{parsed.scheme}://{parsed.netloc}{clean_prefix}".rstrip("/")
+        return self.issuer
+
     @web.middleware
     async def _security_middleware(self, request: web.Request, handler: Any) -> web.Response:
         """Enforce DNS-rebinding protection and Origin validation."""
@@ -272,6 +302,26 @@ class RemoteMcpGateway:
         # Check peer IP if behind trusted reverse proxy
         direct_ip = get_client_ip(request, trusted_proxies=None)
         is_trusted_proxy = direct_ip in self.trusted_proxies
+        if is_trusted_proxy:
+            allowed_base_hosts.add("snow-relay.onrender.com")
+            hub_candidates: list[str] = []
+            for env_key in ("SNOW_RELAY_URL", "SNOW_DEFAULT_HUB_URL"):
+                raw_env = (os.environ.get(env_key) or "").strip()
+                if raw_env:
+                    hub_candidates.append(raw_env)
+            try:
+                from snow.core.config import resolve_default_hub_url
+                cap_eng = getattr(self.bridge, "capability_engine", None)
+                db_mgr = getattr(cap_eng, "db_manager", None) if cap_eng else None
+                resolved_hub = resolve_default_hub_url(db_manager=db_mgr)
+                if resolved_hub:
+                    hub_candidates.append(resolved_hub)
+            except Exception:
+                pass
+            for cand in hub_candidates:
+                parsed_cand = urllib.parse.urlparse(cand if "://" in cand else f"https://{cand}")
+                if parsed_cand.hostname:
+                    allowed_base_hosts.add(parsed_cand.hostname.lower())
 
         host_header = request.headers.get("Host", "")
         forwarded_host = request.headers.get("X-Forwarded-Host", "") if is_trusted_proxy else ""
@@ -391,10 +441,12 @@ class RemoteMcpGateway:
     # -------------------------------------------------------------------------
 
     async def handle_well_known_protected_resource(self, request: web.Request) -> web.Response:
-        return web.json_response(self.oauth_server.get_protected_resource_metadata())
+        req_issuer = self._resolve_request_issuer(request)
+        return web.json_response(self.oauth_server.get_protected_resource_metadata(issuer=req_issuer))
 
     async def handle_well_known_authorization_server(self, request: web.Request) -> web.Response:
-        return web.json_response(self.oauth_server.get_authorization_server_metadata())
+        req_issuer = self._resolve_request_issuer(request)
+        return web.json_response(self.oauth_server.get_authorization_server_metadata(issuer=req_issuer))
 
     async def handle_oauth_register(self, request: web.Request) -> web.Response:
         """RFC 7591 Dynamic Client Registration with bounded rate limiting."""
@@ -415,16 +467,53 @@ class RemoteMcpGateway:
             body = await request.json()
         except Exception:
             body = {}
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"error": "invalid_client_metadata", "error_description": "Registration payload must be a JSON object."},
+                status=400,
+            )
         client_name = body.get("client_name", "AI Assistant Client")
         redirect_uris = body.get("redirect_uris", ["http://127.0.0.1", "http://localhost", "urn:ietf:wg:oauth:2.0:oob"])
-        scope = body.get("scope", "snow:mcp")
-        is_confidential = body.get("token_endpoint_auth_method") == "client_secret_post"
+        if not isinstance(redirect_uris, list) or not redirect_uris:
+            return web.json_response(
+                {"error": "invalid_redirect_uri", "error_description": "redirect_uris must be a non-empty list."},
+                status=400,
+            )
+        clean_redirect_uris: list[str] = []
+        for raw_u in redirect_uris:
+            ok_u, u_err = validate_oauth_redirect_uri(raw_u)
+            if not ok_u:
+                return web.json_response(
+                    {"error": "invalid_redirect_uri", "error_description": u_err},
+                    status=400,
+                )
+            clean_redirect_uris.append(str(raw_u).strip())
+
+        raw_scope = body.get("scope", "snow:mcp")
+        ok_sc, clean_scope, sc_err = validate_oauth_scopes(raw_scope)
+        if not ok_sc:
+            return web.json_response(
+                {"error": "invalid_scope", "error_description": sc_err},
+                status=400,
+            )
+
+        auth_method = str(body.get("token_endpoint_auth_method") or "none").strip()
+        if auth_method not in VALID_TOKEN_ENDPOINT_AUTH_METHODS:
+            return web.json_response(
+                {
+                    "error": "invalid_client_metadata",
+                    "error_description": f"Unsupported token_endpoint_auth_method '{auth_method}'.",
+                },
+                status=400,
+            )
+        is_confidential = auth_method in ("client_secret_post", "client_secret_basic")
 
         res = self.oauth_server.register_client(
             client_name=client_name,
-            redirect_uris=redirect_uris,
-            scope=scope,
+            redirect_uris=clean_redirect_uris,
+            scope=clean_scope,
             is_confidential=is_confidential,
+            token_endpoint_auth_method=auth_method,
         )
         return web.json_response(res, status=201)
 
@@ -497,7 +586,13 @@ class RemoteMcpGateway:
                 status=400,
             )
 
-        # Exact matching of redirect URI
+        # Exact matching & security validation of redirect URI
+        ok_uri, uri_err = validate_oauth_redirect_uri(redirect_uri)
+        if not ok_uri:
+            return web.json_response(
+                {"error": "invalid_request", "error_description": uri_err},
+                status=400,
+            )
         if redirect_uri not in client.redirect_uris:
             return web.json_response(
                 {
@@ -513,14 +608,14 @@ class RemoteMcpGateway:
                 status=400,
             )
 
-        # Validate scopes
-        supported_scopes = {"snow:mcp", "read", "write"}
-        requested_scopes = set(scope.split()) if scope else {"snow:mcp"}
-        if not requested_scopes.issubset(supported_scopes):
+        # Validate scopes (OAuth 2.1 + OIDC + MCP scopes)
+        ok_sc, norm_scope, sc_err = validate_oauth_scopes(scope)
+        if not ok_sc:
             return web.json_response(
-                {"error": "invalid_scope", "error_description": f"Requested unauthorized or unsupported scope '{scope}'"},
+                {"error": "invalid_scope", "error_description": sc_err},
                 status=400,
             )
+        scope = norm_scope
 
         # If GET request from browser: render interactive owner consent challenge screen
         if request.method == "GET":
@@ -1022,6 +1117,31 @@ class RemoteMcpGateway:
         client_id = body.get("client_id")
         client_secret = body.get("client_secret")
 
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header[:6].lower() == "basic ":
+            raw_b64 = auth_header[6:].strip()
+            try:
+                decoded_creds = base64.b64decode(raw_b64, validate=True).decode("utf-8")
+                if ":" not in decoded_creds:
+                    raise ValueError("Missing ':' separator")
+                raw_basic_id, raw_basic_sec = decoded_creds.split(":", 1)
+                basic_id = urllib.parse.unquote_plus(raw_basic_id)
+                basic_sec = urllib.parse.unquote_plus(raw_basic_sec)
+            except Exception:
+                return web.json_response(
+                    {"error": "invalid_client", "error_description": "Malformed Basic authorization header."},
+                    status=401,
+                    headers={"WWW-Authenticate": "Basic"},
+                )
+            if client_id and client_id != basic_id:
+                return web.json_response(
+                    {"error": "invalid_request", "error_description": "Conflicting client_id in Basic header and body."},
+                    status=400,
+                )
+            client_id = client_id or basic_id
+            if client_secret is None:
+                client_secret = basic_sec
+
         if not client_id:
             return web.json_response(
                 {"error": "invalid_request", "error_description": "Missing client_id"}, status=400
@@ -1086,7 +1206,7 @@ class RemoteMcpGateway:
         """Handle incoming MCP JSON-RPC 2.0 requests over Streamable HTTP."""
         is_authed, auth_err = self._verify_mcp_auth(request)
         if not is_authed:
-            auth_resource = f"{self.issuer}/.well-known/oauth-protected-resource"
+            auth_resource = f"{self._resolve_request_issuer(request)}/.well-known/oauth-protected-resource"
             return web.Response(
                 status=401,
                 headers={
@@ -1295,6 +1415,8 @@ class RemoteMcpGateway:
             try:
                 # Dispatch execution through FastMCP server (which routes to bridge with AI_MCP principal)
                 tool_result = await self.fastmcp_server.call_tool(tool_name, arguments)
+                if isinstance(tool_result, tuple) and tool_result:
+                    tool_result = tool_result[0]
                 # Parse or normalize result
                 result_text = ""
                 is_error = False
@@ -1431,6 +1553,27 @@ class RemoteMcpGateway:
 
     async def handle_mcp_get_sse(self, request: web.Request) -> web.StreamResponse:
         """Server-Sent Events endpoint for MCP client notifications."""
+        direct_ip = get_client_ip(request, trusted_proxies=None)
+        is_trusted_proxy = direct_ip in self.trusted_proxies
+        if is_trusted_proxy and (
+            request.headers.get("X-Forwarded-Prefix")
+            or request.headers.get("X-Snow-Device-Snow-Id")
+            or request.headers.get("X-Snow-Network-Id")
+        ):
+            return web.json_response(
+                {
+                    "error": "method_not_allowed",
+                    "message": "SSE GET on /mcp is disabled over Render Hub; use POST /mcp.",
+                },
+                status=405,
+                headers={
+                    "Allow": "POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version",
+                },
+            )
+
         is_authed, auth_err = self._verify_mcp_auth(request)
         if not is_authed:
             return web.Response(status=401, text=f"Unauthorized: {auth_err}")
@@ -1470,7 +1613,7 @@ class RemoteMcpGateway:
         await response.prepare(request)
 
         # Send initial endpoint event
-        endpoint_event = f"event: endpoint\ndata: {self.issuer}/mcp\n\n"
+        endpoint_event = f"event: endpoint\ndata: {self._resolve_request_issuer(request)}/mcp\n\n"
         await response.write(endpoint_event.encode("utf-8"))
 
         # Keep alive

@@ -150,6 +150,9 @@ fun SettingsScreen(
     onToggleAndroidRemoteMcp: (Boolean) -> Unit = {},
     androidMcpConnected: Boolean = false,
     androidMcpError: String? = null,
+    androidMcpHubConnected: Boolean = androidMcpConnected,
+    androidMcpEndpointRegistered: Boolean = androidMcpConnected,
+    androidMcpSessionInitialized: Boolean = false,
     authorizedOAuthClients: List<org.snow.mcp.AuthorizedOAuthClientSummary> = emptyList(),
     onRevokeOAuthClient: (String) -> Unit = {},
     pairedPeersCount: Int = 0,
@@ -287,20 +290,32 @@ fun SettingsScreen(
                 remoteAiLinkUrl.orEmpty()
             }
             val cleanMcpError = androidMcpError?.trim()?.takeIf { it.isNotBlank() }
-            val isConnecting = androidRemoteMcpEnabled && !androidMcpConnected && cleanMcpError == null
-            val mcpStatusHint = if (androidRemoteMcpEnabled && !androidMcpConnected) {
-                val lowerErr = cleanMcpError?.lowercase().orEmpty()
-                when {
-                    lowerErr.isEmpty() -> "Connecting to Render Hub..."
-                    "timed out" in lowerErr || "timeout" in lowerErr -> "Hub waking up — retrying connection automatically."
-                    "corrupt" in lowerErr || "cryptographic identity" in lowerErr -> "Device identity requires recovery."
-                    "rejected" in lowerErr || "unauthorized" in lowerErr || "401" in lowerErr || "403" in lowerErr ->
-                        "Hub authentication expired — retrying session."
-                    "invalid render hub url" in lowerErr -> "Invalid Render Hub URL configured."
-                    else -> "Hub unreachable — retrying automatically."
+            val isHubOnline = androidRemoteMcpEnabled && (androidMcpHubConnected || androidMcpConnected)
+            val isEndpointRegistered = isHubOnline && androidMcpEndpointRegistered
+            val isClientSessionActive = isEndpointRegistered && androidMcpSessionInitialized
+            val isConnecting = androidRemoteMcpEnabled && !isHubOnline && cleanMcpError == null
+            val mcpStatusHint = when {
+                !androidRemoteMcpEnabled -> null
+                isClientSessionActive ->
+                    "Hub connected • AI client initialized (${authorizedOAuthClients.size} authorized)"
+                isEndpointRegistered && authorizedOAuthClients.isNotEmpty() ->
+                    "Hub registered (${authorizedOAuthClients.size} authorized) — awaiting active MCP client session."
+                isEndpointRegistered ->
+                    "Endpoint registered on Hub — no AI assistant connected yet."
+                isHubOnline ->
+                    "Connected to Render Hub — registering MCP endpoint..."
+                else -> {
+                    val lowerErr = cleanMcpError?.lowercase().orEmpty()
+                    when {
+                        lowerErr.isEmpty() -> "Connecting to Render Hub..."
+                        "timed out" in lowerErr || "timeout" in lowerErr -> "Hub waking up — retrying connection automatically."
+                        "corrupt" in lowerErr || "cryptographic identity" in lowerErr -> "Device identity requires recovery."
+                        "rejected" in lowerErr || "unauthorized" in lowerErr || "401" in lowerErr || "403" in lowerErr ->
+                            "Hub authentication expired — retrying session."
+                        "invalid render hub url" in lowerErr -> "Invalid Render Hub URL configured."
+                        else -> "Hub unreachable — retrying automatically."
+                    }
                 }
-            } else {
-                null
             }
             SnowSectionHeader(title = "Remote AI Link")
             SnowCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
@@ -322,13 +337,16 @@ fun SettingsScreen(
                             )
                             val statusBadgeType = when {
                                 !androidRemoteMcpEnabled -> SnowBadgeType.STANDBY
-                                androidMcpConnected -> SnowBadgeType.CONNECTED
-                                isConnecting -> SnowBadgeType.PROCESSING
+                                isClientSessionActive -> SnowBadgeType.CONNECTED
+                                isEndpointRegistered -> SnowBadgeType.STANDBY
+                                isConnecting || isHubOnline -> SnowBadgeType.PROCESSING
                                 else -> SnowBadgeType.ERROR
                             }
                             val statusLabel = when {
                                 !androidRemoteMcpEnabled -> "OFF"
-                                androidMcpConnected -> "ACTIVE"
+                                isClientSessionActive -> "ACTIVE"
+                                isEndpointRegistered -> "READY"
+                                isHubOnline -> "REGISTERING"
                                 isConnecting -> "CONNECTING"
                                 else -> "OFFLINE"
                             }
@@ -351,7 +369,7 @@ fun SettingsScreen(
                         Text(
                             text = mcpStatusHint,
                             style = SnowTypography.bodySmall,
-                            color = if (isConnecting) colors.textSecondary else Color(0xFFEF4444)
+                            color = if (!isHubOnline && !isConnecting) Color(0xFFEF4444) else colors.textSecondary
                         )
                     }
 

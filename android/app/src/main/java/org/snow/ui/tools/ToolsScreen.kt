@@ -1621,27 +1621,6 @@ private fun ScreenToolView(
             }
         }
 
-        // 3. One-Time Screen Capture Card (consolidated cleanly from Media into Screen)
-        SnowCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "ONE-TIME SCREEN CAPTURE",
-                    style = SnowTypography.labelSmall.copy(letterSpacing = 1.sp),
-                    color = colors.textMuted
-                )
-                Text(
-                    text = "Screen Snapshot Consent",
-                    style = SnowTypography.titleSmall,
-                    color = colors.textPrimary
-                )
-                Text(
-                    text = "One-time screen captures requested by an authorized PC or peer host prompt explicitly via Android MediaProjection before capturing a single PNG over HTTPS.",
-                    style = SnowTypography.bodySmall,
-                    color = colors.textSecondary
-                )
-            }
-        }
-
         Spacer(modifier = Modifier.height(16.dp))
     }
 

@@ -14,6 +14,7 @@ Routing Tiers:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from pathlib import Path
 import time
@@ -48,6 +49,7 @@ from snow.network.transport import (
     normalize_transport_mode,
     normalize_transport_type,
     sanitize_transport_error,
+    to_public_transport_mode,
     transport_badge_for,
     transport_priority_for,
 )
@@ -551,6 +553,7 @@ CONTROL_PLANE_EXEMPT_EXACT: frozenset[str] = frozenset({
     "clipboard_ack",
     "pair_request",
     "pair_verify",
+    "transport_mode_sync",
 })
 CONTROL_PLANE_EXEMPT_PREFIXES: tuple[str, ...] = (
     "approval_",
@@ -573,7 +576,8 @@ def is_inbound_capability_allowed_by_profile(
         except Exception:
             raw_profile = None
     eff_profile = raw_profile if (isinstance(raw_profile, str) and raw_profile.strip()) else "full_control"
-    return is_action_allowed_by_profile(eff_profile, act), eff_profile
+    check_act = "desktop_clipboard_set" if act == "clipboard_push" else act
+    return is_action_allowed_by_profile(eff_profile, check_act), eff_profile
 
 
 def classify_transport_badge(
@@ -1063,6 +1067,18 @@ class SessionRouter:
             if not relay_ok:
                 self.mark_route_unavailable(clean_id, ttype, "Remote relay is not connected.")
                 return False, cmap[ttype], None
+            if verify_ping and inspect.iscoroutinefunction(getattr(self.relay_client, "initiate_e2e_tunnel", None)):
+                tunnels = getattr(self.relay_client, "_tunnels", None)
+                tun = tunnels.get(clean_id) if isinstance(tunnels, dict) else None
+                if tun is None or not getattr(tun, "handshake_done", False):
+                    try:
+                        e2e_ok = await self.relay_client.initiate_e2e_tunnel(clean_id, timeout=5.0)
+                    except Exception as e2e_exc:
+                        e2e_ok = False
+                        logger.debug("E2E relay tunnel probe failed for [%s]: %s", clean_id, e2e_exc)
+                    if not e2e_ok:
+                        self.mark_route_unavailable(clean_id, ttype, "E2E relay tunnel handshake failed.")
+                        return False, cmap[ttype], None
             verified = self.mark_route_verified(clean_id, ttype, host="relay", port=443, direction="relay")
             return True, verified, None
 
@@ -1248,12 +1264,81 @@ class SessionRouter:
             "error": "No fallback route is currently reachable.",
         }
 
+    async def _push_transport_mode_sync(
+        self,
+        device_id: str,
+        backend_mode: str,
+        active_transport: Optional[str],
+        *,
+        timeout: float = 2.0,
+    ) -> bool:
+        """Push bilateral transport_mode_sync notification to a connected peer."""
+        local_id = "desktop-core"
+        ws_srv = getattr(self, "ws_server", None)
+        if ws_srv is not None:
+            ident = getattr(ws_srv, "device_identity", None)
+            if ident is not None and getattr(ident, "device_id", None):
+                local_id = str(ident.device_id)
+        sync_data: dict[str, Any] = {
+            "mode": to_public_transport_mode(backend_mode),
+            "backend_mode": backend_mode,
+            "device_id": local_id,
+            "target_device_id": device_id,
+            "active_transport": active_transport,
+            "active_public_transport": to_public_transport_mode(active_transport) if active_transport else None,
+        }
+
+        if ws_srv is not None and getattr(ws_srv, "_is_running", False):
+            sess_mgr = getattr(ws_srv, "session_manager", None)
+            conn_mgr = getattr(ws_srv, "connection_manager", None)
+            sess = sess_mgr.get_session_by_device(device_id) if sess_mgr else None
+            if sess and getattr(sess, "connection_id", None) and conn_mgr:
+                conn = conn_mgr.get(sess.connection_id)
+                if conn and getattr(conn, "is_active", False):
+                    try:
+                        await ws_srv.send_request(
+                            sess.connection_id,
+                            "transport_mode_sync",
+                            sync_data,
+                            timeout=timeout,
+                        )
+                        return True
+                    except Exception as exc:
+                        logger.debug("WSS transport_mode_sync push to [%s] note: %s", device_id, exc)
+
+        out_client = self._outbound_clients.get(device_id)
+        if out_client is not None and getattr(out_client, "is_connected", False) and inspect.iscoroutinefunction(getattr(out_client, "send_message", None)):
+            try:
+                await out_client.send_message(
+                    SnowMessage.create_request("transport_mode_sync", sync_data),
+                    timeout=timeout,
+                )
+                return True
+            except Exception as exc:
+                logger.debug("Outbound transport_mode_sync push to [%s] note: %s", device_id, exc)
+
+        rc = self.relay_client
+        if self.relay_enabled and rc is not None and getattr(rc, "_is_connected", False):
+            tunnels = getattr(rc, "_tunnels", None)
+            tun = tunnels.get(device_id) if isinstance(tunnels, dict) else None
+            if tun is not None and getattr(tun, "handshake_done", False) and inspect.iscoroutinefunction(getattr(rc, "send_message", None)):
+                try:
+                    await asyncio.wait_for(
+                        rc.send_message(device_id, SnowMessage.create_request("transport_mode_sync", sync_data)),
+                        timeout=timeout,
+                    )
+                    return True
+                except Exception as exc:
+                    logger.debug("Relay transport_mode_sync push to [%s] note: %s", device_id, exc)
+        return False
+
     async def set_manual_transport_mode(
         self,
         device_id: str,
         mode: str,
         *,
         allow_probe: bool = True,
+        push_sync: bool = True,
     ) -> dict[str, Any]:
         """Set Auto/policy/manual transport mode; fails closed if selected manual route is unverified."""
         clean_id = (device_id or "").strip()
@@ -1288,10 +1373,15 @@ class SessionRouter:
                     )
                 else:
                     ok = cand.is_usable()
-                    if ok and allow_probe and target_tt != TransportType.REMOTE_RELAY:
-                        ok, cand, standby_client = await self.probe_candidate_route(
-                            clean_id, target_tt, host=cand.host, port=cand.port, verify_ping=False, force=True
-                        )
+                    if ok and allow_probe:
+                        if target_tt == TransportType.REMOTE_RELAY:
+                            ok, cand, standby_client = await self.probe_candidate_route(
+                                clean_id, target_tt, verify_ping=True, force=True
+                            )
+                        else:
+                            ok, cand, standby_client = await self.probe_candidate_route(
+                                clean_id, target_tt, host=cand.host, port=cand.port, verify_ping=False, force=True
+                            )
 
                 if not ok:
                     return {
@@ -1304,6 +1394,9 @@ class SessionRouter:
                         "active_transport": prev_active.value if prev_active else None,
                         "transport_state": self.get_device_transport_state(clean_id),
                     }
+
+                if push_sync:
+                    await self._push_transport_mode_sync(clean_id, norm_mode, target_tt.value)
 
                 async with self._get_device_lock(clean_id):
                     if standby_client is not None:
@@ -1333,6 +1426,7 @@ class SessionRouter:
                 "status": "MODE_UPDATED",
                 "device_id": clean_id,
                 "mode": norm_mode,
+                "public_mode": to_public_transport_mode(norm_mode),
                 "active_transport": target_tt.value,
                 "transport_badge": transport_badge_for(target_tt),
                 "transport_state": self.get_device_transport_state(clean_id),
@@ -1340,7 +1434,9 @@ class SessionRouter:
 
         # Policy / Auto modes: "auto", "local_only", "remote_only"
         if norm_mode == "remote_only":
-            ok, cand, _ = await self.probe_candidate_route(clean_id, TransportType.REMOTE_RELAY, verify_ping=False, force=True)
+            ok, cand, _ = await self.probe_candidate_route(
+                clean_id, TransportType.REMOTE_RELAY, verify_ping=allow_probe, force=True
+            )
             if not ok:
                 return {
                     "success": False,
@@ -1395,11 +1491,14 @@ class SessionRouter:
 
         self._last_switch_reason[clean_id] = f"Policy mode set to {norm_mode}"
         cur_active = self._active_route_type.get(clean_id)
+        if push_sync:
+            await self._push_transport_mode_sync(clean_id, norm_mode, cur_active.value if cur_active else None)
         return {
             "success": True,
             "status": "MODE_UPDATED",
             "device_id": clean_id,
             "mode": norm_mode,
+            "public_mode": to_public_transport_mode(norm_mode),
             "active_transport": cur_active.value if cur_active else None,
             "transport_state": self.get_device_transport_state(clean_id),
         }

@@ -652,6 +652,7 @@ class UsbWatcher:
 
     MIN_POLL_INTERVAL: float = 8.0
     MAX_POLL_INTERVAL: float = 20.0
+    FALLBACK_POLL_INTERVAL: float = 2.0
     DEFAULT_REPAIR_CHECK_POLLS: int = 4
 
     def __init__(
@@ -667,6 +668,7 @@ class UsbWatcher:
         repair_check_polls: int = DEFAULT_REPAIR_CHECK_POLLS,
     ) -> None:
         self.port = port
+        self._explicit_poll_interval: Optional[float] = poll_interval
         self.base_interval = poll_interval if poll_interval is not None else self.MIN_POLL_INTERVAL
         self.current_interval = self.base_interval
         self.adb_bin = adb_bin or find_adb_binary()
@@ -677,6 +679,10 @@ class UsbWatcher:
         self.on_usb_detached = on_usb_detached
         self.repair_check_polls = max(2, int(repair_check_polls))
         self._task: Optional[asyncio.Task] = None
+        self._track_task: Optional[asyncio.Task] = None
+        self._track_proc: Optional[asyncio.subprocess.Process] = None
+        self._track_active: bool = False
+        self._wake_event: Optional[asyncio.Event] = None
         self._running: bool = False
         self._paused: bool = False
         self._configured_serials: set[str] = set()
@@ -704,6 +710,8 @@ class UsbWatcher:
         """Resume USB polling when restoring from system pause mode."""
         self._paused = False
         self.current_interval = self.base_interval
+        if self._wake_event is not None:
+            self._wake_event.set()
         logger.info("UsbWatcher monitoring resumed.")
 
     @property
@@ -712,23 +720,54 @@ class UsbWatcher:
         return self._paused
 
     async def start(self) -> None:
-        """Start the USB device monitoring background loop."""
+        """Start the USB device monitoring background loop and event-driven adb track-devices."""
         if self._running:
             return
         self._running = True
+        self._wake_event = asyncio.Event()
         self._task = asyncio.create_task(self._monitor_loop(), name="snow_usb_watcher")
+        self._track_task = asyncio.create_task(self._track_devices_loop(), name="snow_usb_track_devices")
         logger.info("UsbWatcher started (base_interval=%.1fs, port=%d)", self.base_interval, self.port)
+
+    async def _terminate_track_proc(self) -> None:
+        proc = self._track_proc
+        self._track_proc = None
+        self._track_active = False
+        if proc is None:
+            return
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
     async def stop(self) -> None:
         """Stop the USB device monitoring loop and clean up SNOW-owned forward mappings."""
         self._running = False
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        self._task = None
+        if self._wake_event is not None:
+            self._wake_event.set()
+        await self._terminate_track_proc()
+        for t_attr in ("_track_task", "_task"):
+            t = getattr(self, t_attr, None)
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            setattr(self, t_attr, None)
         if self._owned_forwards:
             bin_path = self.adb_bin or find_adb_binary()
             for serial, owned in list(self._owned_forwards.items()):
@@ -742,6 +781,76 @@ class UsbWatcher:
         self._serial_poll_counts.clear()
         logger.info("UsbWatcher stopped cleanly.")
 
+    async def _track_devices_loop(self) -> None:
+        """Stream `adb track-devices` stdout for sub-second USB attach/detach wakeups."""
+        while self._running:
+            if self._paused:
+                try:
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    break
+                continue
+
+            bin_path = self.adb_bin or find_adb_binary()
+            if not bin_path:
+                self._track_active = False
+                try:
+                    await asyncio.sleep(self.FALLBACK_POLL_INTERVAL)
+                except asyncio.CancelledError:
+                    break
+                continue
+
+            proc: Optional[asyncio.subprocess.Process] = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    str(bin_path),
+                    "track-devices",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **get_no_window_subprocess_kwargs(),
+                )
+                self._track_proc = proc
+                self._track_active = True
+
+                while self._running and proc.stdout is not None:
+                    try:
+                        header = await proc.stdout.readexactly(4)
+                    except asyncio.IncompleteReadError:
+                        break
+                    hdr_txt = header.decode("ascii", errors="ignore")
+                    if len(hdr_txt) == 4 and all(c in "0123456789abcdefABCDEF" for c in hdr_txt):
+                        payload_len = int(hdr_txt, 16)
+                        if payload_len > 0:
+                            try:
+                                await proc.stdout.readexactly(payload_len)
+                            except asyncio.IncompleteReadError:
+                                break
+                    else:
+                        await proc.stdout.readline()
+                    if not self._paused and self._wake_event is not None:
+                        self._wake_event.set()
+            except asyncio.CancelledError:
+                await self._terminate_track_proc()
+                break
+            except Exception as exc:
+                logger.debug("adb track-devices unavailable/exited, using fallback polling: %s", exc)
+            finally:
+                if self._track_proc is proc:
+                    await self._terminate_track_proc()
+                elif proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+            if not self._running:
+                break
+            try:
+                await asyncio.sleep(self.FALLBACK_POLL_INTERVAL)
+            except asyncio.CancelledError:
+                break
+
     async def _notify_callback(self, cb: Optional[Any], *args: Any) -> None:
         if cb is None:
             return
@@ -753,7 +862,9 @@ class UsbWatcher:
             logger.debug("UsbWatcher callback error: %s", exc)
 
     async def _monitor_loop(self) -> None:
-        """Periodic non-blocking check of USB devices and reverse mappings with adaptive backoff."""
+        """Event-driven + periodic non-blocking check of USB devices and reverse mappings."""
+        if self._wake_event is None:
+            self._wake_event = asyncio.Event()
         while self._running:
             if self._paused:
                 try:
@@ -762,6 +873,7 @@ class UsbWatcher:
                     break
                 continue
 
+            self._wake_event.clear()
             state_changed = False
             try:
                 state_changed = await self._poll_once()
@@ -775,8 +887,15 @@ class UsbWatcher:
             else:
                 self.current_interval = min(self.current_interval * 1.5, self.MAX_POLL_INTERVAL)
 
+            wait_timeout = (
+                self.current_interval
+                if (self._explicit_poll_interval is not None or self._track_active)
+                else min(self.current_interval, self.FALLBACK_POLL_INTERVAL)
+            )
             try:
-                await asyncio.sleep(self.current_interval)
+                await asyncio.wait_for(self._wake_event.wait(), timeout=wait_timeout)
+            except asyncio.TimeoutError:
+                pass
             except asyncio.CancelledError:
                 break
 

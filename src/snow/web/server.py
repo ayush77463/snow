@@ -2003,7 +2003,7 @@ class SnowWebServer:
         if not device_id:
             return web.json_response({"success": False, "error": "Missing required field 'device_id'."}, status=400)
 
-        from snow.network.transport import VALID_TRANSPORT_MODES, normalize_transport_mode
+        from snow.network.transport import VALID_TRANSPORT_MODES, normalize_transport_mode, to_public_transport_mode
         norm_mode = normalize_transport_mode(raw_mode)
         if not norm_mode:
             return web.json_response(
@@ -2024,6 +2024,22 @@ class SnowWebServer:
         if not isinstance(res, dict):
             return web.json_response({"success": False, "error": "Unexpected bridge response."}, status=500)
         if res.get("success"):
+            pub_mode = to_public_transport_mode(norm_mode)
+            res = dict(res)
+            res.setdefault("public_mode", pub_mode)
+            if isinstance(res.get("data"), dict):
+                res["data"] = {**res["data"], "public_mode": res["data"].get("public_mode") or pub_mode}
+            cs = getattr(self, "core_server", None)
+            if cs is not None:
+                sr = getattr(cs, "session_router", None)
+                if sr is not None and hasattr(sr, "_push_transport_mode_sync") and not res.get("synced_peer"):
+                    try:
+                        active_tt = res.get("active_transport") or (
+                            res.get("data", {}).get("active_transport") if isinstance(res.get("data"), dict) else None
+                        )
+                        await sr._push_transport_mode_sync(device_id, norm_mode, active_tt)
+                    except Exception:
+                        pass
             return web.json_response(res, status=200)
         status_name = str(res.get("status") or "").upper()
         http_code = (

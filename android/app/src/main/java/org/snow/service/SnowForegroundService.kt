@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -17,6 +19,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -266,6 +269,8 @@ class SnowForegroundService : Service() {
 
     private var usbPromotionJob: kotlinx.coroutines.Job? = null
     private var usbFallbackJob: kotlinx.coroutines.Job? = null
+    private var usbBurstJob: kotlinx.coroutines.Job? = null
+    private var usbBroadcastReceiver: BroadcastReceiver? = null
 
     internal var clockMsProvider: () -> Long = { System.currentTimeMillis() }
 
@@ -301,9 +306,16 @@ class SnowForegroundService : Service() {
             applicationContext,
             prefName = "snow_relay_security"
         )
+        val repo = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+        val prefs = getSharedPreferences(org.snow.ui.SnowUiRepository.PREFS_SETTINGS, Context.MODE_PRIVATE)
+        val allNetworkIds = repo.getAllEffectiveNetworkIds()
+        val peerSnowIds = repo.getAllPairedPeerSnowIds()
+        val routingDigest = "${allNetworkIds.joinToString(",")}|${peerSnowIds.joinToString(",")}"
         val cachedExpMs = relaySecurityPrefs.getLong(PREF_RELAY_HUB_TOKEN_EXPIRES_AT, 0L)
         val rawCachedHub = relaySecurityPrefs.getString(PREF_RELAY_HUB_TOKEN, null)
-        val validCachedHub = if (cachedExpMs > 0L && clockMsProvider() + 30_000L >= cachedExpMs) null else rawCachedHub
+        val cachedDigest = relaySecurityPrefs.getString("relay_routing_digest", null)
+        val digestStale = cachedDigest != null && cachedDigest != routingDigest
+        val validCachedHub = if (digestStale || (cachedExpMs > 0L && clockMsProvider() + 30_000L >= cachedExpMs)) null else rawCachedHub
         val effectiveHubToken = overrideHubToken?.trim()?.takeIf { it.isNotBlank() } ?: validCachedHub
         val authMaterial = resolveEffectiveRelayAuth(
             ticket = relayTokenStorage.getToken(),
@@ -314,9 +326,6 @@ class SnowForegroundService : Service() {
             SafeLog.i("SnowForegroundService", "Remote relay standby: awaiting Render Hub hub_token or pairing credentials.")
             return null to "No usable relay credentials available (awaiting Render Hub session or pairing credentials)."
         }
-        val repo = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
-        val prefs = getSharedPreferences(org.snow.ui.SnowUiRepository.PREFS_SETTINGS, Context.MODE_PRIVATE)
-        val allNetworkIds = repo.getAllEffectiveNetworkIds()
         val savedNetId = overrideNetworkId?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
             ?: allNetworkIds.firstOrNull()
             ?: repo.getEffectiveNetworkId()?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
@@ -328,9 +337,6 @@ class SnowForegroundService : Service() {
         }
         val configuredTargetPeer = prefs.getString("remote_relay_target_peer", null)?.trim()
         val savedPeers = repo.savedDevices.value
-        val peerSnowIds = savedPeers.mapNotNull {
-            it.snowId?.trim()?.uppercase()?.takeIf { sid -> sid.isNotEmpty() }
-        }.distinct().sorted()
         val explicitTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
             ?: configuredTargetPeer?.takeIf { it.isNotBlank() }
         val singleSavedPeer = if (savedPeers.size == 1) savedPeers.firstOrNull()?.deviceId?.trim() else null
@@ -416,9 +422,7 @@ class SnowForegroundService : Service() {
             hubTokenRefresher = {
                 val curNets = repo.getAllEffectiveNetworkIds()
                 val primNet = curNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
-                val curPeers = repo.savedDevices.value.mapNotNull {
-                    it.snowId?.trim()?.uppercase()?.takeIf { s -> s.isNotEmpty() }
-                }.distinct().sorted()
+                val curPeers = repo.getAllPairedPeerSnowIds()
                 val freshTok = acquireDeviceHubSessionToken(hubBaseForRefresh, primNet, curNets, curPeers)
                 freshTok?.let {
                     org.snow.network.HubSessionAuthMaterial(
@@ -447,12 +451,26 @@ class SnowForegroundService : Service() {
                     put("relay_mode", true)
                     put("relay_source_id", sourceId)
                 }
-                capabilityDispatcher.dispatch(
-                    action = action,
-                    data = enriched,
-                    serverHost = effectiveEndpoint,
-                    defaultTransferPort = defaultTransferPort
-                )
+                when (action.trim().lowercase(java.util.Locale.ROOT)) {
+                    "transport_mode_sync" -> {
+                        val syncRes = repo.handleInboundTransportModeSync(sourceId, enriched)
+                        syncRes to null
+                    }
+                    "desktop_file_stage_download", "file_stage_download", "clipboard_buffer_list", "clipboard_buffer_get" -> {
+                        peerHostManager.clipboardBufferListProvider = { limit ->
+                            repo.exportClipboardBufferMaps(limit)
+                        }
+                        peerHostManager.handleRelayedControlAction(sourceId, action, enriched, capabilityDispatcher)
+                    }
+                    else -> {
+                        capabilityDispatcher.dispatch(
+                            action = action,
+                            data = enriched,
+                            serverHost = effectiveEndpoint,
+                            defaultTransferPort = defaultTransferPort
+                        )
+                    }
+                }
             }
             requestDispatcher = { action, data ->
                 val enriched = LinkedHashMap<String, Any?>(data ?: emptyMap()).apply {
@@ -486,9 +504,7 @@ class SnowForegroundService : Service() {
         hubHttpBase: String,
         networkId: String,
         networkIds: List<String> = SnowUiRepository.getInstance(applicationContext).getAllEffectiveNetworkIds(),
-        peerSnowIds: List<String> = SnowUiRepository.getInstance(applicationContext).savedDevices.value.mapNotNull {
-            it.snowId?.trim()?.uppercase()?.takeIf { s -> s.isNotEmpty() }
-        }.distinct().sorted()
+        peerSnowIds: List<String> = SnowUiRepository.getInstance(applicationContext).getAllPairedPeerSnowIds()
     ): String? = withContext(Dispatchers.IO) {
         val cleanBase = hubHttpBase.trim().trimEnd('/')
         if (!cleanBase.startsWith("https://") && !cleanBase.startsWith("http://")) {
@@ -564,6 +580,7 @@ class SnowForegroundService : Service() {
                     relayPrefs.edit()
                         .putString(PREF_RELAY_HUB_TOKEN, tok)
                         .putLong(PREF_RELAY_HUB_TOKEN_EXPIRES_AT, clockMsProvider() + ttlSec * 1000L)
+                        .putString("relay_routing_digest", "${cleanNets.joinToString(",")}|${cleanPeers.joinToString(",")}")
                         .apply {
                             if (cleanNet.isNotEmpty()) putString(PREF_RELAY_NETWORK_ID, cleanNet)
                         }
@@ -619,6 +636,58 @@ class SnowForegroundService : Service() {
     }
 
     fun startRelay(endpoint: String) {
+        val effectiveEndpoint = resolveEffectiveRelayEndpoint(endpoint)
+        val existing = relayClient
+        val repo = SnowUiRepository.getInstance(applicationContext)
+        val desiredNets = repo.getAllEffectiveNetworkIds()
+        val desiredPeers = repo.getAllPairedPeerSnowIds()
+        val primNet = desiredNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
+
+        if (existing != null &&
+            existing.bootstrapToken.isBlank() &&
+            existing.relayUrl.equals(effectiveEndpoint, ignoreCase = true) &&
+            existing.reachabilityState.value == org.snow.network.ReachabilityState.ONLINE_RELAYED
+        ) {
+            relayConnectJob?.cancel()
+            relayConnectJob = serviceScope.launch(Dispatchers.IO) {
+                val hubBase = toHttpHubBaseUrl(effectiveEndpoint)
+                val needsRefresh = existing.needsRoutingRefresh(desiredNets, desiredPeers)
+                val freshTok = if (hubBase.isNotBlank()) {
+                    acquireDeviceHubSessionToken(hubBase, primNet, desiredNets, desiredPeers)
+                } else null
+                val ok = if (needsRefresh || !freshTok.isNullOrBlank()) {
+                    existing.refreshRoutingOnHub(
+                        hubToken = freshTok.orEmpty(),
+                        networkId = primNet,
+                        networkIds = desiredNets,
+                        peerSnowIds = desiredPeers,
+                        timeoutMs = 8_000L
+                    )
+                } else {
+                    true
+                }
+                if (!ok && isActive && !userDisconnected && relayClient === existing) {
+                    SafeLog.w("SnowForegroundService", "In-band Hub routing refresh failed; recreating relay session.")
+                    stopRelay()
+                    val (rebuilt, _) = createConfiguredRelayClient(
+                        endpoint = effectiveEndpoint,
+                        overrideHubToken = freshTok,
+                        overrideNetworkId = primNet
+                    )
+                    if (rebuilt != null) {
+                        relayClient = rebuilt
+                        rebuilt.connect()
+                    }
+                } else if (ok) {
+                    val targetId = existing.targetPeerId.takeIf { it.isNotBlank() }
+                    if (targetId != null && !existing.isPeerTunnelEstablished(targetId)) {
+                        existing.ensurePeerTunnel(targetId, 6_000L)
+                    }
+                }
+            }
+            return
+        }
+
         stopRelay()
         val (configured, _) = createConfiguredRelayClient(endpoint)
         if (configured != null) {
@@ -626,7 +695,6 @@ class SnowForegroundService : Service() {
             configured.connect()
             return
         }
-        val effectiveEndpoint = resolveEffectiveRelayEndpoint(endpoint)
         if (effectiveEndpoint.isBlank() || (!hasPinnedRelayPeerTarget() && !isStandbyRelayPairingEligible())) {
             return
         }
@@ -638,8 +706,10 @@ class SnowForegroundService : Service() {
             val schedule = org.snow.network.BackoffPolicy.STAGE6C_BATTERY_SCHEDULE_MS
             for (attempt in 0..schedule.size) {
                 if (!isActive || userDisconnected) return@launch
-                val netId = resolveTargetNetworkIdForRelay()
-                val acquiredTok = acquireDeviceHubSessionToken(hubBase, netId)
+                val curNets = repo.getAllEffectiveNetworkIds()
+                val curPeers = repo.getAllPairedPeerSnowIds()
+                val netId = curNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
+                val acquiredTok = acquireDeviceHubSessionToken(hubBase, netId, curNets, curPeers)
                 if (!acquiredTok.isNullOrBlank()) {
                     val (asyncClient, _) = createConfiguredRelayClient(
                         endpoint = effectiveEndpoint,
@@ -661,32 +731,78 @@ class SnowForegroundService : Service() {
     }
 
     /**
-     * Start Remote Relay and await real authenticated hub registration (`ONLINE_RELAYED`) plus E2E TLS handshake.
-     * Fails closed on missing credentials, missing fingerprint, auth rejection, closed socket, or timeout.
+     * Start Remote Relay (or refresh an existing healthy Hub session in-band) and await real
+     * authenticated hub registration (`ONLINE_RELAYED`) plus E2E TLS handshake for [targetDeviceId].
+     * Never tears down healthy tunnels for unrelated peers when adding/verifying a peer.
      */
     suspend fun startRelayAndVerify(
         endpoint: String,
         targetDeviceId: String? = null,
         timeoutMs: Long = 8_000L
     ): Pair<Boolean, String> {
-        stopRelay()
-        var (configured, prepErr) = createConfiguredRelayClient(endpoint, targetDeviceId)
-        if (configured == null) {
-            val effectiveEndpoint = resolveEffectiveRelayEndpoint(endpoint)
-            val hubBase = toHttpHubBaseUrl(effectiveEndpoint)
-            if (hubBase.isNotBlank()) {
-                val netId = resolveTargetNetworkIdForRelay()
-                val freshToken = acquireDeviceHubSessionToken(hubBase, netId)
-                if (!freshToken.isNullOrBlank()) {
-                    val retry = createConfiguredRelayClient(
-                        endpoint = effectiveEndpoint,
-                        targetDeviceId = targetDeviceId,
-                        overrideHubToken = freshToken,
-                        overrideNetworkId = netId
-                    )
-                    configured = retry.first
-                    prepErr = retry.second
+        val effectiveEndpoint = resolveEffectiveRelayEndpoint(endpoint)
+        val repo = SnowUiRepository.getInstance(applicationContext)
+        val allNets = repo.getAllEffectiveNetworkIds()
+        val allPeers = repo.getAllPairedPeerSnowIds()
+        val netId = allNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
+        val desiredTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val hubBase = toHttpHubBaseUrl(effectiveEndpoint)
+
+        val existing = relayClient
+        if (existing != null &&
+            existing.bootstrapToken.isBlank() &&
+            existing.relayUrl.equals(effectiveEndpoint, ignoreCase = true) &&
+            existing.reachabilityState.value == org.snow.network.ReachabilityState.ONLINE_RELAYED
+        ) {
+            val startMs = clockMsProvider()
+            val needsRefresh = existing.needsRoutingRefresh(allNets, allPeers)
+            val freshTok = if (hubBase.isNotBlank()) {
+                acquireDeviceHubSessionToken(hubBase, netId, allNets, allPeers)
+            } else null
+            val routingOk = if (needsRefresh || !freshTok.isNullOrBlank()) {
+                existing.refreshRoutingOnHub(
+                    hubToken = freshTok.orEmpty(),
+                    networkId = netId,
+                    networkIds = allNets,
+                    peerSnowIds = allPeers,
+                    timeoutMs = timeoutMs.coerceAtLeast(1_500L)
+                )
+            } else {
+                true
+            }
+            if (routingOk) {
+                if (desiredTarget != null) {
+                    val elapsed = (clockMsProvider() - startMs).coerceAtLeast(0L)
+                    val remMs = (timeoutMs - elapsed).coerceAtLeast(1_500L)
+                    val peerOk = existing.ensurePeerTunnel(desiredTarget, remMs)
+                    if (peerOk) {
+                        return true to "Remote relay authenticated and verified."
+                    }
+                    return false to (existing.lastErrorMessage?.takeIf { it.isNotBlank() }
+                        ?: "Timed out waiting for E2E peer tunnel to $desiredTarget.")
                 }
+                if (existing.isSessionAndTunnelVerified() ||
+                    existing.reachabilityState.value == org.snow.network.ReachabilityState.ONLINE_RELAYED
+                ) {
+                    return true to "Remote relay authenticated and verified."
+                }
+            }
+            // Existing session could not refresh routing in-band; fall back to clean reconnect below.
+        }
+
+        stopRelay()
+        var (configured, prepErr) = createConfiguredRelayClient(effectiveEndpoint, desiredTarget)
+        if (configured == null && hubBase.isNotBlank()) {
+            val freshToken = acquireDeviceHubSessionToken(hubBase, netId, allNets, allPeers)
+            if (!freshToken.isNullOrBlank()) {
+                val retry = createConfiguredRelayClient(
+                    endpoint = effectiveEndpoint,
+                    targetDeviceId = desiredTarget,
+                    overrideHubToken = freshToken,
+                    overrideNetworkId = netId
+                )
+                configured = retry.first
+                prepErr = retry.second
             }
         }
         if (configured == null) {
@@ -694,19 +810,17 @@ class SnowForegroundService : Service() {
         }
 
         val resultDeferred = kotlinx.coroutines.CompletableDeferred<Pair<Boolean, String>>()
-        val expectedTarget = configured.targetPeerId
+        val expectedTarget = desiredTarget ?: configured.targetPeerId
 
         fun evaluateReady() {
-            if (configured.reachabilityState.value == org.snow.network.ReachabilityState.ONLINE_RELAYED &&
+            if (configured.reachabilityState.value != org.snow.network.ReachabilityState.ONLINE_RELAYED) return
+            val targetVerified = if (expectedTarget.isNotBlank()) {
+                configured.isPeerTunnelEstablished(expectedTarget)
+            } else {
                 configured.tunnelEstablished.value
-            ) {
-                val targetMatches = targetDeviceId.isNullOrBlank() ||
-                    configured.targetPeerId.equals(expectedTarget, ignoreCase = true)
-                if (targetMatches && !resultDeferred.isCompleted) {
-                    resultDeferred.complete(true to "Remote relay authenticated and verified.")
-                } else if (!targetMatches && !resultDeferred.isCompleted) {
-                    resultDeferred.complete(false to "Relay target identity mismatch.")
-                }
+            }
+            if (targetVerified && !resultDeferred.isCompleted) {
+                resultDeferred.complete(true to "Remote relay authenticated and verified.")
             }
         }
 
@@ -725,6 +839,18 @@ class SnowForegroundService : Service() {
                 }
             }
         }
+        val peerVerifyJob = serviceScope.launch(Dispatchers.IO) {
+            configured.reachabilityState.collectLatest { st ->
+                if (st == org.snow.network.ReachabilityState.ONLINE_RELAYED &&
+                    expectedTarget.isNotBlank() &&
+                    !configured.isPeerTunnelEstablished(expectedTarget)
+                ) {
+                    if (configured.ensurePeerTunnel(expectedTarget, timeoutMs.coerceAtLeast(1_500L))) {
+                        evaluateReady()
+                    }
+                }
+            }
+        }
 
         return try {
             configured.connect()
@@ -738,8 +864,38 @@ class SnowForegroundService : Service() {
             }
             outcome
         } finally {
+            peerVerifyJob.cancel()
             observerJob.cancel()
         }
+    }
+
+    suspend fun ensurePermanentRelayTunnelWithRetry(
+        endpoint: String,
+        targetDeviceId: String,
+        maxAttempts: Int = 3,
+        totalBudgetMs: Long = 5_000L
+    ): Pair<Boolean, String> {
+        val startMs = clockMsProvider()
+        val budget = totalBudgetMs.coerceAtLeast(1_000L)
+        var lastOutcome: Pair<Boolean, String> = false to "Remote relay unavailable."
+        val attempts = maxAttempts.coerceIn(1, 5)
+        for (attempt in 1..attempts) {
+            val elapsed = (clockMsProvider() - startMs).coerceAtLeast(0L)
+            val remaining = budget - elapsed
+            if (remaining < 400L && attempt > 1) break
+            val perAttemptTimeout = if (attempt == attempts) remaining.coerceAtLeast(500L) else minOf(2_200L, remaining.coerceAtLeast(500L))
+            lastOutcome = startRelayAndVerify(
+                endpoint = endpoint,
+                targetDeviceId = targetDeviceId,
+                timeoutMs = perAttemptTimeout
+            )
+            if (lastOutcome.first) return lastOutcome
+            val remAfter = budget - (clockMsProvider() - startMs).coerceAtLeast(0L)
+            if (attempt < attempts && remAfter > 300L) {
+                delay(minOf(300L, remAfter / 2L))
+            }
+        }
+        return lastOutcome
     }
 
     fun stopRelay() {
@@ -828,6 +984,7 @@ class SnowForegroundService : Service() {
             applicationContext,
             prefName = SharedPreferencesTokenStorage.PEER_HOST_PREFS_NAME
         )
+        val primaryTokenStorage = SharedPreferencesTokenStorage(applicationContext)
         val transferDir = java.io.File(applicationContext.filesDir, "peer_transfers").apply { mkdirs() }
         // Wire clipboard callbacks BEFORE enableHostMode so initial startup peers never see null callbacks
         peerHostManager.clipboardBufferListProvider = { limit ->
@@ -853,6 +1010,10 @@ class SnowForegroundService : Service() {
             },
             onHostNetworkUpdated = { netId ->
                 repo.applyHostNegotiatedNetworkId(netId)
+            },
+            secondaryTokenStorage = primaryTokenStorage,
+            commitReceivedFileCallback = { partFile, fileName ->
+                repo.commitPeerMediaUploadToUserStorage(partFile, fileName)
             }
         )
         if (success) {
@@ -895,6 +1056,7 @@ class SnowForegroundService : Service() {
         _isServiceRunningFlow.value = true
         createNotificationChannel()
         registerNetworkCallback()
+        registerUsbBroadcastReceiver()
         val settingsPrefs = getSharedPreferences(SnowUiRepository.PREFS_SETTINGS, Context.MODE_PRIVATE)
         val savedProfile = settingsPrefs.getString(
             SnowUiRepository.PREF_KEY_PERMISSION_PROFILE,
@@ -904,12 +1066,18 @@ class SnowForegroundService : Service() {
         org.snow.ui.SnowUiRepository.getInstance(applicationContext).bindService(this)
         client.requestDispatcher = { action, data ->
             val targetId = client.activeTargetDeviceId()
-            capabilityDispatcher.dispatch(
-                action = action,
-                data = data,
-                serverHost = client.currentTargetHost,
-                defaultTransferPort = org.snow.ui.SnowUiRepository.getInstance(applicationContext).resolveActiveTransferPort(targetId)
-            )
+            if (action.trim().equals("transport_mode_sync", ignoreCase = true)) {
+                val repoRef = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                val syncRes = repoRef.handleInboundTransportModeSync(targetId ?: client.currentTargetHost, data ?: emptyMap())
+                syncRes to null
+            } else {
+                capabilityDispatcher.dispatch(
+                    action = action,
+                    data = data,
+                    serverHost = client.currentTargetHost,
+                    defaultTransferPort = org.snow.ui.SnowUiRepository.getInstance(applicationContext).resolveActiveTransferPort(targetId)
+                )
+            }
         }
         androidRemoteMcpController.startIfEnabled()
         adoptedNetObserverJob?.cancel()
@@ -1334,10 +1502,41 @@ class SnowForegroundService : Service() {
                 }
             }
             ACTION_STOP_SCREEN_SHARE -> {
-                val host = client.currentTargetHost.takeIf { it.isNotBlank() }
-                val port = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
-                    .resolveActiveTransferPort(client.activeTargetDeviceId())
-                liveScreenHandler.stopStreaming(host, port)
+                val endpoints = liveScreenHandler.getActiveTargetEndpoints()
+                if (endpoints.isNotEmpty()) {
+                    endpoints.forEach { ep ->
+                        liveScreenHandler.stopStreaming(ep.host, ep.transferPort)
+                    }
+                } else {
+                    val host = client.currentTargetHost.takeIf { it.isNotBlank() }
+                    val port = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                        .resolveActiveTransferPort(client.activeTargetDeviceId())
+                    liveScreenHandler.stopStreaming(host, port)
+                }
+                liveScreenHandler.stopStreaming()
+                val stopPayload = mapOf("sender_device_id" to DeviceIdentity.getOrCreate(applicationContext).deviceId)
+                if (client.connectionState.value == ConnectionState.CONNECTED && client.authState.value is AuthState.Authenticated) {
+                    client.sendRequest("screen_stream_stop", stopPayload) {}
+                }
+                val inboundPeers = peerHostManager.listAuthenticatedPeers()
+                if (inboundPeers.isNotEmpty()) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        inboundPeers.forEach { pid ->
+                            peerHostManager.sendRequestToPeer(pid, "screen_stream_stop", stopPayload)
+                        }
+                    }
+                }
+                relayClient?.let { rc ->
+                    if (rc.isSessionAndTunnelVerified()) {
+                        val fanTargets = (endpoints.map { it.deviceId } + listOfNotNull(rc.targetPeerId.takeIf { it.isNotBlank() }))
+                            .filter { it.isNotBlank() }.distinct()
+                        fanTargets.forEach { tid ->
+                            if (rc.isPeerTunnelEstablished(tid)) {
+                                rc.sendRequest(tid, "screen_stream_stop", stopPayload) {}
+                            }
+                        }
+                    }
+                }
                 demoteScreenShareNotification()
             }
             ACTION_ONE_TIME_SCREEN_CAPTURE -> {
@@ -1510,6 +1709,50 @@ class SnowForegroundService : Service() {
             }
         } catch (_: Throwable) {
             "auto"
+        }
+    }
+
+    private fun registerUsbBroadcastReceiver() {
+        if (usbBroadcastReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val act = intent?.action ?: return
+                val isAttach = when (act) {
+                    "android.hardware.usb.action.USB_STATE" -> {
+                        intent.getBooleanExtra("connected", false) || intent.getBooleanExtra("configured", false)
+                    }
+                    Intent.ACTION_POWER_CONNECTED -> true
+                    else -> false
+                }
+                if (isAttach) {
+                    triggerFastUsbPromotionBurst()
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction("android.hardware.usb.action.USB_STATE")
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        usbBroadcastReceiver = receiver
+    }
+
+    internal fun triggerFastUsbPromotionBurst() {
+        if (userDisconnected) return
+        usbBurstJob?.cancel()
+        usbBurstJob = serviceScope.launch {
+            val delaysMs = longArrayOf(0L, 500L, 700L, 1000L, 1300L) // ~0ms, 500ms, 1200ms, 2200ms, 3500ms
+            for (d in delaysMs) {
+                if (d > 0L) delay(d)
+                if (userDisconnected || isLoopbackHost(client.currentTargetHost)) break
+                val promoted = try {
+                    tryPromoteUsbIfReachable(force = true)
+                } catch (_: Exception) {
+                    false
+                }
+                if (promoted) break
+            }
         }
     }
 
@@ -2085,6 +2328,13 @@ class SnowForegroundService : Service() {
         _isServiceRunningFlow.value = false
         super.onDestroy()
         unregisterNetworkCallback()
+        try {
+            usbBroadcastReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Exception) {
+        }
+        usbBroadcastReceiver = null
+        usbBurstJob?.cancel()
+        usbBurstJob = null
         liveScreenHandler.stopStreaming()
         androidRemoteMcpController.stop()
         org.snow.ui.SnowUiRepository.getInstance(applicationContext).unbindService()
@@ -2171,8 +2421,8 @@ class SnowForegroundService : Service() {
                 .trimEnd('/')
         }
 
-        const val USB_PROMOTION_COOLDOWN_MS = 5000L
-        const val USB_PROBE_INTERVAL_MS = 4000L
+        const val USB_PROMOTION_COOLDOWN_MS = 1500L
+        const val USB_PROBE_INTERVAL_MS = 2500L
 
         @JvmStatic
         fun isLoopbackHost(host: String?): Boolean {

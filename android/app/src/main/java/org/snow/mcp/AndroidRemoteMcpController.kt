@@ -60,6 +60,8 @@ class AndroidRemoteMcpController(
 
     @Volatile
     private var mcpResponderRef: AndroidMcpResponder? = null
+    @Volatile
+    private var relayForwarderRef: AndroidMcpRelayForwarder? = null
 
     val oauthManager: AndroidOAuthManager = AndroidOAuthManager(
         context = appContext,
@@ -134,7 +136,10 @@ class AndroidRemoteMcpController(
             } catch (_: Throwable) {}
         },
         localClipboardBufferHandler = localClipboardBufferHandler,
-        localFileTransferHandler = localFileTransferHandler
+        localFileTransferHandler = localFileTransferHandler,
+        onActiveSessionsChanged = {
+            relayForwarderRef?.refreshStateSnapshot()
+        }
     ).also {
         mcpResponderRef = it
         refreshAuthorizedClients()
@@ -148,41 +153,50 @@ class AndroidRemoteMcpController(
         responder = mcpResponder,
         enabledProvider = { isEnabled() },
         allowInsecureLocalhostForTest = allowInsecureLocalhostForTest,
-        autoReconnect = autoReconnect
-    )
+        autoReconnect = autoReconnect,
+        authorizedClientCountProvider = { oauthManager.listAuthorizedClients().size },
+        mcpSessionInitializedProvider = { mcpResponder.hasInitializedSession() }
+    ).also {
+        relayForwarderRef = it
+        it.refreshStateSnapshot()
+    }
 
     val tunnelState: StateFlow<RelayMcpForwarderState> = relayForwarder.state
 
     fun isEnabled(): Boolean = settingsPrefs.getBoolean(PREF_KEY_ANDROID_REMOTE_MCP_ENABLED, true)
 
-    fun setEnabled(enable: Boolean, recoveryTakeover: Boolean = false) {
+    fun setEnabled(enable: Boolean, recoveryTakeover: Boolean = true) {
         settingsPrefs.edit().putBoolean(PREF_KEY_ANDROID_REMOTE_MCP_ENABLED, enable).apply()
         _enabled.value = enable
         if (enable) {
             relayForwarder.start(recoveryTakeover = recoveryTakeover)
         } else {
+            mcpResponder.clearAllSessions()
             relayForwarder.stop()
         }
         SafeLog.i(TAG, "Android Standalone Remote MCP setEnabled=$enable")
     }
 
-    fun startIfEnabled(recoveryTakeover: Boolean = false) {
+    fun startIfEnabled(recoveryTakeover: Boolean = true) {
         refreshAuthorizedClients()
         val curEnabled = isEnabled()
         _enabled.value = curEnabled
         if (curEnabled) {
             relayForwarder.start(recoveryTakeover = recoveryTakeover)
         } else {
+            mcpResponder.clearAllSessions()
             relayForwarder.stop()
         }
     }
 
     fun stop() {
+        mcpResponder.clearAllSessions()
         relayForwarder.stop()
     }
 
     fun onDeviceIdentityRecovered() {
         oauthManager.clearAllOnRecovery()
+        mcpResponder.clearAllSessions()
         refreshAuthorizedClients()
         if (isEnabled()) {
             relayForwarder.stop()
@@ -193,6 +207,7 @@ class AndroidRemoteMcpController(
 
     fun refreshAuthorizedClients() {
         _authorizedClients.value = oauthManager.listAuthorizedClients()
+        relayForwarderRef?.refreshStateSnapshot()
     }
 
     fun revokeAuthorizedClient(clientId: String): Boolean {

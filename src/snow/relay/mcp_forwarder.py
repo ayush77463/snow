@@ -496,6 +496,7 @@ class RelayMcpForwarder:
                 target_url,
                 headers=fwd_headers,
                 data=req_body,
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=25.0),
             ) as resp:
                 resp_bytes = await resp.read()

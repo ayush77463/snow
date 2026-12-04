@@ -255,7 +255,7 @@ class TestMilestone2Unit2ClipboardBufferV7(unittest.TestCase):
 
     def test_06_debounce_collapse_vs_post_debounce_distinct_events_and_restart_seq(self) -> None:
         """Copies within debounce collapse cleanly; copies after debounce produce new event_id & higher seq."""
-        buf = ClipboardRingBuffer(storage_dir=self.storage_dir, db_manager=self.db, debounce_seconds=0.06)
+        buf = ClipboardRingBuffer(storage_dir=self.storage_dir, db_manager=self.db, debounce_seconds=0.3)
 
         r1 = buf.add_text("Repeat Me", source_device_id="pc")
         self.assertTrue(r1["success"])
@@ -263,14 +263,14 @@ class TestMilestone2Unit2ClipboardBufferV7(unittest.TestCase):
         uuid.UUID(r1["item"]["event_id"], version=4)
         self.assertEqual(r1["item"]["seq"], 1)
 
-        # Immediate duplicate inside 0.06s debounce -> collapses without inflating seq
+        # Immediate duplicate inside 0.3s debounce -> collapses without inflating seq
         r2 = buf.add_text("Repeat Me", source_device_id="pc")
         self.assertTrue(r2["deduplicated"])
         self.assertEqual(r2["item"]["event_id"], r1["item"]["event_id"])
         self.assertEqual(r2["item"]["seq"], 1)
 
         # Wait past debounce -> creates brand new event_id and higher seq
-        time.sleep(0.09)
+        time.sleep(0.35)
         r3 = buf.add_text("Repeat Me", source_device_id="pc")
         self.assertFalse(r3["deduplicated"])
         self.assertEqual(r3["status"], "ADDED")
@@ -279,7 +279,7 @@ class TestMilestone2Unit2ClipboardBufferV7(unittest.TestCase):
 
         # Delete latest item & restart DB -> seq must remain strictly monotonic (seq = 3, never reusing 2)
         buf.delete(r3["item"]["item_id"])
-        reopened = ClipboardRingBuffer(storage_dir=self.storage_dir, db_manager=self.db, debounce_seconds=0.06)
+        reopened = ClipboardRingBuffer(storage_dir=self.storage_dir, db_manager=self.db, debounce_seconds=0.3)
         r4 = reopened.add_text("Brand New After Delete", source_device_id="pc")
         self.assertGreater(r4["item"]["seq"], 2)
 

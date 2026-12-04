@@ -210,6 +210,22 @@ class RelayClient @JvmOverloads constructor(
     private var currentNetworkIds: List<String> = networkIds
     @Volatile
     private var currentPeerSnowIds: List<String> = peerSnowIds
+    @Volatile
+    private var hubNetworkIds: List<String> = emptyList()
+    @Volatile
+    private var hubPeerSnowIds: List<String> = emptyList()
+
+    private val routingUpdateLock = Any()
+    @Volatile
+    private var pendingRoutingWaiter: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var pendingRoutingToken: String = ""
+    @Volatile
+    private var pendingRoutingNetworkId: String = ""
+    @Volatile
+    private var pendingRoutingNetworkIds: List<String> = emptyList()
+    @Volatile
+    private var pendingRoutingPeerSnowIds: List<String> = emptyList()
 
     @Volatile
     var lastErrorMessage: String? = null
@@ -479,6 +495,22 @@ class RelayClient @JvmOverloads constructor(
         return ok
     }
 
+    fun confirmedHubNetworkIds(): List<String> = hubNetworkIds
+
+    fun confirmedHubPeerSnowIds(): List<String> = hubPeerSnowIds
+
+    fun needsRoutingRefresh(
+        desiredNetworkIds: List<String>,
+        desiredPeerSnowIds: List<String>
+    ): Boolean {
+        val cleanSelfSnow = snowId.trim().uppercase()
+        val desiredNets = desiredNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+        val desiredPeers = desiredPeerSnowIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != cleanSelfSnow }.toSet()
+        val confirmedNets = hubNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+        val confirmedPeers = hubPeerSnowIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != cleanSelfSnow }.toSet()
+        return desiredNets != confirmedNets || desiredPeers != confirmedPeers
+    }
+
     fun updateRoutingContext(
         networkId: String,
         networkIds: List<String>,
@@ -487,6 +519,68 @@ class RelayClient @JvmOverloads constructor(
         currentNetworkId = networkId
         currentNetworkIds = networkIds
         currentPeerSnowIds = peerSnowIds
+    }
+
+    suspend fun refreshRoutingOnHub(
+        hubToken: String,
+        networkId: String?,
+        networkIds: List<String>,
+        peerSnowIds: List<String>,
+        timeoutMs: Long = 8_000L
+    ): Boolean {
+        val cleanNet = networkId?.trim()?.uppercase().orEmpty()
+        val cleanNets = org.snow.security.DeviceKeyIdentity.normalizeNetworkIds(networkIds, primaryNetworkId = cleanNet)
+        val cleanPeers = org.snow.security.DeviceKeyIdentity.normalizePeerSnowIds(peerSnowIds, selfSnowId = snowId)
+        val cleanToken = hubToken.trim()
+
+        val ws = webSocket
+        if (ws == null || _reachabilityState.value != ReachabilityState.ONLINE_RELAYED) {
+            if (cleanToken.isNotEmpty()) currentHubToken = cleanToken
+            if (cleanNet.isNotEmpty()) currentNetworkId = cleanNet
+            currentNetworkIds = cleanNets
+            currentPeerSnowIds = cleanPeers
+            return false
+        }
+
+        val waiter = CompletableDeferred<Boolean>()
+        synchronized(routingUpdateLock) {
+            pendingRoutingWaiter?.complete(false)
+            pendingRoutingWaiter = waiter
+            pendingRoutingToken = cleanToken
+            pendingRoutingNetworkId = cleanNet
+            pendingRoutingNetworkIds = cleanNets
+            pendingRoutingPeerSnowIds = cleanPeers
+        }
+
+        val sent = try {
+            val frame = JSONObject().apply {
+                put("type", "update_routing")
+                if (cleanToken.isNotEmpty()) put("hub_token", cleanToken)
+                if (cleanNet.isNotEmpty()) put("network_id", cleanNet)
+                put("network_ids", JSONArray(cleanNets))
+                put("peer_snow_ids", JSONArray(cleanPeers))
+            }
+            ws.send(frame.toString())
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "Failed sending update_routing frame: ${e.message}")
+            false
+        }
+        if (!sent) {
+            synchronized(routingUpdateLock) {
+                if (pendingRoutingWaiter === waiter) pendingRoutingWaiter = null
+            }
+            return false
+        }
+
+        val ok = withTimeoutOrNull(timeoutMs.coerceAtLeast(250L)) {
+            waiter.await()
+        } ?: false
+        if (!ok) {
+            synchronized(routingUpdateLock) {
+                if (pendingRoutingWaiter === waiter) pendingRoutingWaiter = null
+            }
+        }
+        return ok
     }
 
     fun connect() {
@@ -556,6 +650,12 @@ class RelayClient @JvmOverloads constructor(
             } catch (_: Exception) {}
         }
         updateTunnelFlows()
+        hubNetworkIds = emptyList()
+        hubPeerSnowIds = emptyList()
+        synchronized(routingUpdateLock) {
+            pendingRoutingWaiter?.complete(false)
+            pendingRoutingWaiter = null
+        }
         _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
     }
 
@@ -996,7 +1096,29 @@ class RelayClient @JvmOverloads constructor(
                         val success = data.optBoolean("success", false)
                         if (success) {
                             reconnectAttempts = 0
-                            SafeLog.i(TAG, "Relay authenticated successfully as [$deviceId]")
+                            val parsedNets = mutableListOf<String>()
+                            data.optJSONArray("network_ids")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { parsedNets.add(it) }
+                                }
+                            }
+                            val ackPrimaryNet = data.optString("network_id").trim().uppercase()
+                            if (ackPrimaryNet.isNotEmpty() && !parsedNets.contains(ackPrimaryNet)) {
+                                parsedNets.add(ackPrimaryNet)
+                            }
+                            val cleanSelfSnow = snowId.trim().uppercase()
+                            val parsedPeers = mutableListOf<String>()
+                            data.optJSONArray("peer_snow_ids")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    val sid = arr.optString(i).trim().uppercase()
+                                    if (sid.isNotEmpty() && sid != cleanSelfSnow) {
+                                        parsedPeers.add(sid)
+                                    }
+                                }
+                            }
+                            hubNetworkIds = parsedNets.distinct().sorted()
+                            hubPeerSnowIds = parsedPeers.distinct().sorted()
+                            SafeLog.i(TAG, "Relay authenticated successfully as [$deviceId] (nets=${hubNetworkIds.size}, peers=${hubPeerSnowIds.size})")
                             _reachabilityState.value = ReachabilityState.ONLINE_RELAYED
                             startHeartbeat(webSocket)
 
@@ -1024,6 +1146,62 @@ class RelayClient @JvmOverloads constructor(
                             onTunnelFailed?.invoke(err)
                             scheduleReconnect(refreshAuthFirst = true)
                         }
+                    }
+                    "routing_updated" -> {
+                        val success = data.optBoolean("success", false)
+                        val waiterToComplete: CompletableDeferred<Boolean>?
+                        synchronized(routingUpdateLock) {
+                            waiterToComplete = pendingRoutingWaiter
+                            pendingRoutingWaiter = null
+                            if (success) {
+                                val parsedNets = mutableListOf<String>()
+                                data.optJSONArray("network_ids")?.let { arr ->
+                                    for (i in 0 until arr.length()) {
+                                        arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { parsedNets.add(it) }
+                                    }
+                                }
+                                val ackPrimaryNet = data.optString("network_id").trim().uppercase()
+                                if (ackPrimaryNet.isNotEmpty() && !parsedNets.contains(ackPrimaryNet)) {
+                                    parsedNets.add(ackPrimaryNet)
+                                }
+                                val cleanSelfSnow = snowId.trim().uppercase()
+                                val parsedPeers = mutableListOf<String>()
+                                data.optJSONArray("peer_snow_ids")?.let { arr ->
+                                    for (i in 0 until arr.length()) {
+                                        val sid = arr.optString(i).trim().uppercase()
+                                        if (sid.isNotEmpty() && sid != cleanSelfSnow) {
+                                            parsedPeers.add(sid)
+                                        }
+                                    }
+                                }
+                                val confirmedNets = if (data.has("network_ids") || ackPrimaryNet.isNotEmpty()) {
+                                    parsedNets.distinct().sorted()
+                                } else {
+                                    pendingRoutingNetworkIds
+                                }
+                                val confirmedPeers = if (data.has("peer_snow_ids")) {
+                                    parsedPeers.distinct().sorted()
+                                } else {
+                                    pendingRoutingPeerSnowIds
+                                }
+                                if (pendingRoutingToken.isNotEmpty()) {
+                                    currentHubToken = pendingRoutingToken
+                                }
+                                val nextNet = ackPrimaryNet.ifEmpty { pendingRoutingNetworkId }
+                                if (nextNet.isNotEmpty()) {
+                                    currentNetworkId = nextNet
+                                }
+                                currentNetworkIds = confirmedNets
+                                currentPeerSnowIds = confirmedPeers
+                                hubNetworkIds = confirmedNets
+                                hubPeerSnowIds = confirmedPeers
+                            } else {
+                                val err = data.optString("error").ifBlank { "Relay routing update failed" }
+                                lastErrorMessage = err
+                                SafeLog.w(TAG, "Relay routing_updated failed: $err")
+                            }
+                        }
+                        waiterToComplete?.complete(success)
                     }
                     "pong" -> Unit
                     "relay_frame" -> {

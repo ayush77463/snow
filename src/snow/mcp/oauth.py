@@ -15,6 +15,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import socket
 import ssl
@@ -39,6 +40,117 @@ RESTRICTED_METADATA_IPS: set[str] = {
     "169.254.170.2",    # AWS ECS task metadata
     "fd00:ec2::254",    # AWS IMDS IPv6
 }
+
+ALLOWED_OAUTH_SCOPES: frozenset[str] = frozenset({
+    "snow:mcp",
+    "read",
+    "write",
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+    "claudeai",
+    "mcp",
+    "mcp:tools",
+})
+_SNOW_SCOPE_RE = re.compile(r"^snow:[a-z0-9:._-]{1,64}$", re.IGNORECASE)
+_DANGEROUS_REDIRECT_SCHEMES: frozenset[str] = frozenset({
+    "javascript",
+    "data",
+    "file",
+    "intent",
+    "content",
+    "vbscript",
+    "blob",
+    "about",
+    "ftp",
+    "ws",
+    "wss",
+})
+_CUSTOM_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,127}$")
+VALID_TOKEN_ENDPOINT_AUTH_METHODS: frozenset[str] = frozenset({
+    "none",
+    "client_secret_post",
+    "client_secret_basic",
+})
+
+
+def validate_oauth_scopes(raw_scope: Optional[str]) -> tuple[bool, str, str]:
+    """Validate OAuth 2.1 / OIDC / MCP scopes against the safe allowlist."""
+    if raw_scope is None or not str(raw_scope).strip():
+        return True, "snow:mcp", ""
+    tokens = [tok.strip() for tok in str(raw_scope).split() if tok.strip()]
+    if not tokens:
+        return True, "snow:mcp", ""
+    if len(tokens) > 24:
+        return False, "", "Too many scopes requested."
+    for tok in tokens:
+        if tok in ALLOWED_OAUTH_SCOPES or _SNOW_SCOPE_RE.match(tok):
+            continue
+        return False, "", f"Requested unauthorized or unsupported scope '{tok}'"
+    return True, " ".join(tokens), ""
+
+
+def validate_oauth_redirect_uri(uri: Any) -> tuple[bool, str]:
+    """Validate OAuth redirect URI per OAuth 2.1 / RFC 8252 security rules."""
+    if not isinstance(uri, str):
+        return False, "redirect_uri must be a string."
+    clean = uri.strip()
+    if not clean or len(clean) > 2048:
+        return False, "redirect_uri must be a non-empty string up to 2048 characters."
+    if any(ord(c) < 32 or c.isspace() for c in clean):
+        return False, "redirect_uri contains forbidden whitespace or control characters."
+    if "*" in clean:
+        return False, "Wildcards are strictly forbidden in redirect_uri."
+    if "#" in clean:
+        return False, "Fragments (#) are strictly forbidden in redirect_uri."
+
+    parsed = urllib.parse.urlparse(clean)
+    scheme = (parsed.scheme or "").strip().lower()
+    if not scheme or scheme in _DANGEROUS_REDIRECT_SCHEMES:
+        return False, f"Forbidden or missing redirect_uri scheme '{scheme or '<none>'}'."
+
+    if scheme == "urn":
+        if clean == "urn:ietf:wg:oauth:2.0:oob":
+            return True, ""
+        return False, "Unsupported URN redirect_uri."
+
+    if "://" not in clean:
+        return False, "redirect_uri must use standard hierarchical 'scheme://...' syntax."
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if scheme == "http":
+        if hostname in ("localhost", "127.0.0.1", "::1"):
+            return True, ""
+        try:
+            ip = ipaddress.ip_address(hostname)
+            if ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped and ip.ipv4_mapped.is_loopback):
+                return True, ""
+        except ValueError:
+            pass
+        return False, "Plaintext http:// redirect_uri is only permitted for loopback hosts."
+
+    if hostname in RESTRICTED_METADATA_IPS or hostname == "metadata.google.internal":
+        return False, f"redirect_uri host '{hostname}' is a restricted metadata endpoint."
+    if hostname:
+        try:
+            ip = ipaddress.ip_address(hostname)
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified or str(ip) in RESTRICTED_METADATA_IPS:
+                return False, f"redirect_uri IP '{hostname}' is restricted."
+        except ValueError:
+            pass
+
+    if scheme == "https":
+        if not parsed.netloc or not hostname:
+            return False, "https:// redirect_uri must include a valid hostname."
+        return True, ""
+
+    # RFC 8252 §7.1 private-use custom mobile schemes (e.g., claude://..., com.anthropic.claude://...)
+    if not _CUSTOM_SCHEME_RE.match(scheme):
+        return False, f"Invalid custom redirect_uri scheme '{scheme}'."
+    if not parsed.netloc and not parsed.path:
+        return False, "Custom scheme redirect_uri must specify a host or path."
+    return True, ""
 
 
 class PinnedIPHTTPSConnection(http.client.HTTPSConnection):
@@ -319,10 +431,19 @@ class OAuthServer:
         scope: str = "snow:mcp",
         is_confidential: bool = False,
         owner_snow_id: Optional[str] = None,
+        token_endpoint_auth_method: Optional[str] = None,
     ) -> dict[str, Any]:
         """Perform Dynamic Client Registration (RFC 7591) with SQLite persistence."""
+        req_method = str(token_endpoint_auth_method or "").strip()
+        if req_method in VALID_TOKEN_ENDPOINT_AUTH_METHODS:
+            eff_auth_method = req_method
+            eff_confidential = bool(is_confidential or req_method in ("client_secret_post", "client_secret_basic"))
+        else:
+            eff_confidential = bool(is_confidential)
+            eff_auth_method = "client_secret_post" if eff_confidential else "none"
+
         client_id = f"snow_client_{secrets.token_hex(12)}"
-        client_secret = secrets.token_urlsafe(32) if is_confidential else None
+        client_secret = secrets.token_urlsafe(32) if eff_confidential else None
         client_secret_hash = hash_token(client_secret) if client_secret else None
         now = time.time()
         uris = redirect_uris or ["http://localhost", "http://127.0.0.1", "urn:ietf:wg:oauth:2.0:oob"]
@@ -340,7 +461,7 @@ class OAuthServer:
             redirect_uris=uris,
             scope=scope,
             client_secret_hash=client_secret_hash,
-            is_confidential=is_confidential,
+            is_confidential=eff_confidential,
             created_at=now,
             owner_snow_id=resolved_owner,
         )
@@ -351,7 +472,7 @@ class OAuthServer:
             "client_name": client_name or "AI Assistant Client",
             "redirect_uris": uris,
             "scope": scope,
-            "token_endpoint_auth_method": "client_secret_post" if is_confidential else "none",
+            "token_endpoint_auth_method": eff_auth_method,
         }
         if client_secret:
             res["client_secret"] = client_secret
@@ -421,11 +542,18 @@ class OAuthServer:
             return False, {"error": "unauthorized_client", "error_description": "Unknown client_id"}
 
         # Strict exact redirect URI matching against registered metadata
+        ok_uri, uri_err = validate_oauth_redirect_uri(redirect_uri)
+        if not ok_uri:
+            return False, {"error": "invalid_request", "error_description": uri_err}
         if redirect_uri not in client.redirect_uris:
             return False, {
                 "error": "invalid_request",
                 "error_description": f"Redirect URI '{redirect_uri}' is not registered for client '{client_id}'",
             }
+        ok_sc, norm_scope, sc_err = validate_oauth_scopes(scope)
+        if not ok_sc:
+            return False, {"error": "invalid_scope", "error_description": sc_err}
+        scope = norm_scope
 
         if code_challenge_method != "S256":
             return False, {
@@ -638,29 +766,53 @@ class OAuthServer:
         self.db_manager.revoke_oauth_family(family_id)
         logger.warning("Compromised OAuth token family [%s] invalidated.", family_id)
 
-    def get_protected_resource_metadata(self) -> dict[str, Any]:
+    def get_protected_resource_metadata(self, issuer: Optional[str] = None) -> dict[str, Any]:
         """Return RFC 9207 / RFC 8414 Resource Server metadata."""
+        base = (issuer or self.issuer).rstrip("/")
         return {
-            "resource": f"{self.issuer}/mcp",
-            "authorization_servers": [self.issuer],
-            "scopes_supported": ["snow:mcp", "read", "write"],
+            "resource": f"{base}/mcp",
+            "authorization_servers": [base],
+            "scopes_supported": [
+                "snow:mcp",
+                "read",
+                "write",
+                "openid",
+                "profile",
+                "email",
+                "offline_access",
+                "claudeai",
+                "mcp",
+                "mcp:tools",
+            ],
             "bearer_methods_supported": ["header"],
-            "logo_uri": f"{self.issuer}/snow_logo.png",
+            "logo_uri": f"{base}/snow_logo.png",
         }
 
-    def get_authorization_server_metadata(self) -> dict[str, Any]:
+    def get_authorization_server_metadata(self, issuer: Optional[str] = None) -> dict[str, Any]:
         """Return RFC 8414 Authorization Server metadata."""
+        base = (issuer or self.issuer).rstrip("/")
         return {
-            "issuer": self.issuer,
-            "authorization_endpoint": f"{self.issuer}/oauth/authorize",
-            "token_endpoint": f"{self.issuer}/oauth/token",
-            "registration_endpoint": f"{self.issuer}/oauth/register",
-            "revocation_endpoint": f"{self.issuer}/oauth/revoke",
+            "issuer": base,
+            "authorization_endpoint": f"{base}/oauth/authorize",
+            "token_endpoint": f"{base}/oauth/token",
+            "registration_endpoint": f"{base}/oauth/register",
+            "revocation_endpoint": f"{base}/oauth/revoke",
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
             "client_id_metadata_document_supported": True,
-            "scopes_supported": ["snow:mcp", "read", "write"],
-            "logo_uri": f"{self.issuer}/snow_logo.png",
+            "scopes_supported": [
+                "snow:mcp",
+                "read",
+                "write",
+                "openid",
+                "profile",
+                "email",
+                "offline_access",
+                "claudeai",
+                "mcp",
+                "mcp:tools",
+            ],
+            "logo_uri": f"{base}/snow_logo.png",
         }

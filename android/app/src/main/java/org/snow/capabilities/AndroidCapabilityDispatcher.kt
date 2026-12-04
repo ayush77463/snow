@@ -44,6 +44,7 @@ class AndroidCapabilityDispatcher(
     var ringerModeSetterOverride: ((modeName: String) -> Map<String, Any?>)? = null
     var dndHandlerFactory: (() -> DndHandler)? = null
     var clipboardBufferExecutor: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
+    var stageDownloadHandler: ((sourceDeviceId: String, data: Map<String, Any?>) -> Pair<Map<String, Any?>?, SnowError?>)? = null
     private val stagedClipboardRelayFiles = ConcurrentHashMap<String, Pair<File, String>>()
 
     fun registerStagedClipboardFile(transferId: String, file: File, sha256: String) {
@@ -95,6 +96,7 @@ class AndroidCapabilityDispatcher(
             "android_clipboard_push", "android_clipboard_get", "snow_android_clipboard_get",
             "android_clipboard_set", "snow_android_clipboard_set",
             "clipboard_buffer_updated", "clipboard_buffer_list", "snow_clipboard_buffer_list",
+            "clipboard_buffer_get", "snow_clipboard_buffer_get",
             "clipboard_buffer_add", "snow_clipboard_buffer_add",
             "clipboard_buffer_apply", "snow_clipboard_buffer_apply",
             "clipboard_search", "snow_clipboard_search", "clipboard_ack",
@@ -103,6 +105,7 @@ class AndroidCapabilityDispatcher(
         val files = setOf(
             "file_list", "android_file_list", "file_send_request",
             "file_receive_request", "android_file_receive", "relay_file_pull",
+            "file_stage_download", "desktop_file_stage_download",
             "ring_phone", "android_ring",
             "transfer_cancel", "file_transfer_cancel",
             "android_file_read", "snow_android_file_read",
@@ -660,8 +663,23 @@ class AndroidCapabilityDispatcher(
                 val active = org.snow.ui.SnowUiRepository.getInstance(context).screenShareState.value
                 Pair(mapOf("status" to "success", "state" to active.name), null)
             }
+            "desktop_file_stage_download", "file_stage_download" -> {
+                val handler = stageDownloadHandler
+                if (handler != null) {
+                    val srcId = (data?.get("relay_source_id") as? String)?.trim()
+                        ?: (data?.get("device_id") as? String)?.trim()
+                        ?: serverHost
+                    handler.invoke(srcId, data ?: emptyMap())
+                } else {
+                    Pair(
+                        null,
+                        SnowError(code = ErrorCode.DEVICE_NOT_FOUND, message = "Peer Host file staging handler is inactive.")
+                    )
+                }
+            }
             "clipboard_search", "snow_clipboard_search",
             "clipboard_buffer_list", "snow_clipboard_buffer_list",
+            "clipboard_buffer_get", "snow_clipboard_buffer_get",
             "clipboard_buffer_add", "snow_clipboard_buffer_add",
             "clipboard_buffer_apply", "snow_clipboard_buffer_apply",
             "sync_clipboard", "snow_sync_clipboard" -> {
@@ -748,6 +766,13 @@ class AndroidCapabilityDispatcher(
         if (repo != null && repo.isSelfOriginClipboardEvent(originDeviceId)) {
             SafeLog.i(TAG, "Suppressed self-origin clipboard_push echo (event=$eventId).")
             return Pair(mapOf("status" to "success", "ignored_echo" to true), null)
+        }
+        val sourceCaller = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: originDeviceId?.takeIf { it.isNotBlank() }
+            ?: serverHost
+        if (repo != null && repo.hasSeenClipboardEvent(eventId, originDeviceId)) {
+            SafeLog.i(TAG, "Suppressed duplicate inbound clipboard_push (event=$eventId, origin=$originDeviceId).")
+            return Pair(mapOf("status" to "success", "ignored_duplicate" to true), null)
         }
 
         val type = (data?.get("type") as? String)?.trim()?.lowercase() ?: "text"
@@ -908,6 +933,7 @@ class AndroidCapabilityDispatcher(
                 if (seq > 0L && eventId.isNotBlank()) {
                     repo?.sendClipboardAck(seq, eventId)
                 }
+                repo?.onInboundPeerClipboardEvent(sourceCaller, "clipboard_push", data ?: emptyMap())
                 SafeLog.i(TAG, "Pushed image to Android clipboard via FileProvider ($resolvedMime).")
                 Pair(mapOf("status" to "success", "type" to "image"), null)
             } catch (e: Exception) {
@@ -931,6 +957,7 @@ class AndroidCapabilityDispatcher(
                 if (seq > 0L && eventId.isNotBlank()) {
                     repo?.sendClipboardAck(seq, eventId)
                 }
+                repo?.onInboundPeerClipboardEvent(sourceCaller, "clipboard_push", data ?: emptyMap())
             } catch (_: Exception) {}
             Pair(res, null)
         } else {

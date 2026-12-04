@@ -70,10 +70,11 @@ open class FileTransferClient(
     var maxRelayTransferBytes: Long = DEFAULT_MAX_RELAY_TRANSFER_BYTES
     private val hasCustomClient: Boolean = customClient != null
     private val perDeviceClients = ConcurrentHashMap<String, OkHttpClient>()
+    private val perDeviceScreenClients = ConcurrentHashMap<String, OkHttpClient>()
 
     companion object {
         const val TAG = "FileTransferClient"
-        const val CHUNK_SIZE = 64 * 1024 // 64 KiB bounded streaming chunks
+        const val CHUNK_SIZE = 256 * 1024 // 256 KiB high-throughput local streaming chunks
         const val DEFAULT_MAX_RELAY_TRANSFER_BYTES = 100L * 1024L * 1024L // 100 MiB relay cap
         const val MAX_SCREEN_FRAME_BYTES = 1_572_864 // 1.5 MiB local 1080p frame cap
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
@@ -191,6 +192,7 @@ open class FileTransferClient(
     )
 
     private val httpClient: OkHttpClient = customClient ?: buildHttpClient()
+    private val screenHttpClient: OkHttpClient = customClient ?: buildScreenHttpClient()
     private val activeCall = AtomicReference<Call?>(null)
     private val activeCallsById = ConcurrentHashMap<String, Call>()
     private val activeTransferIds = ConcurrentHashMap.newKeySet<String>()
@@ -309,6 +311,41 @@ open class FileTransferClient(
         }
 
         return builder.build()
+    }
+
+    private fun buildScreenHttpClient(): OkHttpClient {
+        return httpClient.newBuilder()
+            .connectTimeout(1_500L, TimeUnit.MILLISECONDS)
+            .readTimeout(2_500L, TimeUnit.MILLISECONDS)
+            .writeTimeout(2_500L, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    internal fun screenHttpTimeoutsMs(): Triple<Int, Int, Int> = Triple(
+        screenHttpClient.connectTimeoutMillis,
+        screenHttpClient.readTimeoutMillis,
+        screenHttpClient.writeTimeoutMillis
+    )
+
+    private fun screenClientForHost(serverHost: String?): OkHttpClient {
+        val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() } ?: return screenHttpClient
+        if (hasCustomClient || !useTls) return screenHttpClient
+        val resolvedDevId = targetHostDeviceLookup?.invoke(cleanHost)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return screenHttpClient
+        val currentDefaultId = targetDeviceIdProvider?.invoke()?.trim()
+        if (resolvedDevId.equals(currentDefaultId, ignoreCase = true)) {
+            return screenHttpClient
+        }
+        return perDeviceScreenClients.computeIfAbsent(resolvedDevId) { devId ->
+            val storage = certPinStorage ?: EncryptedCertPinStorage(context)
+            val idProvider: () -> String? = { devId }
+            val trustManager = SnowTrustManager(pinStorage = storage, targetDeviceIdProvider = idProvider)
+            val sslContext = TlsConfig.createSslContext(trustManager)
+            screenHttpClient.newBuilder()
+                .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .hostnameVerifier(TlsConfig.createHostnameVerifier(storage, idProvider))
+                .build()
+        }
     }
 
     private fun clientForHost(serverHost: String?): OkHttpClient {
@@ -536,6 +573,7 @@ open class FileTransferClient(
                             val buffer = ByteArray(CHUNK_SIZE)
                             var bytesRead: Int
                             var totalWritten = attemptOffset
+                            var lastProgressEmitMs = 0L
 
                             while (input.read(buffer).also { bytesRead = it } != -1) {
                                 if (isCancelledFor(transferId)) {
@@ -543,17 +581,22 @@ open class FileTransferClient(
                                 }
                                 sink.write(buffer, 0, bytesRead)
                                 totalWritten += bytesRead
-                                val percent = if (fileSize > 0L) ((totalWritten * 100L) / fileSize).toInt().coerceIn(0, 100) else 100
-                                onProgress?.invoke(
-                                    TransferProgress(
-                                        transferId = transferId,
-                                        bytesTransferred = totalWritten,
-                                        totalBytes = fileSize,
-                                        percent = percent,
-                                        transportRoute = activeRoute.wireName,
-                                        routeBadge = activeBadge
+                                val nowMs = android.os.SystemClock.elapsedRealtime()
+                                val isFinal = fileSize in 1L..totalWritten
+                                if (onProgress != null && (lastProgressEmitMs == 0L || isFinal || (nowMs - lastProgressEmitMs) >= 150L)) {
+                                    lastProgressEmitMs = nowMs
+                                    val percent = if (fileSize > 0L) ((totalWritten * 100L) / fileSize).toInt().coerceIn(0, 100) else 100
+                                    onProgress.invoke(
+                                        TransferProgress(
+                                            transferId = transferId,
+                                            bytesTransferred = totalWritten,
+                                            totalBytes = fileSize,
+                                            percent = percent,
+                                            transportRoute = activeRoute.wireName,
+                                            routeBadge = activeBadge
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
@@ -738,6 +781,7 @@ open class FileTransferClient(
                         val buffer = ByteArray(CHUNK_SIZE)
                         var bytesRead: Int
                         var totalWritten = attemptOffset
+                        var lastProgressEmitMs = 0L
 
                         while (input.read(buffer).also { bytesRead = it } != -1) {
                             if (isCancelledFor(transferId)) {
@@ -745,17 +789,22 @@ open class FileTransferClient(
                             }
                             sink.write(buffer, 0, bytesRead)
                             totalWritten += bytesRead
-                            val percent = if (fileSize > 0L) ((totalWritten * 100L) / fileSize).toInt().coerceIn(0, 100) else 100
-                            onProgress?.invoke(
-                                TransferProgress(
-                                    transferId = transferId,
-                                    bytesTransferred = totalWritten,
-                                    totalBytes = fileSize,
-                                    percent = percent,
-                                    transportRoute = activeRoute.wireName,
-                                    routeBadge = activeBadge
+                            val nowMs = android.os.SystemClock.elapsedRealtime()
+                            val isFinal = fileSize in 1L..totalWritten
+                            if (onProgress != null && (lastProgressEmitMs == 0L || isFinal || (nowMs - lastProgressEmitMs) >= 150L)) {
+                                lastProgressEmitMs = nowMs
+                                val percent = if (fileSize > 0L) ((totalWritten * 100L) / fileSize).toInt().coerceIn(0, 100) else 100
+                                onProgress.invoke(
+                                    TransferProgress(
+                                        transferId = transferId,
+                                        bytesTransferred = totalWritten,
+                                        totalBytes = fileSize,
+                                        percent = percent,
+                                        transportRoute = activeRoute.wireName,
+                                        routeBadge = activeBadge
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -980,23 +1029,29 @@ open class FileTransferClient(
                         FileOutputStream(partFile, append).use { output ->
                             val buffer = ByteArray(CHUNK_SIZE)
                             var bytesRead: Int
+                            var lastProgressEmitMs = 0L
                             while (input.read(buffer).also { bytesRead = it } != -1) {
                                 if (isCancelledFor(transferId)) {
                                     throw IOException("Transfer cancelled")
                                 }
                                 output.write(buffer, 0, bytesRead)
                                 downloaded += bytesRead
-                                val percent = if (totalExpected > 0L) ((downloaded * 100L) / totalExpected).toInt().coerceIn(0, 100) else 100
-                                onProgress?.invoke(
-                                    TransferProgress(
-                                        transferId = transferId,
-                                        bytesTransferred = downloaded,
-                                        totalBytes = totalExpected,
-                                        percent = percent,
-                                        transportRoute = activeRoute.wireName,
-                                        routeBadge = activeBadge
+                                val nowMs = android.os.SystemClock.elapsedRealtime()
+                                val isFinal = totalExpected > 0L && downloaded >= totalExpected
+                                if (onProgress != null && (lastProgressEmitMs == 0L || isFinal || (nowMs - lastProgressEmitMs) >= 150L)) {
+                                    lastProgressEmitMs = nowMs
+                                    val percent = if (totalExpected > 0L) ((downloaded * 100L) / totalExpected).toInt().coerceIn(0, 100) else 100
+                                    onProgress.invoke(
+                                        TransferProgress(
+                                            transferId = transferId,
+                                            bytesTransferred = downloaded,
+                                            totalBytes = totalExpected,
+                                            percent = percent,
+                                            transportRoute = activeRoute.wireName,
+                                            routeBadge = activeBadge
+                                        )
                                     )
-                                )
+                                }
                             }
                             output.flush()
                         }
@@ -1136,7 +1191,7 @@ open class FileTransferClient(
         val request = reqBuilder.post(reqBody).build()
 
         try {
-            clientForHost(serverHost).newCall(request).execute().use { response ->
+            screenClientForHost(serverHost).newCall(request).execute().use { response ->
                 response.isSuccessful
             }
         } catch (e: Exception) {
@@ -1162,7 +1217,7 @@ open class FileTransferClient(
             .addHeader("X-Snow-Device-Id", deviceId)
             .build()
         try {
-            clientForHost(serverHost).newCall(req).execute().use { resp ->
+            screenClientForHost(serverHost).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyList()
                 val raw = resp.body?.string() ?: return@withContext emptyList()
                 val obj = JSONObject(raw)
@@ -1212,7 +1267,7 @@ open class FileTransferClient(
             .addHeader("X-Snow-Device-Id", deviceId)
             .build()
         try {
-            clientForHost(serverHost).newCall(req).execute().use { resp ->
+            screenClientForHost(serverHost).newCall(req).execute().use { resp ->
                 if (resp.code != 200) return@withContext null
                 val bytes = resp.body?.bytes() ?: return@withContext null
                 if (bytes.isEmpty() || bytes.size > MAX_SCREEN_FRAME_BYTES) return@withContext null
@@ -1251,7 +1306,7 @@ open class FileTransferClient(
             .addHeader("X-Snow-Device-Id", deviceId)
             .build()
         try {
-            clientForHost(serverHost).newCall(req).execute().use { it.isSuccessful }
+            screenClientForHost(serverHost).newCall(req).execute().use { it.isSuccessful }
         } catch (_: Exception) {
             false
         }
@@ -1276,7 +1331,7 @@ open class FileTransferClient(
             .build()
 
         try {
-            clientForHost(serverHost).newCall(request).execute().use { response ->
+            screenClientForHost(serverHost).newCall(request).execute().use { response ->
                 response.isSuccessful
             }
         } catch (e: Exception) {
@@ -1408,12 +1463,18 @@ open class FileTransferClient(
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(CHUNK_SIZE)
                         var read: Int
+                        var lastProgressEmitMs = 0L
                         while (input.read(buffer).also { read = it } != -1) {
                             output.write(buffer, 0, read)
                             bytesRead += read
                             if (contentLength > 0 && onProgress != null) {
-                                val pct = ((bytesRead * 100) / contentLength).toInt().coerceIn(0, 100)
-                                onProgress(pct)
+                                val nowMs = android.os.SystemClock.elapsedRealtime()
+                                val isFinal = bytesRead >= contentLength
+                                if (lastProgressEmitMs == 0L || isFinal || (nowMs - lastProgressEmitMs) >= 150L) {
+                                    lastProgressEmitMs = nowMs
+                                    val pct = ((bytesRead * 100) / contentLength).toInt().coerceIn(0, 100)
+                                    onProgress(pct)
+                                }
                             }
                         }
                         output.flush()

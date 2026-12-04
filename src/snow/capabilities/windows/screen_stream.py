@@ -127,7 +127,7 @@ class WindowsScreenStreamManager:
         """Fail closed unless device_id has explicit full_control authorization."""
         if not device_id:
             return False
-        if device_id == "local_dashboard":
+        if device_id in ("local_dashboard", "local_dashboard_proxy"):
             return True
         if self.permission_checker is not None:
             try:
@@ -156,7 +156,7 @@ class WindowsScreenStreamManager:
             return False
         if self.target_device_ids and clean_id not in self.target_device_ids:
             # Explicit target scoping: reject uninvited device unless local dashboard explicitly views own host
-            if clean_id != "local_dashboard":
+            if clean_id not in ("local_dashboard", "local_dashboard_proxy"):
                 return False
         self.subscribed_viewers.add(clean_id)
         if ttl_seconds is not None and ttl_seconds > 0:

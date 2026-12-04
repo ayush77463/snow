@@ -102,7 +102,8 @@ class TestTrayLifecycleAndDispatch(unittest.TestCase):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
         # 4. Exercise non-headless run() window/icon registration path with mocked message loop
-        with patch.object(app, "refresh_status"), \
+        with patch.object(app, "_acquire_single_instance_mutex", return_value=True), \
+             patch.object(app, "refresh_status"), \
              patch.object(_user32, "RegisterClassExW", return_value=1) as mock_reg, \
              patch.object(_user32, "CreateWindowExW", return_value=12345), \
              patch.object(_user32, "LoadCursorW", return_value=100), \

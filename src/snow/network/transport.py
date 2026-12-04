@@ -71,6 +71,14 @@ VALID_TRANSPORT_MODES: tuple[str, ...] = (
     "remote_only",
 )
 
+PUBLIC_TRANSPORT_MODES: tuple[str, ...] = (
+    "auto",
+    "usb",
+    "hotspot",
+    "wifi",
+    "remote",
+)
+
 MANUAL_SINGLE_TRANSPORT_MODES: frozenset[str] = frozenset(
     {
         TransportType.USB.value,
@@ -183,6 +191,29 @@ def normalize_transport_mode(mode: Optional[str]) -> Optional[str]:
     }
     norm = aliases.get(raw)
     return norm if norm in VALID_TRANSPORT_MODES else None
+
+
+def to_public_transport_mode(mode: Optional[str]) -> str:
+    """Map internal or legacy transport mode strings to the 5 canonical public modes."""
+    raw = (mode or "").strip().lower()
+    mapping = {
+        "": "auto",
+        "auto": "auto",
+        "usb": "usb",
+        "usb_adb": "usb",
+        "adb": "usb",
+        "hotspot": "hotspot",
+        "softap": "hotspot",
+        "wifi": "wifi",
+        "wifi_lan": "wifi",
+        "lan": "wifi",
+        "local_only": "wifi",
+        "remote": "remote",
+        "remote_relay": "remote",
+        "remote_only": "remote",
+        "relay": "remote",
+    }
+    return mapping.get(raw, "auto")
 
 
 def normalize_transport_type(

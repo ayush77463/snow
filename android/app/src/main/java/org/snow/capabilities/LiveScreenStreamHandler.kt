@@ -125,6 +125,8 @@ class LiveScreenStreamHandler(
     private val _stats = MutableStateFlow(StreamStats())
     val stats: StateFlow<StreamStats> = _stats.asStateFlow()
 
+    fun getActiveTargetEndpoints(): List<ScreenTargetEndpoint> = activeTargets.toList()
+
     internal data class TargetFrameEnvelope(
         val frameBytes: ByteArray,
         val relayFrameBytes: ByteArray?,

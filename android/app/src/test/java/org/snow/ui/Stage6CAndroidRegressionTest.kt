@@ -39,7 +39,7 @@ class Stage6CAndroidRegressionTest {
         assertTrue(screenSection.contains("INCOMING LIVE SCREEN"))
         assertTrue(screenSection.contains("SHARE THIS PHONE SCREEN"))
         assertTrue(screenSection.contains("Select devices to share with"))
-        assertTrue(screenSection.contains("ONE-TIME SCREEN CAPTURE"))
+        assertFalse(screenSection.contains("ONE-TIME SCREEN CAPTURE"))
 
         val appSrc = resolveModuleFile("src/main/java/org/snow/ui/SnowApp.kt").readText()
         assertTrue(appSrc.contains("Sharing Screen"))

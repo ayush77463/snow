@@ -41,7 +41,11 @@ data class RelayMcpForwarderState(
     val registeredSnowId: String = "",
     val mcpEndpointUrl: String = "",
     val sessionGeneration: Long = 0L,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val hubConnected: Boolean = connected,
+    val mcpEndpointRegistered: Boolean = connected && registeredSnowId.isNotBlank(),
+    val authorizedClientCount: Int = 0,
+    val mcpSessionInitialized: Boolean = false
 )
 
 /**
@@ -70,16 +74,20 @@ class AndroidMcpRelayForwarder(
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build(),
     private val webSocketFactory: ((Request, WebSocketListener) -> WebSocket)? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val onStateChanged: ((RelayMcpForwarderState) -> Unit)? = null,
-    private val heartbeatIntervalMs: Long = 20_000L
+    private val heartbeatIntervalMs: Long = 20_000L,
+    private val authorizedClientCountProvider: () -> Int = { 0 },
+    private val mcpSessionInitializedProvider: () -> Boolean = { responder.hasInitializedSession() }
 ) {
     companion object {
         private const val TAG = "AndroidMcpRelayFwd"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-        private val ALLOWED_METHODS = setOf("GET", "POST", "DELETE")
+        private val ALLOWED_METHODS = setOf("GET", "POST", "DELETE", "OPTIONS", "HEAD")
         private val HOP_BY_HOP_HEADERS = setOf(
             "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
             "te", "trailers", "transfer-encoding", "upgrade", "content-length"
@@ -133,7 +141,26 @@ class AndroidMcpRelayForwarder(
         return if (snowId.isNotBlank()) "$cleanHub/u/$snowId/mcp" else ""
     }
 
-    fun start(recoveryTakeover: Boolean = false) {
+    fun refreshStateSnapshot() {
+        val regSnow = safeSnowId()
+        val conn = isConnected()
+        emitState(
+            RelayMcpForwarderState(
+                enabled = enabledProvider(),
+                connected = conn,
+                registeredSnowId = regSnow,
+                mcpEndpointUrl = currentEndpointUrl(),
+                sessionGeneration = generationCounter.get(),
+                lastError = if (conn) null else _state.value.lastError,
+                hubConnected = conn,
+                mcpEndpointRegistered = conn && regSnow.isNotBlank(),
+                authorizedClientCount = authorizedClientCountProvider(),
+                mcpSessionInitialized = conn && mcpSessionInitializedProvider()
+            )
+        )
+    }
+
+    fun start(recoveryTakeover: Boolean = true) {
         if (!enabledProvider()) {
             SafeLog.i(TAG, "Android Remote MCP forwarder is disabled by user preference.")
             emitState(
@@ -143,7 +170,11 @@ class AndroidMcpRelayForwarder(
                     registeredSnowId = safeSnowId(),
                     mcpEndpointUrl = currentEndpointUrl(),
                     sessionGeneration = generationCounter.get(),
-                    lastError = null
+                    lastError = null,
+                    hubConnected = false,
+                    mcpEndpointRegistered = false,
+                    authorizedClientCount = authorizedClientCountProvider(),
+                    mcpSessionInitialized = false
                 )
             )
             return
@@ -221,7 +252,11 @@ class AndroidMcpRelayForwarder(
                 registeredSnowId = safeSnowId(),
                 mcpEndpointUrl = currentEndpointUrl(),
                 sessionGeneration = generationCounter.get(),
-                lastError = null
+                lastError = null,
+                hubConnected = false,
+                mcpEndpointRegistered = false,
+                authorizedClientCount = authorizedClientCountProvider(),
+                mcpSessionInitialized = false
             )
         )
     }
@@ -246,14 +281,14 @@ class AndroidMcpRelayForwarder(
         }
 
         val devId = deviceIdProvider().trim().ifEmpty { devKey.snowId }
-        val netId = networkIdProvider()?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }.orEmpty()
 
+        // Standalone /u/<SNOW_ID>/mcp tunnel deliberately omits network_id/network_ids so
+        // mesh/network changes never disrupt Remote AI Link.
         val sessionToken = try {
             authenticateDeviceHubSession(
                 hubBase = cleanHub,
                 devKey = devKey,
-                deviceId = devId,
-                networkId = netId
+                deviceId = devId
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -283,10 +318,9 @@ class AndroidMcpRelayForwarder(
                     put("hub_token", sessionToken)
                     put("snow_id", devKey.snowId)
                     put("device_id", devId)
-                    if (netId.isNotEmpty()) put("network_id", netId)
                     put("mcp_tunnel", true)
                     put("session_generation", gen)
-                    if (recoveryTakeover) put("recovery_takeover", true)
+                    put("recovery_takeover", true)
                 }
                 webSocket.send(hello.toString())
             }
@@ -394,7 +428,11 @@ class AndroidMcpRelayForwarder(
                 registeredSnowId = devKey.snowId,
                 mcpEndpointUrl = endpointUrl,
                 sessionGeneration = gen,
-                lastError = null
+                lastError = null,
+                hubConnected = true,
+                mcpEndpointRegistered = true,
+                authorizedClientCount = authorizedClientCountProvider(),
+                mcpSessionInitialized = mcpSessionInitializedProvider()
             )
         )
     }
@@ -402,14 +440,12 @@ class AndroidMcpRelayForwarder(
     private suspend fun authenticateDeviceHubSession(
         hubBase: String,
         devKey: DeviceKeyIdentity,
-        deviceId: String,
-        networkId: String
+        deviceId: String
     ): String = withContext(Dispatchers.IO) {
         val chReqBody = JSONObject().apply {
             put("snow_id", devKey.snowId)
             put("public_key", devKey.publicKeyB64)
             put("device_id", deviceId)
-            if (networkId.isNotEmpty()) put("network_id", networkId)
         }
         val chReq = Request.Builder()
             .url("$hubBase/v1/hub/challenge")
@@ -438,7 +474,7 @@ class AndroidMcpRelayForwarder(
             nonce = nonce,
             expiresAt = expiresAt,
             deviceId = deviceId,
-            networkId = networkId,
+            networkId = "",
             audience = audience
         )
 
@@ -448,7 +484,6 @@ class AndroidMcpRelayForwarder(
             put("public_key", devKey.publicKeyB64)
             put("signature", sigB64)
             put("device_id", deviceId)
-            if (networkId.isNotEmpty()) put("network_id", networkId)
         }
         val sessReq = Request.Builder()
             .url("$hubBase/v1/hub/session")
@@ -568,7 +603,11 @@ class AndroidMcpRelayForwarder(
                 registeredSnowId = safeSnowId(),
                 mcpEndpointUrl = currentEndpointUrl(),
                 sessionGeneration = gen,
-                lastError = errText
+                lastError = errText,
+                hubConnected = false,
+                mcpEndpointRegistered = false,
+                authorizedClientCount = authorizedClientCountProvider(),
+                mcpSessionInitialized = false
             )
         )
         if (shouldRetry) {
@@ -590,7 +629,11 @@ class AndroidMcpRelayForwarder(
                 registeredSnowId = safeSnowId(),
                 mcpEndpointUrl = currentEndpointUrl(),
                 sessionGeneration = generationCounter.get(),
-                lastError = errorMessage
+                lastError = errorMessage,
+                hubConnected = false,
+                mcpEndpointRegistered = false,
+                authorizedClientCount = authorizedClientCountProvider(),
+                mcpSessionInitialized = false
             )
         )
         if (!manuallyStopped.get() && autoReconnect && enabledProvider()) {
@@ -610,7 +653,7 @@ class AndroidMcpRelayForwarder(
             reconnectJob = scope.launch {
                 delay(waitMs)
                 if (!isActive || manuallyStopped.get() || !enabledProvider()) return@launch
-                start(recoveryTakeover = false)
+                start(recoveryTakeover = true)
             }
         }
         if (!lastErr.isNullOrBlank()) {
@@ -650,13 +693,40 @@ class AndroidMcpRelayForwarder(
         return "$wsBase/v1/tunnel"
     }
 
-    private fun normalizeForwardedSubpath(rawPath: String, snowId: String): String {
+    internal fun normalizeForwardedSubpath(rawPath: String, snowId: String): String {
         var clean = rawPath.trim().substringBefore('?')
-        val prefix = "/u/$snowId"
-        if (clean.startsWith(prefix, ignoreCase = true)) {
-            clean = clean.substring(prefix.length)
+        val wellKnownPrefixes = listOf(
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server"
+        )
+        for (wk in wellKnownPrefixes) {
+            if (clean.equals(wk, ignoreCase = true) ||
+                clean.equals("$wk/", ignoreCase = true) ||
+                clean.equals("$wk/mcp", ignoreCase = true)
+            ) {
+                return wk
+            }
+            if (clean.startsWith("$wk/", ignoreCase = true)) {
+                val tail = clean.substring(wk.length)
+                if (snowId.isNotBlank() && (
+                        tail.equals("/u/$snowId", ignoreCase = true) ||
+                        tail.equals("/u/$snowId/", ignoreCase = true) ||
+                        tail.equals("/u/$snowId/mcp", ignoreCase = true) ||
+                        tail.equals("/u/$snowId/mcp/", ignoreCase = true)
+                    )
+                ) {
+                    return wk
+                }
+            }
         }
-        if (clean.isEmpty()) return "/mcp"
+        val prefix = "/u/$snowId"
+        if (snowId.isNotBlank() && clean.startsWith(prefix, ignoreCase = true)) {
+            val remainder = clean.substring(prefix.length)
+            if (remainder.isEmpty() || remainder.startsWith("/")) {
+                clean = remainder
+            }
+        }
+        if (clean.isEmpty() || clean == "/") return "/mcp"
         return if (clean.startsWith("/")) clean else "/$clean"
     }
 

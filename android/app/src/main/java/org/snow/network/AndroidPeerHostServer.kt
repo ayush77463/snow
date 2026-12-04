@@ -106,7 +106,8 @@ class AndroidPeerHostServer(
     private val pinDetailedVerifier: ((String) -> PinVerificationResult)? = null,
     private val onNetworkNegotiated: ((NetworkNegotiationOutcome) -> Unit)? = null,
     private val mergeDecisionHandler: ((txId: String, decision: String, actingDeviceId: String) -> NetworkMergeCommandResult)? = null,
-    private val perDeviceProfileProvider: ((String) -> String?)? = null
+    private val perDeviceProfileProvider: ((String) -> String?)? = null,
+    private val secondaryTokenStorage: TokenStorage? = null
 ) {
     companion object {
         private const val TAG = "AndroidPeerHostServer"
@@ -447,6 +448,7 @@ class AndroidPeerHostServer(
 
         val newToken = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "")
         tokenStorage.saveTokenForDevice(peerId, newToken)
+        secondaryTokenStorage?.saveTokenForDevice(peerId, newToken)
         val newSessionId = UUID.randomUUID().toString()
         val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
         val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
@@ -695,9 +697,10 @@ class AndroidPeerHostServer(
             val presentedToken = data["auth_token"] as? String
             val rawPeerId = (data["device_id"] as? String)?.trim()
             val storedDeviceIds = tokenStorage.listStoredDeviceIds()
+            val secStoredDeviceIds = secondaryTokenStorage?.listStoredDeviceIds().orEmpty()
             val peerId = if (!rawPeerId.isNullOrBlank()) {
                 rawPeerId
-            } else if (storedDeviceIds.isEmpty()) {
+            } else if (storedDeviceIds.isEmpty() && secStoredDeviceIds.isEmpty()) {
                 // Legacy single-device/validator callers that omit device_id before per-device pairing
                 "legacy-peer"
             } else {
@@ -706,7 +709,8 @@ class AndroidPeerHostServer(
 
             val storedToken = if (!peerId.isNullOrBlank()) {
                 tokenStorage.getTokenForDevice(peerId)
-                    ?: if (storedDeviceIds.isEmpty()) tokenStorage.getToken() else null
+                    ?: secondaryTokenStorage?.getTokenForDevice(peerId)
+                    ?: if (storedDeviceIds.isEmpty() && secStoredDeviceIds.isEmpty()) tokenStorage.getToken() else null
             } else {
                 null
             }
@@ -1064,7 +1068,18 @@ class AndroidPeerHostServer(
                             val items = clipboardBufferListProvider?.invoke(50) ?: emptyList()
                             val found = items.firstOrNull { (it["item_id"] as? String)?.trim() == reqId }
                             if (found != null) {
-                                Pair(mapOf("status" to "success", "action" to "clipboard_buffer_get", "item" to found), null)
+                                val textContent = (found["text_content"] as? String)
+                                    ?: (found["preview_text"] as? String)
+                                    ?: ""
+                                Pair(
+                                    mapOf(
+                                        "status" to "success",
+                                        "action" to "clipboard_buffer_get",
+                                        "item" to found,
+                                        "text_content" to textContent
+                                    ),
+                                    null
+                                )
                             } else {
                                 Pair(null, SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found."))
                             }

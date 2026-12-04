@@ -52,6 +52,7 @@ class SnowHttpTransferServer:
         cert_path: Optional[str | Path] = None,
         usb_ready_checker: Optional[Any] = None,
         max_relay_transfer_bytes: int = 100 * 1024 * 1024,
+        on_screen_frame_ingested: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.db_manager = db_manager
@@ -61,6 +62,7 @@ class SnowHttpTransferServer:
         self.cert_path = Path(cert_path) if cert_path else None
         self.usb_ready_checker = usb_ready_checker
         self.max_relay_transfer_bytes = int(max_relay_transfer_bytes)
+        self.on_screen_frame_ingested = on_screen_frame_ingested
 
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
@@ -556,7 +558,7 @@ class SnowHttpTransferServer:
             except Exception:
                 pass
 
-        # Stream request body into .part file in bounded 64 KiB chunks
+        # Stream request body into .part file in bounded 256 KiB chunks
         bytes_written = expected_start
         try:
             with open(part_path, write_mode) as f:
@@ -1057,6 +1059,9 @@ class SnowHttpTransferServer:
             )
 
         sess = self._screen_sessions.get(sender_id, {})
+        prev_state = sess.get("state")
+        prev_session_id = sess.get("session_id")
+        prev_had_frame = bool(sess.get("frame_bytes"))
         session_id = request.headers.get("X-Snow-Session-Id") or sess.get("session_id") or str(uuid.uuid4())
         try:
             width = int(request.headers.get("X-Snow-Frame-Width", 0)) or int(sess.get("frame_width", 0))
@@ -1099,6 +1104,19 @@ class SnowHttpTransferServer:
             return web.json_response({"status": "STALE_FRAME_DROPPED"}, status=200)
 
         saved_sess = self._screen_sessions[sender_id]
+        is_new_stream = (
+            prev_state != "STREAMING"
+            or prev_session_id != saved_sess.get("session_id")
+            or not prev_had_frame
+        )
+        if is_new_stream and callable(self.on_screen_frame_ingested):
+            try:
+                import inspect
+                cb_res = self.on_screen_frame_ingested(sender_id, dict(saved_sess))
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+            except Exception as cb_exc:
+                logger.debug("on_screen_frame_ingested callback error: %s", cb_exc)
         return web.json_response({
             "status": "ACCEPTED",
             "frame_size": len(body),
@@ -1437,6 +1455,7 @@ class SnowHttpTransferServer:
 
         response = web.FileResponse(
             apk_path,
+            chunk_size=CHUNK_SIZE,
             headers={
                 "Content-Type": "application/vnd.android.package-archive",
                 "Content-Disposition": f'attachment; filename="{apk_path.name}"'

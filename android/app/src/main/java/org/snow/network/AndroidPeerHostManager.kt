@@ -248,6 +248,10 @@ class AndroidPeerHostManager(
     private val secureRandom = java.security.SecureRandom()
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeRendezvousRegisterJob: Job? = null
+    @Volatile
+    private var lastRegisteredRendezvousId: String? = null
+    @Volatile
+    private var lastRegisteredHandshakeToken: String? = null
     private val hubHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -272,6 +276,9 @@ class AndroidPeerHostManager(
     var localDeviceIdProvider: (() -> String?)? = null
 
     @Volatile
+    internal var localIpEnumeratorForTest: (() -> List<String>)? = null
+
+    @Volatile
     var rendezvousRegistrar: ((pin: String, handshakeToken: String?, snowId: String?, networkId: String?, ttlSeconds: Long) -> Unit)? = null
 
     private val _hostState = MutableStateFlow(PeerHostState())
@@ -292,6 +299,7 @@ class AndroidPeerHostManager(
      * Enumerate all usable local IPv4 addresses ranked deterministically (Hotspot -> Wi-Fi -> Wired/USB -> Other).
      */
     fun enumerateLocalIpv4Candidates(): List<String> {
+        localIpEnumeratorForTest?.invoke()?.let { return it }
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             val rawCandidates = mutableListOf<NetworkInterfaceCandidate>()
@@ -410,6 +418,8 @@ class AndroidPeerHostManager(
     fun cancelPairingPin() {
         currentEphemeralPin = null
         currentHandshakeToken = null
+        lastRegisteredRendezvousId = null
+        lastRegisteredHandshakeToken = null
         activeRendezvousRegisterJob?.cancel()
         activeRendezvousRegisterJob = null
         _hostState.value = _hostState.value.copy(
@@ -466,10 +476,36 @@ class AndroidPeerHostManager(
         val cleanHtok = handshakeToken?.trim()?.takeIf { it.isNotBlank() }
         if (cleanPin.isBlank() && cleanHtok == null) return
 
+        activeRendezvousRegisterJob?.cancel()
+        activeRendezvousRegisterJob = managerScope.launch {
+            registerRendezvousSlotSync(
+                pin = cleanPin,
+                handshakeToken = cleanHtok,
+                timeoutMs = 12_000L
+            )
+        }
+    }
+
+    /**
+     * Synchronously register a PIN and/or handshake_token rendezvous slot on Render Hub with 1 retry.
+     * Returns the assigned `rendezvous_id` on success, or `null` if unavailable/failed.
+     */
+    @JvmOverloads
+    fun registerRendezvousSlotSync(
+        pin: String? = null,
+        handshakeToken: String? = null,
+        hubUrlOverride: String? = null,
+        timeoutMs: Long = 12_000L
+    ): String? {
+        val cleanPin = pin?.trim().orEmpty()
+        val cleanHtok = handshakeToken?.trim()?.takeIf { it.isNotBlank() }
+            ?: getCurrentHandshakeTokenInfo()?.first
+        if (cleanPin.isBlank() && cleanHtok == null) return null
+
         val customRegistrar = rendezvousRegistrar
-        val hubUrl = hubHttpUrlProvider?.invoke()?.trim()?.trimEnd('/')
+        val hubUrl = (hubUrlOverride ?: hubHttpUrlProvider?.invoke())?.trim()?.trimEnd('/')
         if (customRegistrar == null && hubUrl.isNullOrBlank()) {
-            return
+            return null
         }
         try {
             onRendezvousSlotOpened?.invoke()
@@ -499,20 +535,24 @@ class AndroidPeerHostManager(
             .takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'A'..'F' } }
         val ttlSec = (PIN_VALIDITY_MS / 1000L).coerceIn(10L, 120L)
 
-        activeRendezvousRegisterJob?.cancel()
-        activeRendezvousRegisterJob = managerScope.launch {
-            if (customRegistrar != null) {
-                try {
-                    customRegistrar.invoke(cleanPin, cleanHtok, snowId, netId, ttlSec)
-                } catch (e: Exception) {
-                    SafeLog.w(TAG, "Custom rendezvous registrar error: ${e.message}")
-                }
-                return@launch
+        if (customRegistrar != null) {
+            return try {
+                customRegistrar.invoke(cleanPin, cleanHtok, snowId, netId, ttlSec)
+                lastRegisteredRendezvousId
+            } catch (e: Exception) {
+                SafeLog.w(TAG, "Custom rendezvous registrar error: ${e.message}")
+                null
             }
-            if (hubUrl.isNullOrBlank() || devKey == null || devId.isBlank()) {
-                return@launch
-            }
-            openRendezvousSlotOnHub(
+        }
+        if (hubUrl.isNullOrBlank() || devKey == null || devId.isBlank()) {
+            return null
+        }
+
+        val deadlineMs = clockMillis() + timeoutMs.coerceAtLeast(1_500L)
+        for (attempt in 0..1) {
+            val remaining = deadlineMs - clockMillis()
+            if (attempt > 0 && remaining < 800L) break
+            val rdvId = openRendezvousSlotOnHub(
                 hubBase = hubUrl,
                 devKey = devKey,
                 deviceId = devId,
@@ -521,9 +561,26 @@ class AndroidPeerHostManager(
                 certFingerprintHex = certFp,
                 pin = cleanPin,
                 handshakeToken = cleanHtok,
-                ttlSeconds = ttlSec
+                ttlSeconds = ttlSec,
+                callTimeoutMs = remaining.coerceIn(1_500L, 12_000L)
             )
+            if (!rdvId.isNullOrBlank()) {
+                lastRegisteredRendezvousId = rdvId
+                lastRegisteredHandshakeToken = cleanHtok
+                return rdvId
+            }
+            if (attempt == 0) {
+                val pauseMs = minOf(350L, (deadlineMs - clockMillis()).coerceAtLeast(0L) / 2L)
+                if (pauseMs >= 50L) {
+                    try {
+                        Thread.sleep(pauseMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
         }
+        return null
     }
 
     private fun openRendezvousSlotOnHub(
@@ -535,9 +592,16 @@ class AndroidPeerHostManager(
         certFingerprintHex: String?,
         pin: String,
         handshakeToken: String?,
-        ttlSeconds: Long
-    ) {
-        try {
+        ttlSeconds: Long,
+        callTimeoutMs: Long = 10_000L
+    ): String? {
+        return try {
+            val httpClient = hubHttpClient.newBuilder()
+                .connectTimeout(callTimeoutMs.coerceIn(1_500L, 10_000L), TimeUnit.MILLISECONDS)
+                .readTimeout(callTimeoutMs.coerceIn(1_500L, 12_000L), TimeUnit.MILLISECONDS)
+                .writeTimeout(callTimeoutMs.coerceIn(1_500L, 12_000L), TimeUnit.MILLISECONDS)
+                .callTimeout(callTimeoutMs.coerceIn(1_500L, 12_000L), TimeUnit.MILLISECONDS)
+                .build()
             val mediaType = "application/json; charset=utf-8".toMediaType()
             val challengeReqJson = JSONObject().apply {
                 put("snow_id", devKey.snowId)
@@ -550,10 +614,10 @@ class AndroidPeerHostManager(
                 .post(challengeReqJson.toString().toRequestBody(mediaType))
                 .build()
 
-            val chObj = hubHttpClient.newCall(challengeReq).execute().use { resp ->
+            val chObj = httpClient.newCall(challengeReq).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     SafeLog.w(TAG, "Rendezvous hub challenge failed: HTTP ${resp.code}")
-                    return
+                    return null
                 }
                 JSONObject(resp.body?.string().orEmpty())
             }
@@ -563,7 +627,7 @@ class AndroidPeerHostManager(
             val audience = chObj.optString("audience", "render-hub-tunnel").trim()
             if (challengeId.isEmpty() || nonce.isEmpty() || expiresAt <= 0L) {
                 SafeLog.w(TAG, "Malformed /v1/hub/challenge response while opening PIN rendezvous.")
-                return
+                return null
             }
 
             val signature = devKey.signDeviceHubChallenge(
@@ -587,14 +651,14 @@ class AndroidPeerHostManager(
                 .post(sessionReqJson.toString().toRequestBody(mediaType))
                 .build()
 
-            val hubToken = hubHttpClient.newCall(sessionReq).execute().use { resp ->
+            val hubToken = httpClient.newCall(sessionReq).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     SafeLog.w(TAG, "Rendezvous hub session exchange failed: HTTP ${resp.code}")
-                    return
+                    return null
                 }
                 JSONObject(resp.body?.string().orEmpty()).optString("token").trim()
             }
-            if (hubToken.isEmpty()) return
+            if (hubToken.isEmpty()) return null
 
             val openJson = JSONObject().apply {
                 if (networkId.isNotBlank()) put("network_id", networkId)
@@ -611,16 +675,19 @@ class AndroidPeerHostManager(
                 .addHeader("Authorization", "Bearer $hubToken")
                 .post(openJson.toString().toRequestBody(mediaType))
                 .build()
-            hubHttpClient.newCall(openReq).execute().use { resp ->
+            httpClient.newCall(openReq).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    val rdvId = JSONObject(resp.body?.string().orEmpty()).optString("rendezvous_id")
+                    val rdvId = JSONObject(resp.body?.string().orEmpty()).optString("rendezvous_id").trim()
                     SafeLog.i(TAG, "Registered /v1/rendezvous/open slot ($rdvId) for snow_id=$snowId")
+                    rdvId.takeIf { it.isNotEmpty() }
                 } else {
                     SafeLog.w(TAG, "Failed registering /v1/rendezvous/open slot: HTTP ${resp.code}")
+                    null
                 }
             }
         } catch (e: Exception) {
             SafeLog.w(TAG, "Rendezvous hub registration skipped/error: ${e.message}")
+            null
         }
     }
 
@@ -735,9 +802,9 @@ class AndroidPeerHostManager(
         if (state.ipAddress != "--" && state.ipAddress.isNotBlank() && isValidRoutableLocalIpv4(state.ipAddress)) {
             rankedCandidates.add(state.ipAddress)
         }
-        rankedCandidates.addAll(enumerateLocalIpv4Candidates())
+        val enumIps = localIpEnumeratorForTest?.invoke() ?: enumerateLocalIpv4Candidates()
+        rankedCandidates.addAll(enumIps)
         val ipList = rankedCandidates.toList()
-        if (ipList.isEmpty()) return null
 
         val effectiveNetId = networkId?.trim()?.uppercase()?.takeIf { isValidCanonicalNetworkId(it) }
             ?: configuredNetworkId?.trim()?.uppercase()?.takeIf { isValidCanonicalNetworkId(it) }
@@ -749,6 +816,13 @@ class AndroidPeerHostManager(
         }
         if (activePin.isBlank() && version == 1) return null
         val activeHandshakeToken = getCurrentHandshakeTokenInfo()?.first ?: generateHandshakeToken(effectiveNetId)
+        val effectiveHubUrl = hubUrl?.trim()?.takeIf { it.isNotBlank() }
+        val effectiveRdvId = rdvId?.trim()?.takeIf { it.isNotBlank() }
+            ?: lastRegisteredRendezvousId?.trim()?.takeIf {
+                it.isNotBlank() && lastRegisteredHandshakeToken == activeHandshakeToken
+            }
+        val hasHubRendezvous = !effectiveHubUrl.isNullOrBlank() && !effectiveRdvId.isNullOrBlank()
+        if (ipList.isEmpty() && !hasHubRendezvous) return null
         val effectiveSnowId = snowId?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: configuredSnowId
         val expSec = (clockMillis() + HANDSHAKE_TOKEN_VALIDITY_MS) / 1000L
 
@@ -766,8 +840,8 @@ class AndroidPeerHostManager(
                 put("ips", org.json.JSONArray(ipList))
                 if (activePin.isNotBlank()) put("pin", activePin)
                 put("handshake_token", activeHandshakeToken)
-                hubUrl?.trim()?.takeIf { it.isNotBlank() }?.let { put("hub_url", it) }
-                rdvId?.trim()?.takeIf { it.isNotBlank() }?.let { put("rdv_id", it) }
+                effectiveHubUrl?.let { put("hub_url", it) }
+                effectiveRdvId?.let { put("rdv_id", it) }
                 put("exp", expSec)
             } else {
                 put("v", 1)
@@ -779,6 +853,8 @@ class AndroidPeerHostManager(
                 put("fp", cleanFp)
                 put("pin", activePin)
                 put("handshake_token", activeHandshakeToken)
+                effectiveHubUrl?.let { put("hub_url", it) }
+                effectiveRdvId?.let { put("rdv_id", it) }
             }
         }
         return json.toString()
@@ -967,7 +1043,9 @@ class AndroidPeerHostManager(
         transferStorageDir: java.io.File? = null,
         perDeviceProfileProvider: ((String) -> String)? = null,
         freeSpaceProvider: ((java.io.File) -> Long)? = null,
-        onHostNetworkUpdated: ((String?) -> Unit)? = null
+        onHostNetworkUpdated: ((String?) -> Unit)? = null,
+        secondaryTokenStorage: TokenStorage? = null,
+        commitReceivedFileCallback: ((partFile: File, fileName: String) -> String?)? = null
     ): Boolean {
         if (!hostModeSettingEnabled.get()) {
             SafeLog.w(
@@ -1045,7 +1123,8 @@ class AndroidPeerHostManager(
             mergeDecisionHandler = { txId, decision, actingDev ->
                 resolveMergeDecision(txId, decision, actingDev)
             },
-            perDeviceProfileProvider = perDeviceProfileProvider
+            perDeviceProfileProvider = perDeviceProfileProvider,
+            secondaryTokenStorage = secondaryTokenStorage
         )
 
         val success = newServer.start()
@@ -1083,7 +1162,9 @@ class AndroidPeerHostManager(
                     activeProfileProvider = { dispatcher.activePermissionProfile },
                     storageRootDir = transferStorageDir,
                     perDeviceProfileProvider = perDeviceProfileProvider,
-                    freeSpaceProvider = freeSpaceProvider
+                    freeSpaceProvider = freeSpaceProvider,
+                    secondaryTokenStorage = secondaryTokenStorage,
+                    commitReceivedFileCallback = commitReceivedFileCallback
                 )
                 if (ms.start()) {
                     mediaServer = ms
@@ -1168,6 +1249,61 @@ class AndroidPeerHostManager(
     fun listAuthenticatedPeers(): List<String> = server?.listAuthenticatedPeerDeviceIds() ?: emptyList()
 
     fun listAuthenticatedPeerInfos(): List<PeerAuthEvent> = server?.listAuthenticatedPeerInfos() ?: emptyList()
+
+    /**
+     * Handle relayed peer control actions arriving via Render Hub E2E tunnel (staging downloads
+     * and clipboard buffer queries) using the same logic as direct WSS Peer Host connections.
+     */
+    fun handleRelayedControlAction(
+        sourceId: String,
+        action: String,
+        data: Map<String, Any?>,
+        dispatcher: AndroidCapabilityDispatcher? = null
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val cleanSource = sourceId.trim().ifBlank { configuredLocalDeviceId }
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "desktop_file_stage_download", "file_stage_download" -> {
+                val ms = mediaServer ?: return null to SnowError(
+                    ErrorCode.DEVICE_NOT_FOUND,
+                    "Android Peer Media Server is not active to stage downloads."
+                )
+                val disp = dispatcher ?: appContext?.let { ctx ->
+                    AndroidCapabilityDispatcher(ctx) { null }.apply {
+                        val settings = ctx.getSharedPreferences("snow_settings", Context.MODE_PRIVATE)
+                        activePermissionProfile = settings.getString(
+                            "permission_profile",
+                            settings.getString("active_permission_profile", "full_control")
+                        ) ?: "full_control"
+                    }
+                } ?: return null to SnowError(ErrorCode.INTERNAL_ERROR, "Capability dispatcher unavailable.")
+                stageDownloadForPeer(ms, disp, cleanSource, data)
+            }
+            "clipboard_buffer_list" -> {
+                val limit = (data["limit"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 25
+                val items = clipboardBufferListProvider?.invoke(limit) ?: emptyList()
+                mapOf("status" to "success", "action" to "clipboard_buffer_list", "items" to items) to null
+            }
+            "clipboard_buffer_get" -> {
+                val reqId = (data["item_id"] as? String)?.trim().orEmpty()
+                val items = clipboardBufferListProvider?.invoke(50) ?: emptyList()
+                val found = items.firstOrNull { (it["item_id"] as? String)?.trim() == reqId }
+                if (found != null) {
+                    val textContent = (found["text_content"] as? String)
+                        ?: (found["preview_text"] as? String)
+                        ?: ""
+                    mapOf(
+                        "status" to "success",
+                        "action" to "clipboard_buffer_get",
+                        "item" to found,
+                        "text_content" to textContent
+                    ) to null
+                } else {
+                    null to SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found.")
+                }
+            }
+            else -> null to SnowError(ErrorCode.UNSUPPORTED_ACTION, "Unsupported relayed control action '$action'.")
+        }
+    }
 
     private fun stageDownloadForPeer(
         ms: AndroidPeerMediaServer,

@@ -43,8 +43,19 @@ class Milestone3BSection5TransportUiPlayProtectTest {
         )
         assertTrue(allowed)
 
-        // Cooldown suppression (< 5s)
+        // Cooldown suppression (< 1.5s) while allowing probes once >= 1.5s elapses
         assertFalse(
+            SnowForegroundService.shouldProbeUsbPromotion(
+                connectionMode = "auto",
+                userDisconnected = false,
+                isConnected = true,
+                isAuthenticated = true,
+                currentHost = "192.168.1.25",
+                nowMs = 11_000L,
+                lastAttemptMs = 10_000L
+            )
+        )
+        assertTrue(
             SnowForegroundService.shouldProbeUsbPromotion(
                 connectionMode = "auto",
                 userDisconnected = false,

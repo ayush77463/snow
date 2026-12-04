@@ -97,7 +97,9 @@ class AndroidPeerMediaServer(
     private val storageRootDir: File? = null,
     private val perDeviceProfileProvider: ((String) -> String)? = null,
     private val freeSpaceProvider: ((File) -> Long)? = null,
-    val maxTransferSizeBytes: Long = MAX_SUPPORTED_TRANSFER_SIZE_BYTES
+    val maxTransferSizeBytes: Long = MAX_SUPPORTED_TRANSFER_SIZE_BYTES,
+    private val secondaryTokenStorage: TokenStorage? = null,
+    private val commitReceivedFileCallback: ((partFile: File, fileName: String) -> String?)? = null
 ) {
     companion object {
         private const val TAG = "AndroidPeerMediaServer"
@@ -107,7 +109,7 @@ class AndroidPeerMediaServer(
         const val MAX_SMALL_JSON_BYTES = 32768
         const val MAX_HEADER_LINE_COUNT = 64
         const val MAX_HEADER_TOTAL_BYTES = 32768
-        const val STREAM_CHUNK_SIZE = 64 * 1024 // 64 KiB
+        const val STREAM_CHUNK_SIZE = 256 * 1024 // 256 KiB local throughput chunk
         const val MAX_SUPPORTED_TRANSFER_SIZE_BYTES = 16L * 1024L * 1024L * 1024L // 16 GiB
         private val SHA256_HEX_REGEX = Regex("^[a-f0-9]{64}$")
         private val TRANSFER_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{4,128}$")
@@ -341,6 +343,7 @@ class AndroidPeerMediaServer(
         if (presented.isEmpty()) return null
 
         val perDeviceStored = tokenStorage.getTokenForDevice(deviceId)
+            ?: secondaryTokenStorage?.getTokenForDevice(deviceId)
         if (!perDeviceStored.isNullOrBlank()) {
             val ok = MessageDigest.isEqual(
                 presented.toByteArray(Charsets.UTF_8),
@@ -350,7 +353,10 @@ class AndroidPeerMediaServer(
         }
 
         // Only allow custom test validator when no per-device token slots have been provisioned.
-        if (tokenStorage.listStoredDeviceIds().isEmpty() && peerTokenValidator?.invoke(presented) == true) {
+        if (tokenStorage.listStoredDeviceIds().isEmpty() &&
+            secondaryTokenStorage?.listStoredDeviceIds().isNullOrEmpty() &&
+            peerTokenValidator?.invoke(presented) == true
+        ) {
             return deviceId
         }
         return null
@@ -869,11 +875,29 @@ class AndroidPeerMediaServer(
             return writeJson(output, 422, JSONObject().put("error", "SHA-256 integrity mismatch").put("expected", rec.sha256).put("actual", actualSha))
         }
 
-        val finalDest = resolveConflictSafeDestFile(rec.fileName)
-            ?: return writeJson(output, 500, JSONObject().put("error", "Unable to resolve safe destination"))
-        finalDest.parentFile?.mkdirs()
-        if (!partFile.renameTo(finalDest)) {
-            streamMoveFallback(partFile, finalDest)
+        val committedExternalPath = commitReceivedFileCallback?.let { cb ->
+            try {
+                cb.invoke(partFile, rec.fileName)?.takeIf { it.isNotBlank() }
+            } catch (e: Exception) {
+                SafeLog.w(TAG, "commitReceivedFileCallback failed for ${rec.fileName}: ${e.message}")
+                null
+            }
+        }
+        val finalName: String
+        val finalPath: String
+        if (committedExternalPath != null) {
+            finalName = rec.fileName
+            finalPath = committedExternalPath
+            try { partFile.delete() } catch (_: Exception) {}
+        } else {
+            val finalDest = resolveConflictSafeDestFile(rec.fileName)
+                ?: return writeJson(output, 500, JSONObject().put("error", "Unable to resolve safe destination"))
+            finalDest.parentFile?.mkdirs()
+            if (!partFile.renameTo(finalDest)) {
+                streamMoveFallback(partFile, finalDest)
+            }
+            finalName = finalDest.name
+            finalPath = finalDest.absolutePath
         }
 
         synchronized(rec.stateLock) {
@@ -881,7 +905,7 @@ class AndroidPeerMediaServer(
                 return writeJson(output, 409, JSONObject().put("error", "Transfer cancelled before finalization"))
             }
             rec.currentOffset = rec.fileSize
-            rec.filePath = finalDest.absolutePath
+            rec.filePath = finalPath
             rec.state = PeerTransferState.COMPLETED
             rec.errorMessage = null
             rec.updatedAtMs = System.currentTimeMillis()
@@ -896,7 +920,8 @@ class AndroidPeerMediaServer(
                 .put("transfer_id", tid)
                 .put("sha256", actualSha)
                 .put("bytes_transferred", rec.fileSize)
-                .put("file_name", finalDest.name)
+                .put("file_name", finalName)
+                .put("saved_path", finalPath)
         )
     }
 
@@ -1031,8 +1056,11 @@ class AndroidPeerMediaServer(
 
     private fun isDeviceCurrentlyTrusted(deviceId: String): Boolean {
         val perDevice = tokenStorage.getTokenForDevice(deviceId)
+            ?: secondaryTokenStorage?.getTokenForDevice(deviceId)
         if (!perDevice.isNullOrBlank()) return true
-        return tokenStorage.listStoredDeviceIds().isEmpty() && peerTokenValidator != null
+        return tokenStorage.listStoredDeviceIds().isEmpty() &&
+            secondaryTokenStorage?.listStoredDeviceIds().isNullOrEmpty() &&
+            peerTokenValidator != null
     }
 
     private fun sanitizeFilename(raw: String): String {

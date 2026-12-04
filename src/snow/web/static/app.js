@@ -2753,6 +2753,15 @@
             const transport = isConn ? resolveTransportLabel(dev) : "Offline";
             const tState = dev.transport_state || null;
             const effMode = dev.effective_mode || tState?.mode || dev.connection_mode || "auto";
+            const toPublicTransportMode = (rawMode) => {
+                const m = String(rawMode || "").trim().toLowerCase();
+                if (m === "usb" || m === "usb_adb" || m === "adb") return "usb";
+                if (m === "hotspot" || m === "softap") return "hotspot";
+                if (m === "wifi" || m === "wifi_lan" || m === "lan" || m === "local_only") return "wifi";
+                if (m === "remote" || m === "remote_relay" || m === "remote_only" || m === "relay") return "remote";
+                return "auto";
+            };
+            const pubMode = toPublicTransportMode(effMode);
             const activeBadge = isConn ? (tState?.active_badge || dev.transport_badge || getTransferRouteBadgeInfo(dev).text) : "Disconnected";
             const permProf = dev.permission_profile || "full_control";
             const isExternalNet = String(dev.relationship || "member").toLowerCase() === "external_network";
@@ -2761,24 +2770,26 @@
                 ? `<svg class="svg-icon svg-icon-sm" viewBox="0 0 24 24"><rect height="20" rx="2" ry="2" width="14" x="5" y="2"></rect><line x1="12" x2="12.01" y1="18" y2="18"></line></svg>`
                 : `<svg class="svg-icon svg-icon-sm" viewBox="0 0 24 24"><rect height="12" rx="2" width="20" x="2" y="4"></rect><line x1="2" x2="22" y1="20" y2="20"></line></svg>`;
 
+            const backendKeyMap = { usb: "usb", hotspot: "hotspot", wifi: "wifi_lan", remote: "remote_relay" };
+            const labelMap = { usb: "USB", hotspot: "Hotspot", wifi: "Wi-Fi", remote: "Remote" };
             const routeOptions = [
-                { key: "auto", label: "Auto (Best)", verified: true, active: effMode === "auto", reason: null },
-                ...["usb", "hotspot", "wifi_lan", "remote_relay"].map(rk => {
-                    const entry = (tState?.routes || []).find(r => r.transport === rk);
-                    const labelMap = { usb: "USB", hotspot: "Hotspot", wifi_lan: "Wi-Fi", remote_relay: "Remote" };
-                    const fallbackVerified = (rk === "usb" && transport === "USB") || (rk === "hotspot" && transport === "Hotspot") || (rk === "wifi_lan" && transport === "Wi-Fi") || (rk === "remote_relay" && transport === "Remote");
+                { key: "auto", label: "Auto (Best)", verified: true, active: pubMode === "auto", reason: null },
+                ...["usb", "hotspot", "wifi", "remote"].map(rk => {
+                    const bKey = backendKeyMap[rk];
+                    const entry = (tState?.routes || []).find(r => r.transport === bKey || r.transport === rk);
+                    const fallbackVerified = (rk === "usb" && transport === "USB") || (rk === "hotspot" && transport === "Hotspot") || (rk === "wifi" && transport === "Wi-Fi") || (rk === "remote" && transport === "Remote");
                     return {
                         key: rk,
                         label: labelMap[rk] || rk,
                         verified: entry ? Boolean(entry.verified) : fallbackVerified,
-                        active: effMode === rk || (effMode === "auto" && entry?.active),
+                        active: pubMode === rk || (pubMode === "auto" && Boolean(entry?.active)),
                         reason: entry?.last_failure_reason || null,
                     };
                 }),
             ];
 
             const routePillsHtml = routeOptions.map(opt => {
-                const isPinnedMode = effMode === opt.key;
+                const isPinnedMode = pubMode === opt.key;
                 const disabledAttr = (!opt.verified && opt.key !== "auto") ? `disabled title="${escapeHtml(opt.reason || `${opt.label} not verified`)}"` : "";
                 const cls = isPinnedMode ? "btn-primary" : (opt.active ? "btn-tonal" : "btn-ghost");
                 return `<button type="button" class="btn btn-xs ${cls} dev-route-pill" data-route="${opt.key}" ${disabledAttr}>${opt.label}</button>`;
@@ -2816,13 +2827,11 @@
                             <option value="not_allowed" ${permProf === "not_allowed" ? "selected" : ""}>Not Allowed</option>
                         </select>
                         <select class="form-input text-xs dev-connmode-select" style="width: auto; padding: 5px 8px;" title="Transport Policy">
-                            <option value="auto" ${effMode === "auto" ? "selected" : ""}>Auto (Best)</option>
-                            <option value="usb" ${effMode === "usb" ? "selected" : ""} ${routeOptions.find(o => o.key === "usb")?.verified ? "" : "disabled"}>USB Only</option>
-                            <option value="hotspot" ${effMode === "hotspot" ? "selected" : ""} ${routeOptions.find(o => o.key === "hotspot")?.verified ? "" : "disabled"}>Hotspot Only</option>
-                            <option value="wifi_lan" ${effMode === "wifi_lan" ? "selected" : ""} ${routeOptions.find(o => o.key === "wifi_lan")?.verified ? "" : "disabled"}>Wi-Fi Only</option>
-                            <option value="remote_relay" ${effMode === "remote_relay" ? "selected" : ""} ${routeOptions.find(o => o.key === "remote_relay")?.verified ? "" : "disabled"}>Remote Only</option>
-                            <option value="local_only" ${effMode === "local_only" ? "selected" : ""}>Local Only (Policy)</option>
-                            <option value="remote_only" ${effMode === "remote_only" ? "selected" : ""}>Remote Policy</option>
+                            <option value="auto" ${pubMode === "auto" ? "selected" : ""}>Auto (Best)</option>
+                            <option value="usb" ${pubMode === "usb" ? "selected" : ""} ${routeOptions.find(o => o.key === "usb")?.verified ? "" : "disabled"}>USB</option>
+                            <option value="hotspot" ${pubMode === "hotspot" ? "selected" : ""} ${routeOptions.find(o => o.key === "hotspot")?.verified ? "" : "disabled"}>Hotspot</option>
+                            <option value="wifi" ${pubMode === "wifi" ? "selected" : ""} ${routeOptions.find(o => o.key === "wifi")?.verified ? "" : "disabled"}>Wi-Fi</option>
+                            <option value="remote" ${pubMode === "remote" ? "selected" : ""} ${routeOptions.find(o => o.key === "remote")?.verified ? "" : "disabled"}>Remote</option>
                         </select>
                     </div>
                     <div class="flex items-center gap-2">

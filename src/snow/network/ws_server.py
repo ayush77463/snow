@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
@@ -118,9 +119,14 @@ class SnowWebSocketServer:
         self.windows_clipboard = (
             getattr(core_server, "windows_clipboard", None) if core_server else None
         ) or WindowsClipboardManager()
+        policy_file: Optional[Path] = None
+        if core_server is None and db_manager is not None and not os.environ.get("SNOW_POLICY_FILE"):
+            dbp = getattr(db_manager, "db_path", None)
+            if dbp and str(dbp) != ":memory:":
+                policy_file = Path(str(dbp)).resolve().parent / "peer_policy.json"
         self.capability_policy: PeerCapabilityPolicy = (
             getattr(core_server, "capability_policy", None)
-            or PeerCapabilityPolicy()
+            or PeerCapabilityPolicy(policy_file=policy_file)
         )
         engine = getattr(core_server, "capability_engine", None) if core_server else None
         if isinstance(engine, CapabilityEngine):
@@ -150,6 +156,7 @@ class SnowWebSocketServer:
         self._clipboard_sync_tasks: dict[str, asyncio.Task] = {}
         self._last_synced_clipboard_hash: dict[str, str] = {}
         self._last_synced_clipboard_event: dict[str, str] = {}
+        self._seen_clipboard_events: dict[tuple[str, str], float] = {}
         self._active_sync_connections: set[str] = set()
         self._last_local_write_seq: int = 0
         self._clipboard_listener: Optional[WindowsClipboardListener] = None
@@ -767,7 +774,8 @@ class SnowWebSocketServer:
                 )
 
                 # 4. Peer capability authorization check before dispatch
-                capability = ACTION_TO_CAPABILITY.get(action)
+                canonical_cap_action = "desktop_clipboard_set" if action == "clipboard_push" else action
+                capability = ACTION_TO_CAPABILITY.get(canonical_cap_action)
                 if capability is not None:
                     if not self.capability_policy.is_authorized(session.device_id, capability, ctx=ctx):
                         logger.warning(
@@ -838,8 +846,10 @@ class SnowWebSocketServer:
                 await self._handle_desktop_app_launch(client, message, data, session, ctx)
             elif action == "desktop_clipboard_get":
                 await self._handle_desktop_clipboard_get(client, message, data, session, ctx)
-            elif action == "desktop_clipboard_set":
+            elif action in ("desktop_clipboard_set", "clipboard_push"):
                 await self._handle_desktop_clipboard_set(client, message, data, session, ctx)
+            elif action == "transport_mode_sync":
+                await self._handle_transport_mode_sync(client, message, data, session)
             elif action == "desktop_clipboard_sync_toggle":
                 await self._handle_desktop_clipboard_sync_toggle(client, message, data, session, ctx)
             elif action == "notification_event":
@@ -4157,6 +4167,7 @@ class SnowWebSocketServer:
         mime_type: Optional[str] = None,
         files: Optional[list[dict[str, Any]]] = None,
         user_initiated: bool = False,
+        event_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Persist validated clipboard item into shared ring buffer and broadcast metadata event."""
         cb_buf = getattr(self, "clipboard_buffer", None) or getattr(
@@ -4165,12 +4176,16 @@ class SnowWebSocketServer:
         if not cb_buf:
             return None
         extra_kwargs: dict[str, Any] = {"bypass_debounce": True} if user_initiated else {}
+        if event_id:
+            extra_kwargs["event_id"] = event_id
         buf_res: Optional[dict[str, Any]] = None
         if content_type in ("file", "file_bundle") and files:
+            file_kwargs: dict[str, Any] = {"event_id": event_id} if event_id else {}
             buf_res = cb_buf.add_files(
                 files=files,
                 source_device_id=source_device_id,
                 source_device_name=source_device_name,
+                **file_kwargs,
             )
         elif content_type == "image" and image_bytes is not None:
             buf_res = cb_buf.add_image(
@@ -4193,6 +4208,133 @@ class SnowWebSocketServer:
             return item_meta
         return None
 
+    async def _handle_transport_mode_sync(
+        self,
+        client,
+        message: SnowMessage,
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        """Handle inbound bilateral transport_mode_sync from a paired peer (WSS or Relay)."""
+        from snow.network.transport import normalize_transport_mode, to_public_transport_mode
+
+        source_id = session.device_id if session and session.device_id else ""
+        if not source_id:
+            err = SnowMessage.create_error(
+                code=ErrorCode.UNAUTHORIZED,
+                message="Authenticated session required for transport_mode_sync.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        raw_mode = data.get("mode") or data.get("connection_mode") or data.get("transport_mode")
+        norm_mode = normalize_transport_mode(str(raw_mode or ""))
+        if not norm_mode:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message=f"Invalid transport mode '{raw_mode}'.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+
+        cs = getattr(self, "core_server", None)
+        router = getattr(self, "session_router", None) or (getattr(cs, "session_router", None) if cs else None)
+
+        if norm_mode in ("remote_relay", "remote_only"):
+            relay_ok = False
+            rc = getattr(router, "relay_client", None) if router else (getattr(cs, "relay_client", None) if cs else None)
+            relay_enabled = bool(getattr(router, "relay_enabled", False) if router else getattr(cs, "relay_enabled", False))
+            if relay_enabled and rc is not None and getattr(rc, "_is_connected", False):
+                tunnels = getattr(rc, "_tunnels", None)
+                tun = tunnels.get(source_id) if isinstance(tunnels, dict) else None
+                if tun is not None and getattr(tun, "handshake_done", False):
+                    relay_ok = True
+                elif callable(getattr(rc, "initiate_e2e_tunnel", None)):
+                    try:
+                        import inspect
+                        res_init = rc.initiate_e2e_tunnel(source_id, timeout=5.0)
+                        relay_ok = bool(await res_init) if inspect.isawaitable(res_init) else bool(res_init)
+                    except Exception:
+                        relay_ok = False
+                else:
+                    relay_ok = True
+            if not relay_ok:
+                err = SnowMessage.create_error(
+                    code=ErrorCode.INTERNAL_ERROR,
+                    message="ROUTE_UNAVAILABLE: E2E relay tunnel must be verified before switching to remote mode.",
+                    correlation_id=message.id,
+                )
+                await client.websocket.send(err.to_json())
+                return
+
+        applied_res: Optional[dict[str, Any]] = None
+        if router is not None and hasattr(router, "set_manual_transport_mode"):
+            try:
+                applied_res = await router.set_manual_transport_mode(
+                    source_id,
+                    norm_mode,
+                    allow_probe=True,
+                    push_sync=False,
+                )
+            except TypeError:
+                applied_res = await router.set_manual_transport_mode(
+                    source_id,
+                    norm_mode,
+                    allow_probe=True,
+                )
+
+        if applied_res is None or not applied_res.get("success"):
+            if norm_mode in ("remote_relay", "remote_only"):
+                err = SnowMessage.create_error(
+                    code=ErrorCode.INTERNAL_ERROR,
+                    message=(applied_res or {}).get("error") or "Failed verifying remote relay route.",
+                    correlation_id=message.id,
+                )
+                await client.websocket.send(err.to_json())
+                return
+            if self.db_manager:
+                db_conn_mode = (
+                    "remote_only"
+                    if norm_mode in ("remote_only", "remote_relay")
+                    else ("local_only" if norm_mode in ("local_only", "usb", "hotspot", "wifi_lan") else "auto")
+                )
+                self.db_manager.update_device_connection_mode(source_id, db_conn_mode)
+                self.db_manager.set_setting(
+                    f"device_transport_override:{source_id}",
+                    norm_mode if norm_mode in ("usb", "hotspot", "wifi_lan", "remote_relay") else "",
+                )
+        if getattr(self, "node_registry", None):
+            node = self.node_registry.get_node(source_id)
+            if node is not None:
+                node.connection_mode = (
+                    "remote_only"
+                    if norm_mode in ("remote_only", "remote_relay")
+                    else ("local_only" if norm_mode in ("local_only", "usb", "hotspot", "wifi_lan") else "auto")
+                )
+                if applied_res and applied_res.get("active_transport"):
+                    node.transport = str(applied_res["active_transport"])
+
+        pub_mode = to_public_transport_mode(norm_mode)
+        local_id = str(getattr(self.device_identity, "device_id", "desktop-core") or "desktop-core")
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={
+                "status": "success",
+                "action": "transport_mode_sync",
+                "data": {
+                    "device_id": local_id,
+                    "target_device_id": source_id,
+                    "mode": pub_mode,
+                    "backend_mode": norm_mode,
+                    "active_transport": (applied_res or {}).get("active_transport"),
+                    "verified": True,
+                },
+            },
+        )
+        await client.websocket.send(resp.to_json())
+
     async def _handle_desktop_clipboard_set(
         self,
         client,
@@ -4204,6 +4346,53 @@ class SnowWebSocketServer:
         """Handle request to write text, image, or verified file/bundle to Windows clipboard."""
         source_device_id, source_device_name = self._resolve_session_device_identity(session)
         user_initiated = bool(data.get("user_initiated") or data.get("explicit"))
+        req_action = str((message.payload or {}).get("action") or "desktop_clipboard_set").strip() or "desktop_clipboard_set"
+        origin_device_id = str(data.get("origin_device_id") or source_device_id or "").strip()
+        incoming_event_id = str(data.get("event_id") or "").strip()
+        local_dev_id = str(getattr(getattr(self, "device_identity", None), "device_id", "") or "").strip()
+        seen_events = getattr(self, "_seen_clipboard_events", None)
+        if seen_events is None:
+            seen_events = {}
+            self._seen_clipboard_events = seen_events
+
+        if origin_device_id and origin_device_id in ("desktop_windows", local_dev_id):
+            response = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={
+                    "status": "success",
+                    "action": req_action,
+                    "error": None,
+                    "data": {"success": True, "deduplicated": True, "echo_suppressed": True},
+                },
+            )
+            await client.websocket.send(response.to_json())
+            return
+
+        dedup_key: Optional[tuple[str, str]] = None
+        if incoming_event_id:
+            dedup_key = (origin_device_id or source_device_id, incoming_event_id)
+            cb_buf_pre = getattr(self, "clipboard_buffer", None) or getattr(
+                getattr(self, "capability_engine", None), "clipboard_buffer", None
+            )
+            already_in_buf = False
+            if cb_buf_pre is not None:
+                try:
+                    with cb_buf_pre._lock:
+                        already_in_buf = any(it.event_id == incoming_event_id for it in cb_buf_pre._items)
+                except Exception:
+                    already_in_buf = False
+            if dedup_key in seen_events or already_in_buf:
+                response = SnowMessage.create_response(
+                    correlation_id=message.id,
+                    payload={
+                        "status": "success",
+                        "action": req_action,
+                        "error": None,
+                        "data": {"success": True, "deduplicated": True, "event_id": incoming_event_id},
+                    },
+                )
+                await client.websocket.send(response.to_json())
+                return
 
         # 0. Single file or multi-file bundle clipboard set (CF_HDROP after port 8766 SHA-256 verify)
         if data.get("type") in ("file", "file_bundle"):
@@ -4361,11 +4550,16 @@ class SnowWebSocketServer:
                         pass
                 item_meta = await self._persist_and_broadcast_clipboard_buffer(
                     content_type=str(data.get("type")),
-                    source_device_id=source_device_id,
+                    source_device_id=origin_device_id or source_device_id,
                     source_device_name=source_device_name,
                     files=buffer_specs,
                     user_initiated=user_initiated,
+                    event_id=incoming_event_id or None,
                 )
+                if dedup_key is not None:
+                    while len(seen_events) >= 512:
+                        seen_events.pop(next(iter(seen_events)), None)
+                    seen_events[dedup_key] = time.time()
                 if item_meta and item_meta.get("sha256"):
                     self._record_snow_clipboard_write(
                         sha256=item_meta["sha256"],
@@ -4379,7 +4573,7 @@ class SnowWebSocketServer:
                 correlation_id=message.id,
                 payload={
                     "status": "success" if res.get("success") else "error",
-                    "action": "desktop_clipboard_set",
+                    "action": req_action,
                     "error": res.get("error"),
                     "data": {**res, "committed_files": [p.name for p in committed_paths]},
                 },
@@ -4486,7 +4680,7 @@ class SnowWebSocketServer:
                     correlation_id=message.id,
                     payload={
                         "status": "success",
-                        "action": "desktop_clipboard_set",
+                        "action": req_action,
                         "error": None,
                         "data": {
                             "success": True,
@@ -4523,12 +4717,17 @@ class SnowWebSocketServer:
                     self._last_synced_clipboard_hash[cid] = computed_sha256
                 item_meta = await self._persist_and_broadcast_clipboard_buffer(
                     content_type="image",
-                    source_device_id=source_device_id,
+                    source_device_id=origin_device_id or source_device_id,
                     source_device_name=source_device_name,
                     image_bytes=img_bytes,
                     mime_type=detected_mime,
                     user_initiated=user_initiated,
+                    event_id=incoming_event_id or None,
                 )
+                if dedup_key is not None:
+                    while len(seen_events) >= 512:
+                        seen_events.pop(next(iter(seen_events)), None)
+                    seen_events[dedup_key] = time.time()
                 if item_meta and item_meta.get("canonical_sha256"):
                     self._record_snow_clipboard_write(
                         sha256=item_meta.get("sha256") or computed_sha256,
@@ -4541,7 +4740,7 @@ class SnowWebSocketServer:
                 correlation_id=message.id,
                 payload={
                     "status": "success" if res.get("success") else "error",
-                    "action": "desktop_clipboard_set",
+                    "action": req_action,
                     "error": res.get("error"),
                     "data": res,
                 },
@@ -4584,11 +4783,16 @@ class SnowWebSocketServer:
                 self._last_synced_clipboard_hash[cid] = h
             item_meta = await self._persist_and_broadcast_clipboard_buffer(
                 content_type="text",
-                source_device_id=source_device_id,
+                source_device_id=origin_device_id or source_device_id,
                 source_device_name=source_device_name,
                 text=text,
                 user_initiated=user_initiated,
+                event_id=incoming_event_id or None,
             )
+            if dedup_key is not None:
+                while len(seen_events) >= 512:
+                    seen_events.pop(next(iter(seen_events)), None)
+                seen_events[dedup_key] = time.time()
             if item_meta and item_meta.get("event_id"):
                 for cid in self._active_sync_connections:
                     self._last_synced_clipboard_event[cid] = item_meta["event_id"]
@@ -4597,7 +4801,7 @@ class SnowWebSocketServer:
             correlation_id=message.id,
             payload={
                 "status": "success" if res.success else "error",
-                "action": "desktop_clipboard_set",
+                "action": req_action,
                 "error": res.error,
                 "data": res.data,
             },

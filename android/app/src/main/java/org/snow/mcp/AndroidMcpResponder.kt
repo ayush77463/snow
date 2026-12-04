@@ -82,7 +82,8 @@ class AndroidMcpResponder(
     private val onToolApprovalCancelled: ((String) -> Unit)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val localClipboardBufferHandler: (suspend (action: String, params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null,
-    private val localFileTransferHandler: (suspend (params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null
+    private val localFileTransferHandler: (suspend (params: Map<String, Any?>) -> Pair<Map<String, Any?>?, String?>)? = null,
+    private val onActiveSessionsChanged: ((Boolean) -> Unit)? = null
 ) {
     companion object {
         private const val TAG = "AndroidMcpResponder"
@@ -92,6 +93,11 @@ class AndroidMcpResponder(
         const val SESSION_TTL_MS = 24L * 3600_000L
         const val APPROVAL_TTL_MS = 300_000L
         const val MAX_SESSIONS = 128
+        private val CORS_HEADERS = mapOf(
+            "Access-Control-Allow-Origin" to "*",
+            "Access-Control-Allow-Methods" to "GET, POST, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers" to "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version"
+        )
 
         val SUPPORTED_PROTOCOL_VERSIONS = listOf(
             "2026-07-28",
@@ -214,11 +220,26 @@ class AndroidMcpResponder(
 
     private val localTools: List<ToolSpec> = buildToolCatalog()
 
+    fun hasInitializedSession(): Boolean {
+        pruneSessions(clockMs())
+        return sessions.isNotEmpty()
+    }
+
     fun dropSessionsForClient(clientId: String) {
         val clean = clientId.trim()
         if (clean.isEmpty()) return
         val toRemove = sessions.entries.filter { it.value.clientId == clean }.map { it.key }
-        toRemove.forEach { sessions.remove(it) }
+        if (toRemove.isNotEmpty()) {
+            toRemove.forEach { sessions.remove(it) }
+            onActiveSessionsChanged?.invoke(sessions.isNotEmpty())
+        }
+    }
+
+    fun clearAllSessions() {
+        if (sessions.isNotEmpty()) {
+            sessions.clear()
+            onActiveSessionsChanged?.invoke(false)
+        }
     }
 
     fun listPendingToolApprovals(): List<PendingToolApprovalSnapshot> {
@@ -256,40 +277,59 @@ class AndroidMcpResponder(
 
     suspend fun handleForwardedHttp(req: McpHttpRequest): McpHttpResponse {
         val path = normalizeSubpath(req.subpath)
-        return when {
+        if (req.method.equals("OPTIONS", ignoreCase = true)) {
+            val allowHeader = when (path) {
+                "/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-protected-resource/mcp",
+                "/.well-known/oauth-authorization-server",
+                "/oauth/status" -> "GET, HEAD, OPTIONS"
+                "/oauth/register", "/oauth/token", "/oauth/revoke" -> "POST, OPTIONS"
+                "/oauth/authorize" -> "GET, POST, HEAD, OPTIONS"
+                "/mcp" -> "POST, DELETE, OPTIONS"
+                else -> "GET, POST, DELETE, OPTIONS"
+            }
+            return McpHttpResponse(
+                status = 204,
+                headers = linkedMapOf("Allow" to allowHeader, "Cache-Control" to "no-store").apply { putAll(CORS_HEADERS) },
+                body = ByteArray(0)
+            )
+        }
+        val isHead = req.method.equals("HEAD", ignoreCase = true)
+        val effectiveGetOrActual = if (isHead) req.copy(method = "GET") else req
+        val resp = when {
             path == "/.well-known/oauth-protected-resource" ||
                 path == "/.well-known/oauth-protected-resource/mcp" -> {
-                if (!req.method.equals("GET", ignoreCase = true)) {
-                    methodNotAllowed()
+                if (!effectiveGetOrActual.method.equals("GET", ignoreCase = true)) {
+                    methodNotAllowed("GET, HEAD, OPTIONS")
                 } else {
-                    oauthManager.handleWellKnownProtectedResource(req)
+                    oauthManager.handleWellKnownProtectedResource(effectiveGetOrActual)
                 }
             }
             path == "/.well-known/oauth-authorization-server" -> {
-                if (!req.method.equals("GET", ignoreCase = true)) {
-                    methodNotAllowed()
+                if (!effectiveGetOrActual.method.equals("GET", ignoreCase = true)) {
+                    methodNotAllowed("GET, HEAD, OPTIONS")
                 } else {
-                    oauthManager.handleWellKnownAuthorizationServer(req)
+                    oauthManager.handleWellKnownAuthorizationServer(effectiveGetOrActual)
                 }
             }
             path == "/oauth/register" -> {
-                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed() else oauthManager.handleRegister(req)
+                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed("POST, OPTIONS") else oauthManager.handleRegister(req)
             }
             path == "/oauth/authorize" -> {
-                if (!req.method.equals("GET", true) && !req.method.equals("POST", true)) {
-                    methodNotAllowed()
+                if (!effectiveGetOrActual.method.equals("GET", true) && !req.method.equals("POST", true)) {
+                    methodNotAllowed("GET, POST, HEAD, OPTIONS")
                 } else {
-                    oauthManager.handleAuthorize(req)
+                    oauthManager.handleAuthorize(effectiveGetOrActual)
                 }
             }
             path == "/oauth/status" -> {
-                if (!req.method.equals("GET", ignoreCase = true)) methodNotAllowed() else oauthManager.handleAuthorizeStatus(req)
+                if (!effectiveGetOrActual.method.equals("GET", ignoreCase = true)) methodNotAllowed("GET, HEAD, OPTIONS") else oauthManager.handleAuthorizeStatus(effectiveGetOrActual)
             }
             path == "/oauth/token" -> {
-                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed() else oauthManager.handleToken(req)
+                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed("POST, OPTIONS") else oauthManager.handleToken(req)
             }
             path == "/oauth/revoke" -> {
-                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed() else oauthManager.handleRevoke(req)
+                if (!req.method.equals("POST", ignoreCase = true)) methodNotAllowed("POST, OPTIONS") else oauthManager.handleRevoke(req)
             }
             path == "/mcp" -> handleMcpEndpoint(req)
             else -> McpHttpResponse.json(
@@ -297,6 +337,7 @@ class AndroidMcpResponder(
                 JSONObject().put("error", "not_found").put("error_description", "Unknown MCP/OAuth path.")
             )
         }
+        return if (isHead) resp.copy(body = ByteArray(0)) else resp
     }
 
     private suspend fun handleMcpEndpoint(req: McpHttpRequest): McpHttpResponse {
@@ -357,6 +398,7 @@ class AndroidMcpResponder(
                 return McpHttpResponse.json(403, JSONObject().put("error", "session_forbidden"))
             }
             sessions.remove(incomingSessionId)
+            onActiveSessionsChanged?.invoke(sessions.isNotEmpty())
             return McpHttpResponse.json(200, JSONObject().put("closed", true))
         }
 
@@ -371,7 +413,8 @@ class AndroidMcpResponder(
                 405,
                 JSONObject()
                     .put("error", "sse_not_supported")
-                    .put("error_description", "Use POST /mcp Streamable HTTP JSON-RPC requests.")
+                    .put("error_description", "Use POST /mcp Streamable HTTP JSON-RPC requests."),
+                linkedMapOf("Allow" to "POST, DELETE, OPTIONS").apply { putAll(CORS_HEADERS) }
             )
         }
 
@@ -483,6 +526,7 @@ class AndroidMcpResponder(
             createdAtMs = now,
             lastSeenMs = now
         )
+        onActiveSessionsChanged?.invoke(true)
         val result = JSONObject()
             .put("protocolVersion", negotiated)
             .put(
@@ -2158,11 +2202,15 @@ class AndroidMcpResponder(
     }
 
     private fun pruneSessions(now: Long) {
+        val hadAny = sessions.isNotEmpty()
         val expired = sessions.entries.filter { (now - it.value.lastSeenMs) > SESSION_TTL_MS }.map { it.key }
         expired.forEach { sessions.remove(it) }
         while (sessions.size > MAX_SESSIONS) {
             val oldest = sessions.entries.minByOrNull { it.value.lastSeenMs }?.key ?: break
             sessions.remove(oldest)
+        }
+        if (hadAny && sessions.isEmpty()) {
+            onActiveSessionsChanged?.invoke(false)
         }
     }
 
@@ -2195,8 +2243,12 @@ class AndroidMcpResponder(
         return if (stripped.length > 1) stripped.trimEnd('/') else stripped
     }
 
-    private fun methodNotAllowed(): McpHttpResponse =
-        McpHttpResponse.json(405, JSONObject().put("error", "method_not_allowed"))
+    private fun methodNotAllowed(allowHeader: String = "POST, DELETE, OPTIONS"): McpHttpResponse =
+        McpHttpResponse.json(
+            405,
+            JSONObject().put("error", "method_not_allowed"),
+            linkedMapOf("Allow" to allowHeader).apply { putAll(CORS_HEADERS) }
+        )
 
     private fun jsonRpcResultResponse(rpcId: Any?, result: JSONObject): McpHttpResponse =
         McpHttpResponse.json(

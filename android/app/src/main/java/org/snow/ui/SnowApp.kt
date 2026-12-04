@@ -165,6 +165,14 @@ fun SnowApp(
     var showShareDialog by remember { mutableStateOf(false) }
     var shareInput by remember { mutableStateOf("") }
     var scrollToClipboardTrigger by remember { mutableIntStateOf(0) }
+    val approvalsTrigger by repository.openApprovalsSheetTrigger.collectAsState()
+    LaunchedEffect(approvalsTrigger) {
+        if (approvalsTrigger != null) {
+            approvalsInitialTab = 0
+            showApprovalsSheet = true
+            repository.consumeOpenApprovalsSheetTrigger()
+        }
+    }
 
     // Files & Peer Apps state
     var currentPcPath by remember { mutableStateOf("C:\\") }
@@ -295,9 +303,11 @@ fun SnowApp(
         ?: (if (targetDeviceType == TargetDeviceType.WINDOWS_PC) pcTelemetry.hostname?.ifBlank { null } else null)
         ?: if (isTrulyConnected) "SNOW Core" else "No device"
 
-    val transport = remember(connectedEndpoint, activeSession) {
+    val transport = remember(connectedEndpoint, activeSession, transportSnapshots, activeTargetId) {
+        val snapBadge = activeTargetId?.let { id -> transportSnapshots[id]?.activeBadge }
         val ep = connectedEndpoint ?: ""
         when {
+            snapBadge != null -> snapBadge.substringBefore(" •")
             activeSession?.transportKind == "relay" -> "Relay"
             activeSession?.transportKind == "peer_host" -> "Wi-Fi Peer"
             ep.isBlank() -> if (activeSession != null) "Direct" else "Auto"
@@ -317,8 +327,7 @@ fun SnowApp(
         peerAppsError = null
     }
 
-    // Refresh files/apps/screen when navigating to Tools tabs
-    LaunchedEffect(currentTab, currentToolSubTab, activeBrowsePath, connectionState, targetDeviceType, activeTargetId) {
+    LaunchedEffect(currentTab, currentToolSubTab, activeBrowsePath, connectionState, targetDeviceType, activeTargetId, connectedPeerSessions) {
         if (currentTab == SnowTab.TOOLS && currentToolSubTab == ToolSubTab.FILES && connectionState == ConnectionState.CONNECTED) {
             repository.listPeerDirectory(path = activeBrowsePath, targetDeviceId = activeTargetId) { files, _ ->
                 if (files != null) {
@@ -333,7 +342,7 @@ fun SnowApp(
                 peerAppsList = apps
                 peerAppsError = err
             }
-        } else if (currentTab == SnowTab.TOOLS && currentToolSubTab == ToolSubTab.SCREEN && connectionState == ConnectionState.CONNECTED) {
+        } else if (currentTab == SnowTab.TOOLS && currentToolSubTab == ToolSubTab.SCREEN) {
             repository.refreshIncomingStreamsOnce()
         }
     }
@@ -792,7 +801,15 @@ fun SnowApp(
                                 }
                             },
                             onDownloadFile = { file ->
-                                repository.startFileDownload(file) { _, _ -> }
+                                Toast.makeText(context, "Downloading ${file.name}...", Toast.LENGTH_SHORT).show()
+                                repository.startFileDownload(file) { ok, msg ->
+                                    val toastText = if (ok) {
+                                        msg?.takeIf { it.isNotBlank() } ?: "Saved ${file.name}"
+                                    } else {
+                                        msg?.takeIf { it.isNotBlank() } ?: "Download failed for ${file.name}"
+                                    }
+                                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                                }
                             },
                             onUploadFile = onPickFilesToUpload,
                             isFilesRefreshing = isFilesRefreshing,
@@ -899,6 +916,7 @@ fun SnowApp(
                     }
                     SnowTab.SETTINGS -> {
                         val livePermanentSnowId by repository.permanentDeviceSnowId.collectAsState()
+                        val mcpState by repository.androidMcpTunnelState.collectAsState()
                         SettingsScreen(
                             currentThemeMode = themeMode,
                             onThemeModeChanged = { mode ->
@@ -970,8 +988,11 @@ fun SnowApp(
                             onRestoreDeviceIdentity = { rawInput, pass -> repository.restoreDeviceIdentityFromRecovery(rawInput, pass, true) },
                             androidRemoteMcpEnabled = repository.androidRemoteMcpEnabled.collectAsState().value,
                             onToggleAndroidRemoteMcp = { enabled -> repository.setAndroidRemoteMcpEnabled(enabled) },
-                            androidMcpConnected = repository.androidMcpTunnelState.collectAsState().value.connected,
-                            androidMcpError = repository.androidMcpTunnelState.collectAsState().value.lastError,
+                            androidMcpConnected = mcpState.connected,
+                            androidMcpError = mcpState.lastError,
+                            androidMcpHubConnected = mcpState.hubConnected,
+                            androidMcpEndpointRegistered = mcpState.mcpEndpointRegistered,
+                            androidMcpSessionInitialized = mcpState.mcpSessionInitialized,
                             authorizedOAuthClients = repository.authorizedOAuthClients.collectAsState().value,
                             onRevokeOAuthClient = { cid -> repository.revokeAuthorizedOAuthClient(cid) },
                             pairedPeersCount = savedDevices.size,

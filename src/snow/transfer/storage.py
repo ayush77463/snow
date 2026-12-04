@@ -18,8 +18,8 @@ import uuid
 
 logger = logging.getLogger(__name__)
 
-# Bounded chunk size for streaming I/O and digest computation (64 KiB)
-CHUNK_SIZE: int = 64 * 1024
+# Bounded chunk size for streaming I/O and digest computation (256 KiB)
+CHUNK_SIZE: int = 256 * 1024
 
 FORBIDDEN_TRANSFER_FILENAMES = {"con", "prn", "aux", "nul"}
 
