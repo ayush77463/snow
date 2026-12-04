@@ -165,6 +165,7 @@ class SnowWebSocketClient(
     @Volatile
     internal var requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_SECONDS * 1000L
     var onDeviceRevoked: ((String?) -> Unit)? = null
+    var onEndpointPromoted: ((peerDeviceId: String?, host: String, port: Int, authState: AuthState.Authenticated) -> Unit)? = null
     @Volatile
     private var pendingHeartbeatId: String? = null
     @Volatile
@@ -1933,6 +1934,10 @@ class SnowWebSocketClient(
             if (oldWsToRetire != null && oldWsToRetire !== ws) {
                 retireSocketGracefully(oldWsToRetire, oldGenToRetire)
             }
+            val promotedPeerId = authState.peerDeviceId ?: expectedDeviceId ?: activeTargetDeviceId()
+            try {
+                onEndpointPromoted?.invoke(promotedPeerId, probeHost, probePort, authState)
+            } catch (_: Throwable) {}
             resultDeferred.complete(
                 StandbyProbeResult(
                     promoted = true,

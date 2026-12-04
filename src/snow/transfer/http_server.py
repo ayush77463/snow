@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -52,6 +53,7 @@ class SnowHttpTransferServer:
         cert_path: Optional[str | Path] = None,
         usb_ready_checker: Optional[Any] = None,
         max_relay_transfer_bytes: int = 100 * 1024 * 1024,
+        on_screen_event: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.db_manager = db_manager
@@ -61,6 +63,9 @@ class SnowHttpTransferServer:
         self.cert_path = Path(cert_path) if cert_path else None
         self.usb_ready_checker = usb_ready_checker
         self.max_relay_transfer_bytes = int(max_relay_transfer_bytes)
+        self.on_screen_event = on_screen_event
+        self.ws_server: Optional[Any] = None
+        self._announced_stream_sessions: set[tuple[str, str]] = set()
 
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
@@ -1021,6 +1026,39 @@ class SnowHttpTransferServer:
             return True
         return saved.strip().lower() == "full_control"
 
+    async def _emit_screen_event(
+        self,
+        event_type: str,
+        event_meta: Dict[str, Any],
+        target_device_ids: Optional[list[str]] = None,
+    ) -> None:
+        """Emit metadata-only screen lifecycle event via callback, ws_server, or screen_stream_manager."""
+        try:
+            cb = getattr(self, "on_screen_event", None)
+            if callable(cb):
+                res = cb(event_type, event_meta)
+                if inspect.isawaitable(res):
+                    await res
+                return
+            ws_srv = getattr(self, "ws_server", None)
+            if ws_srv is not None and hasattr(ws_srv, "broadcast_screen_stream_event"):
+                await ws_srv.broadcast_screen_stream_event(
+                    event_type,
+                    event_meta,
+                    target_device_ids=target_device_ids or None,
+                )
+                return
+            mgr = getattr(self, "screen_stream_manager", None)
+            if mgr is not None and callable(getattr(mgr, "on_state_change", None)):
+                res = mgr.on_state_change({
+                    **event_meta,
+                    "state": "STREAMING" if event_type == "STREAM_AVAILABLE" else "STOPPED",
+                })
+                if inspect.isawaitable(res):
+                    await res
+        except Exception as exc:
+            logger.debug("Non-fatal screen event emission error (%s): %s", event_type, exc)
+
     async def handle_screen_frame(self, request: web.Request) -> web.Response:
         """Ingest a bounded JPEG screen frame from an authenticated Full Control device."""
         requester_id = request.get("device_id") or request.headers.get("X-Snow-Device-Id", "unknown")
@@ -1058,6 +1096,10 @@ class SnowHttpTransferServer:
 
         sess = self._screen_sessions.get(sender_id, {})
         session_id = request.headers.get("X-Snow-Session-Id") or sess.get("session_id") or str(uuid.uuid4())
+        if not sess or sess.get("state") != "STREAMING" or sess.get("session_id") != session_id:
+            self._announced_stream_sessions = {
+                pair for pair in self._announced_stream_sessions if pair[0] != sender_id
+            }
         try:
             width = int(request.headers.get("X-Snow-Frame-Width", 0)) or int(sess.get("frame_width", 0))
             height = int(request.headers.get("X-Snow-Frame-Height", 0)) or int(sess.get("frame_height", 0))
@@ -1099,6 +1141,31 @@ class SnowHttpTransferServer:
             return web.json_response({"status": "STALE_FRAME_DROPPED"}, status=200)
 
         saved_sess = self._screen_sessions[sender_id]
+        sess_key = (sender_id, session_id)
+        if sess_key not in self._announced_stream_sessions:
+            if len(self._announced_stream_sessions) >= 256:
+                self._announced_stream_sessions.clear()
+            self._announced_stream_sessions.add(sess_key)
+            saved_targets = list(saved_sess.get("target_device_ids") or [])
+            event_meta = {
+                "sender_device_id": sender_id,
+                "sender_name": saved_sess.get("sender_name") or sender_name,
+                "sender_platform": saved_sess.get("sender_platform") or sender_platform,
+                "session_id": session_id,
+                "state": "STREAMING",
+                "fps": saved_sess.get("fps", fps),
+                "frame_width": saved_sess.get("frame_width", width),
+                "frame_height": saved_sess.get("frame_height", height),
+                "target_device_ids": saved_targets,
+                "route_badge": saved_sess.get("route_badge") or route_badge,
+                "transfer_port": self._bound_port or getattr(self.config, "transfer_port", 8766),
+            }
+            await self._emit_screen_event(
+                "STREAM_AVAILABLE",
+                event_meta,
+                target_device_ids=saved_targets or None,
+            )
+
         return web.json_response({
             "status": "ACCEPTED",
             "frame_size": len(body),
@@ -1281,9 +1348,13 @@ class SnowHttpTransferServer:
 
         if device_id and device_id in self._screen_sessions:
             self.set_session_state(device_id, "STOPPED")
+            self._announced_stream_sessions = {
+                pair for pair in self._announced_stream_sessions if pair[0] != device_id
+            }
         elif is_dashboard and device_id in (None, "all", "local_dashboard_proxy", "local_dashboard", "anonymous"):
             for d in list(self._screen_sessions.keys()):
                 self.set_session_state(d, "STOPPED")
+            self._announced_stream_sessions.clear()
         return web.json_response({"status": "STOPPED", "sender_device_id": device_id})
 
     async def handle_desktop_wallpaper(self, request: web.Request) -> web.Response:

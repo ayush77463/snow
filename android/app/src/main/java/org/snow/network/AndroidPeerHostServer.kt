@@ -495,7 +495,7 @@ class AndroidPeerHostServer(
         tokenStorage.saveTokenForDevice(peerId, newToken)
         secondaryTokenStorage?.saveTokenForDevice(peerId, newToken)
         val newSessionId = UUID.randomUUID().toString()
-        val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
+        val peerType = resolveIncomingPeerDeviceType(data)
         val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         val peerCertFp = normalizePeerFingerprint(data["cert_fingerprint"])
         val cleanRemoteHost = remoteHost?.trim()?.takeIf { it.isNotBlank() }
@@ -833,7 +833,7 @@ class AndroidPeerHostServer(
             if (isValid && !peerId.isNullOrBlank()) {
                 val newSessionId = UUID.randomUUID().toString()
                 val peerName = (data["device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerId
-                val peerType = (data["device_type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: "android"
+                val peerType = resolveIncomingPeerDeviceType(data)
                 val peerSnowId = (data["snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
                 val peerCertFp = normalizePeerFingerprint(data["cert_fingerprint"])
                 val presentedNetId = (data["network_id"] as? String)?.trim()?.uppercase()?.takeIf {
@@ -1322,11 +1322,7 @@ class AndroidPeerHostServer(
                             }
                         }
                         val peerHost = conn.remoteSocketAddress?.address?.hostAddress ?: "127.0.0.1"
-                        val (resMap, err) = if ((relayAction == "desktop_file_stage_download" || relayAction == "file_stage_download") && peerDownloadStager != null) {
-                            peerDownloadStager!!.invoke(callerId ?: localDeviceId, rawRelayData)
-                        } else {
-                            dispatcher.dispatch(relayAction, rawRelayData, peerHost, defaultMediaPort)
-                        }
+                        val (resMap, err) = dispatchLocalPeerHostAction(callerId, relayAction, rawRelayData, peerHost)
                         if (err != null) {
                             conn.send(JsonSerialization.toJson(SnowMessage.createError(err.code, err.message, message.id)))
                         } else {
@@ -1360,54 +1356,7 @@ class AndroidPeerHostServer(
                 SafeLog.i(TAG, "Dispatching capability: action=$action peer=${session.peerDeviceId}")
 
                 val (resultPayload, error) = try {
-                    when {
-                        (action == "desktop_file_stage_download" || action == "file_stage_download") && peerDownloadStager != null -> {
-                            peerDownloadStager!!.invoke(callerId ?: localDeviceId, data)
-                        }
-                        action == "clipboard_buffer_list" -> {
-                            val limit = (data["limit"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 25
-                            val items = clipboardBufferListProvider?.invoke(limit) ?: emptyList()
-                            Pair(
-                                mapOf(
-                                    "status" to "success",
-                                    "action" to "clipboard_buffer_list",
-                                    "items" to items
-                                ),
-                                null
-                            )
-                        }
-                        action == "clipboard_buffer_get" -> {
-                            val reqId = (data["item_id"] as? String)?.trim().orEmpty()
-                            val items = clipboardBufferListProvider?.invoke(50) ?: emptyList()
-                            val found = items.firstOrNull { (it["item_id"] as? String)?.trim() == reqId }
-                            if (found != null) {
-                                Pair(mapOf("status" to "success", "action" to "clipboard_buffer_get", "item" to found), null)
-                            } else {
-                                Pair(null, SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found."))
-                            }
-                        }
-                        action == "clipboard_buffer_updated" -> {
-                            onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
-                            dispatcher.dispatch(
-                                action = action,
-                                data = data,
-                                serverHost = peerHost,
-                                defaultTransferPort = defaultMediaPort
-                            )
-                        }
-                        else -> {
-                            val dispatched = dispatcher.dispatch(
-                                action = action,
-                                data = data,
-                                serverHost = peerHost,
-                                defaultTransferPort = defaultMediaPort
-                            )
-                            if (dispatched.second == null && (action == "clipboard_push" || action == "desktop_clipboard_set")) {
-                                onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
-                            }
-                            dispatched
-                        }
-                    }
+                    dispatchLocalPeerHostAction(callerId, action, data, peerHost)
                 } catch (e: Exception) {
                     Pair(null, SnowError(ErrorCode.INTERNAL_ERROR, "Execution failed: ${e.message}"))
                 }
@@ -1430,6 +1379,103 @@ class AndroidPeerHostServer(
                         if (conn.isOpen) conn.send(JsonSerialization.toJson(resp))
                     } catch (_: Throwable) {}
                 }
+            }
+        }
+    }
+
+    private fun resolveIncomingPeerDeviceType(data: Map<String, Any?>): String {
+        val manifest = data["manifest"] as? Map<*, *>
+        val raw = ((data["device_type"] as? String)
+            ?: (data["platform"] as? String)
+            ?: (manifest?.get("platform") as? String)
+            ?: (manifest?.get("device_type") as? String))?.trim()?.lowercase()
+        return when {
+            raw.isNullOrBlank() || raw == "peer" || raw == "phone" || raw == "android" || raw == "mobile" -> "android"
+            else -> raw
+        }
+    }
+
+    private suspend fun dispatchLocalPeerHostAction(
+        callerId: String?,
+        action: String,
+        data: Map<String, Any?>,
+        peerHost: String
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        return when {
+            (action == "desktop_file_stage_download" || action == "file_stage_download") && peerDownloadStager != null -> {
+                peerDownloadStager!!.invoke(callerId ?: localDeviceId, data)
+            }
+            action == "clipboard_buffer_list" -> {
+                val provider = clipboardBufferListProvider
+                if (provider != null) {
+                    val limit = (data["limit"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 25
+                    val items = provider.invoke(limit)
+                    Pair(
+                        mapOf(
+                            "status" to "success",
+                            "action" to "clipboard_buffer_list",
+                            "items" to items
+                        ),
+                        null
+                    )
+                } else {
+                    dispatcher.dispatch(action, data, peerHost, defaultMediaPort)
+                }
+            }
+            action == "clipboard_buffer_get" -> {
+                val reqId = (data["item_id"] as? String)?.trim().orEmpty()
+                val dispatched = dispatcher.dispatch(action, data, peerHost, defaultMediaPort)
+                if (dispatched.second == null && dispatched.first != null) {
+                    dispatched
+                } else {
+                    val items = clipboardBufferListProvider?.invoke(100) ?: emptyList()
+                    val found = items.firstOrNull { (it["item_id"] as? String)?.trim() == reqId }
+                    if (found != null) {
+                        val textContent = (found["text_content"] as? String)
+                            ?: (found["text"] as? String)
+                            ?: (found["content"] as? String)
+                            ?: (found["preview_text"] as? String).orEmpty()
+                        Pair(
+                            mapOf(
+                                "status" to "success",
+                                "action" to "clipboard_buffer_get",
+                                "item_id" to reqId,
+                                "item" to found,
+                                "text_content" to textContent
+                            ),
+                            null
+                        )
+                    } else {
+                        dispatched.takeIf { it.second != null }
+                            ?: Pair(null, SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found."))
+                    }
+                }
+            }
+            action == "clipboard_buffer_pin" ||
+                action == "clipboard_buffer_clear" ||
+                action == "clipboard_buffer_apply" -> {
+                dispatcher.dispatch(action, data, peerHost, defaultMediaPort)
+            }
+            action == "clipboard_buffer_updated" -> {
+                onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
+                dispatcher.dispatch(
+                    action = action,
+                    data = data,
+                    serverHost = peerHost,
+                    defaultTransferPort = defaultMediaPort
+                )
+            }
+            else -> {
+                val dispatched = dispatcher.dispatch(
+                    action = action,
+                    data = data,
+                    serverHost = peerHost,
+                    defaultTransferPort = defaultMediaPort
+                )
+                if (dispatched.second == null && (action == "clipboard_push" || action == "desktop_clipboard_set")) {
+                    onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
+                }
+                dispatched
             }
         }
     }

@@ -212,6 +212,13 @@ class AndroidOAuthManager(
             "snow:mcp", "read", "write", "claudeai", "mcp", "mcp:tools", "offline_access",
             "snow:read", "snow:write", "snow:execute", "snow:mesh"
         )
+        private val BENIGN_OIDC_SCOPES = setOf("openid", "profile", "email")
+        private val CUSTOM_REDIRECT_SCHEME_REGEX = Regex("^[a-z][a-z0-9+.-]*$")
+        private val CUSTOM_REDIRECT_PREFIX_REGEX = Regex("^[a-z][a-z0-9+.-]*://.+")
+        private val DANGEROUS_REDIRECT_SCHEMES = setOf(
+            "javascript", "data", "file", "intent", "content", "vbscript", "blob", "about",
+            "jar", "ftp", "ssh", "tel", "mailto", "sms"
+        )
         private val CODE_CHALLENGE_REGEX = Regex("^[A-Za-z0-9_-]{43,128}$")
         private val CODE_VERIFIER_REGEX = Regex("^[A-Za-z0-9._~-]{43,128}$")
         private val SNOW_ID_REGEX = Regex("^SNW-[A-Z0-9]{4}-[A-Z0-9]{4}$")
@@ -349,16 +356,30 @@ class AndroidOAuthManager(
             } catch (_: Exception) {
                 return false
             }
-            if (!parsed.isAbsolute || !parsed.rawUserInfo.isNullOrEmpty() || !parsed.fragment.isNullOrEmpty()) {
+            if (!parsed.isAbsolute || parsed.isOpaque || !parsed.rawUserInfo.isNullOrEmpty() || !parsed.fragment.isNullOrEmpty()) {
                 return false
             }
             val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return false
-            val host = parsed.host?.lowercase(Locale.ROOT)?.trimStart('[')?.trimEnd(']') ?: return false
-            if (host.isEmpty()) return false
+            if (!CUSTOM_REDIRECT_SCHEME_REGEX.matches(scheme) || scheme in DANGEROUS_REDIRECT_SCHEMES) {
+                return false
+            }
             return when (scheme) {
-                "http" -> host == "127.0.0.1" || host == "localhost" || host == "::1"
-                "https" -> !isRestrictedHostOrIp(host)
-                else -> false
+                "http" -> {
+                    val host = parsed.host?.lowercase(Locale.ROOT)?.trimStart('[')?.trimEnd(']') ?: return false
+                    host == "127.0.0.1" || host == "localhost" || host == "::1"
+                }
+                "https" -> {
+                    val host = parsed.host?.lowercase(Locale.ROOT)?.trimStart('[')?.trimEnd(']') ?: return false
+                    host.isNotEmpty() && !isRestrictedHostOrIp(host)
+                }
+                else -> {
+                    // RFC 8252 custom app URI scheme (e.g., claude://..., com.anthropic.claude://...)
+                    val authority = parsed.rawAuthority
+                    CUSTOM_REDIRECT_PREFIX_REGEX.matches(clean.lowercase(Locale.ROOT)) &&
+                        !authority.isNullOrBlank() &&
+                        '@' !in authority &&
+                        (!parsed.host.isNullOrBlank() || !parsed.path.isNullOrBlank())
+                }
             }
         }
     }
@@ -1211,8 +1232,8 @@ class AndroidOAuthManager(
     .box{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-bottom:16px;font-size:.86rem}
     .row{margin-bottom:8px;word-break:break-all}.lbl{color:#94a3b8;display:block;font-size:.75rem}
     .banner{background:rgba(14,165,233,.12);border:1px solid rgba(14,165,233,.35);border-radius:10px;padding:12px;margin-bottom:16px;font-size:.85rem}
-    .actions{display:flex;gap:10px}.btn{flex:1;padding:11px;border-radius:10px;font-weight:600;cursor:pointer;border:none}
-    .deny{background:#1e293b;color:#cbd5e1}.approve{background:#0ea5e9;color:#03111c}
+    .actions{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}.btn{flex:1;min-width:160px;padding:11px;border-radius:10px;font-weight:600;cursor:pointer;border:none;text-align:center;text-decoration:none;font-size:.9rem;box-sizing:border-box}
+    .deny{background:#1e293b;color:#cbd5e1}.approve{background:#0ea5e9;color:#03111c}.secondary{background:#1e293b;color:#38bdf8;border:1px solid #334155}
     #oauth-status{font-size:.86rem;margin-bottom:12px;color:#38bdf8}
   </style>
 </head>
@@ -1229,6 +1250,10 @@ class AndroidOAuthManager(
       <div class="row"><span class="lbl">Redirect URI</span><code>$safeRedirect</code></div>
     </div>
     <div id="oauth-status">Waiting for Android owner confirmation...</div>
+    <div class="actions">
+      <a class="btn approve" id="open-snow-btn" href="snow://oauth/approve?request_id=$safeReqId">Open SNOW App to Approve</a>
+      <button class="btn secondary" id="check-status-btn" type="button">I Approved — Check Now</button>
+    </div>
     <form method="POST" action="$safePrefix/oauth/authorize">
       <input type="hidden" name="request_id" value="$safeReqId">
       <input type="hidden" name="csrf_token" value="$safeCsrf">
@@ -1241,15 +1266,25 @@ class AndroidOAuthManager(
   (function(){
     var reqId="$safeReqId", pollTok="$safePollTok", prefix="$safePrefix";
     var el=document.getElementById("oauth-status");
-    var t=setInterval(async function(){
+    var checkBtn=document.getElementById("check-status-btn");
+    var done=false;
+    async function pollStatus(manual){
+      if(done) return;
       try{
+        if(manual&&el) el.textContent="Checking approval status...";
         var r=await fetch(prefix+"/oauth/status?request_id="+encodeURIComponent(reqId)+"&poll_token="+encodeURIComponent(pollTok));
         if(!r.ok) return;
         var d=await r.json();
-        if((d.status==="APPROVED"||d.status==="REJECTED")&&d.redirect_url){clearInterval(t);window.location.href=d.redirect_url;}
-        else if(d.status==="EXPIRED"){clearInterval(t);if(el)el.textContent="Authorization request expired.";}
+        if((d.status==="APPROVED"||d.status==="REJECTED")&&d.redirect_url){done=true;clearInterval(t);window.location.href=d.redirect_url;}
+        else if(d.status==="EXPIRED"){done=true;clearInterval(t);if(el)el.textContent="Authorization request expired.";}
+        else if(manual&&el){el.textContent="Still waiting for SNOW approval...";}
       }catch(e){}
-    },1000);
+    }
+    var t=setInterval(function(){pollStatus(false);},1000);
+    if(checkBtn){checkBtn.addEventListener("click",function(){pollStatus(true);});}
+    document.addEventListener("visibilitychange",function(){if(!document.hidden)pollStatus(false);});
+    window.addEventListener("pageshow",function(){pollStatus(false);});
+    window.addEventListener("focus",function(){pollStatus(false);});
   })();
   </script>
 </body>
@@ -1878,8 +1913,13 @@ class AndroidOAuthManager(
         val tokens = rawScope.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         if (tokens.isEmpty()) return setOf("snow:mcp", "snow:read", "snow:write", "snow:execute", "snow:mesh")
         val normalized = linkedSetOf<String>()
+        var sawBenignOidc = false
         for (rawTok in tokens) {
             val tok = rawTok.trim().lowercase(Locale.ROOT)
+            if (tok in BENIGN_OIDC_SCOPES) {
+                sawBenignOidc = true
+                continue
+            }
             if (tok !in SUPPORTED_SCOPES) return null
             when (tok) {
                 "read" -> normalized.add("snow:read")
@@ -1901,6 +1941,9 @@ class AndroidOAuthManager(
                 }
                 else -> normalized.add(tok)
             }
+        }
+        if (normalized.isEmpty() && sawBenignOidc) {
+            normalized.addAll(listOf("snow:mcp", "snow:read", "snow:write", "snow:execute", "snow:mesh"))
         }
         return normalized
     }

@@ -131,20 +131,20 @@ class TestUsbWatcher(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("device_old", watcher._configured_serials)
 
     async def test_usb_watcher_adaptive_backoff(self) -> None:
-        watcher = UsbWatcher(port=8765, poll_interval=8.0, adb_bin=Path("/mock/adb"))
-        self.assertEqual(watcher.current_interval, 8.0)
+        watcher = UsbWatcher(port=8765, adb_bin=Path("/mock/adb"))
+        self.assertEqual(watcher.MIN_POLL_INTERVAL, 1.5)
+        self.assertEqual(watcher.MAX_POLL_INTERVAL, 3.0)
+        self.assertEqual(watcher.current_interval, 1.5)
 
-        # When poll returns False (no change), interval increases up to max
+        # When poll returns False (no change), interval increases up to max (3.0s)
         watcher.current_interval = min(watcher.current_interval * 1.5, watcher.MAX_POLL_INTERVAL)
-        self.assertEqual(watcher.current_interval, 12.0)
+        self.assertEqual(watcher.current_interval, 2.25)
         watcher.current_interval = min(watcher.current_interval * 1.5, watcher.MAX_POLL_INTERVAL)
-        self.assertEqual(watcher.current_interval, 18.0)
-        watcher.current_interval = min(watcher.current_interval * 1.5, watcher.MAX_POLL_INTERVAL)
-        self.assertEqual(watcher.current_interval, 20.0)
+        self.assertEqual(watcher.current_interval, 3.0)
 
         # State change resets interval to base
         watcher.current_interval = watcher.base_interval
-        self.assertEqual(watcher.current_interval, 8.0)
+        self.assertEqual(watcher.current_interval, 1.5)
 
     async def test_usb_watcher_start_stop_lifecycle(self) -> None:
         watcher = UsbWatcher(port=8765, poll_interval=0.05, adb_bin=Path("/mock/adb"))

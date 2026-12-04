@@ -148,6 +148,7 @@ fun HomeScreen(
     onCancelTransferById: (String) -> Unit = { onCancelTransfer() },
     onDismissTransferById: (String) -> Unit = { onCancelTransfer() },
     targetDeviceType: TargetDeviceType? = null,
+    transportBadge: String? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSnowColors.current
@@ -197,7 +198,8 @@ fun HomeScreen(
                             onSelectAccessProfile = onSelectAccessProfile,
                             onRingPhone = onRingPhone,
                             onSendFiles = onSendFiles,
-                            onOpenTool = onOpenTool
+                            onOpenTool = onOpenTool,
+                            transportBadge = transportBadge
                         )
                     }
                 } else {
@@ -212,7 +214,8 @@ fun HomeScreen(
                             onLockPc = onLockPc,
                             onSendFiles = onSendFiles,
                             onOpenTool = onOpenTool,
-                            onNavigateTab = onNavigateTab
+                            onNavigateTab = onNavigateTab,
+                            transportBadge = transportBadge
                         )
                     }
                 }
@@ -384,13 +387,15 @@ private fun PcConnectedHeroCard(
     onLockPc: () -> Unit,
     onSendFiles: () -> Unit,
     onOpenTool: (String) -> Unit,
-    onNavigateTab: (SnowTab) -> Unit
+    onNavigateTab: (SnowTab) -> Unit,
+    transportBadge: String? = null
 ) {
     val colors = LocalSnowColors.current
     val haptic = LocalHapticFeedback.current
     val hostName = device?.deviceName?.ifBlank { null } ?: pcTelemetry.hostname ?: "SNOW Desktop"
     val isUsb = endpoint?.startsWith("127.0.0.1") == true || endpoint?.startsWith("localhost") == true
-    val transport = if (isUsb) "USB High-Speed" else if (endpoint?.contains("relay") == true) "Relay Tunnel" else "Local Wi-Fi"
+    val transport = transportBadge?.takeIf { it.isNotBlank() }
+        ?: if (isUsb) "USB High-Speed" else if (endpoint?.contains("relay") == true) "Relay Tunnel" else "Local Wi-Fi"
 
     SnowCard(
         modifier = Modifier.fillMaxWidth(),
@@ -588,7 +593,8 @@ private fun AndroidPeerHeroCard(
     onSelectAccessProfile: (String) -> Unit,
     onRingPhone: () -> Unit,
     onSendFiles: () -> Unit,
-    onOpenTool: (String) -> Unit
+    onOpenTool: (String) -> Unit,
+    transportBadge: String? = null
 ) {
     val colors = LocalSnowColors.current
     val peerName = device?.deviceName?.ifBlank { null } ?: "Android Peer"
@@ -642,7 +648,10 @@ private fun AndroidPeerHeroCard(
                             color = Color.White
                         )
                     }
-                    SnowStatusBadge(text = "DIRECT PEER", type = SnowBadgeType.CONNECTED)
+                    SnowStatusBadge(
+                        text = transportBadge?.takeIf { it.isNotBlank() }?.uppercase() ?: "DIRECT PEER",
+                        type = SnowBadgeType.CONNECTED
+                    )
                 }
             }
 

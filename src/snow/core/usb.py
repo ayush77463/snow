@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from snow.core.subprocess_util import get_no_window_subprocess_kwargs
@@ -644,15 +645,16 @@ def setup_usb_bidirectional(
 class UsbWatcher:
     """Background task monitoring connected ADB USB devices and establishing bidirectional tunnels.
 
-    Periodically checks for authorized ADB devices and ensures reverse socket mappings
-    (8765/8766) plus non-conflicting forward mappings (8767/8769) exist. Uses an adaptive
-    bounded polling interval (8s idle, extending to 20s), skips redundant status checks on
-    consecutive polls until periodic repair interval, and notifies attach/detach listeners.
+    Uses ``adb track-devices`` for sub-second attach/detach/authorization detection and
+    automatically falls back to fast bounded polling (1.5s–3.0s) if ``adb track-devices``
+    is unavailable or exits. Ensures reverse mappings (8765/8766) and non-conflicting
+    forward mappings (8767/8769) exist and notifies attach/detach listeners.
     """
 
-    MIN_POLL_INTERVAL: float = 8.0
-    MAX_POLL_INTERVAL: float = 20.0
+    MIN_POLL_INTERVAL: float = 1.5
+    MAX_POLL_INTERVAL: float = 3.0
     DEFAULT_REPAIR_CHECK_POLLS: int = 4
+    TRACK_RETRY_BACKOFF_SECONDS: float = 5.0
 
     def __init__(
         self,
@@ -677,6 +679,11 @@ class UsbWatcher:
         self.on_usb_detached = on_usb_detached
         self.repair_check_polls = max(2, int(repair_check_polls))
         self._task: Optional[asyncio.Task] = None
+        self._track_task: Optional[asyncio.Task] = None
+        self._track_proc: Optional[asyncio.subprocess.Process] = None
+        self._wake_event: Optional[asyncio.Event] = None
+        self._track_retry_at: float = 0.0
+        self._last_track_snapshot: Optional[bytes] = None
         self._running: bool = False
         self._paused: bool = False
         self._configured_serials: set[str] = set()
@@ -696,14 +703,28 @@ class UsbWatcher:
         }
 
     def pause(self) -> None:
-        """Temporarily suspend USB polling during system pause mode."""
+        """Temporarily suspend USB monitoring during system pause mode."""
         self._paused = True
+        if self._track_task and not self._track_task.done():
+            self._track_task.cancel()
+        proc = self._track_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        if self._wake_event is not None:
+            self._wake_event.set()
         logger.info("UsbWatcher monitoring paused.")
 
     def resume(self) -> None:
         """Resume USB polling when restoring from system pause mode."""
         self._paused = False
         self.current_interval = self.base_interval
+        self._track_retry_at = 0.0
+        self._last_track_snapshot = None
+        if self._wake_event is not None:
+            self._wake_event.set()
         logger.info("UsbWatcher monitoring resumed.")
 
     @property
@@ -716,12 +737,101 @@ class UsbWatcher:
         if self._running:
             return
         self._running = True
+        self._wake_event = asyncio.Event()
+        self._track_retry_at = 0.0
+        self._last_track_snapshot = None
         self._task = asyncio.create_task(self._monitor_loop(), name="snow_usb_watcher")
         logger.info("UsbWatcher started (base_interval=%.1fs, port=%d)", self.base_interval, self.port)
+
+    async def _terminate_and_reap_track_proc(
+        self, proc: Optional[asyncio.subprocess.Process] = None
+    ) -> None:
+        """Terminate and reap an active ``adb track-devices`` subprocess cleanly."""
+        target = proc or self._track_proc
+        if target is None:
+            return
+        if target is self._track_proc:
+            self._track_proc = None
+        try:
+            if target.returncode is None:
+                try:
+                    target.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(target.wait(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    try:
+                        target.kill()
+                    except ProcessLookupError:
+                        pass
+                    await target.wait()
+            else:
+                await target.wait()
+        except Exception:
+            pass
+
+    async def _stop_track_devices(self) -> None:
+        """Cancel and reap the ``adb track-devices`` reader task and child process."""
+        task = self._track_task
+        self._track_task = None
+        cur = asyncio.current_task()
+        if task is not None and task is not cur and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        await self._terminate_and_reap_track_proc(self._track_proc)
+
+    async def _run_track_devices(self, bin_path: Path) -> None:
+        """Stream ``adb track-devices`` length-prefixed frames and wake polling immediately."""
+        proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(bin_path),
+                "track-devices",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **get_no_window_subprocess_kwargs(),
+            )
+            self._track_proc = proc
+            if not self._running or self._paused or proc.stdout is None:
+                return
+            while self._running and not self._paused:
+                hdr = await proc.stdout.readexactly(4)
+                frame_len = int(hdr.decode("ascii"), 16)
+                payload = await proc.stdout.readexactly(frame_len) if frame_len > 0 else b""
+                if self._last_track_snapshot is None:
+                    self._last_track_snapshot = payload
+                    if payload and self._wake_event is not None:
+                        self._wake_event.set()
+                elif payload != self._last_track_snapshot:
+                    self._last_track_snapshot = payload
+                    if self._wake_event is not None:
+                        self._wake_event.set()
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.IncompleteReadError, OSError, ValueError) as exc:
+            logger.debug("adb track-devices unavailable/exited (%s); using fast polling fallback.", exc)
+        except Exception as exc:
+            logger.debug("adb track-devices error (%s); using fast polling fallback.", exc)
+        finally:
+            await self._terminate_and_reap_track_proc(proc)
+            if self._running and not self._paused:
+                self._track_retry_at = max(
+                    self._track_retry_at,
+                    time.monotonic() + self.TRACK_RETRY_BACKOFF_SECONDS,
+                )
 
     async def stop(self) -> None:
         """Stop the USB device monitoring loop and clean up SNOW-owned forward mappings."""
         self._running = False
+        if self._wake_event is not None:
+            self._wake_event.set()
+        await self._stop_track_devices()
         if self._task and not self._task.done():
             self._task.cancel()
             try:
@@ -729,6 +839,7 @@ class UsbWatcher:
             except asyncio.CancelledError:
                 pass
         self._task = None
+        await self._terminate_and_reap_track_proc(self._track_proc)
         if self._owned_forwards:
             bin_path = self.adb_bin or find_adb_binary()
             for serial, owned in list(self._owned_forwards.items()):
@@ -740,6 +851,7 @@ class UsbWatcher:
         self._owned_forwards.clear()
         self._configured_serials.clear()
         self._serial_poll_counts.clear()
+        self._last_track_snapshot = None
         logger.info("UsbWatcher stopped cleanly.")
 
     async def _notify_callback(self, cb: Optional[Any], *args: Any) -> None:
@@ -753,32 +865,54 @@ class UsbWatcher:
             logger.debug("UsbWatcher callback error: %s", exc)
 
     async def _monitor_loop(self) -> None:
-        """Periodic non-blocking check of USB devices and reverse mappings with adaptive backoff."""
-        while self._running:
-            if self._paused:
+        """Event-driven ``adb track-devices`` loop with automatic fast-polling fallback."""
+        if self._wake_event is None:
+            self._wake_event = asyncio.Event()
+        try:
+            while self._running:
+                if self._paused:
+                    await self._stop_track_devices()
+                    self._wake_event.clear()
+                    try:
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=self.base_interval)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                if (
+                    (self._track_task is None or self._track_task.done())
+                    and time.monotonic() >= self._track_retry_at
+                ):
+                    bin_path = self.adb_bin or find_adb_binary()
+                    if bin_path:
+                        self.adb_bin = bin_path
+                        self._track_task = asyncio.create_task(
+                            self._run_track_devices(bin_path),
+                            name="snow_usb_track_devices",
+                        )
+
+                self._wake_event.clear()
+                state_changed = False
                 try:
-                    await asyncio.sleep(self.base_interval)
+                    state_changed = await self._poll_once()
                 except asyncio.CancelledError:
-                    break
-                continue
+                    raise
+                except Exception as exc:
+                    logger.debug("UsbWatcher poll error: %s", exc)
 
-            state_changed = False
-            try:
-                state_changed = await self._poll_once()
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                logger.debug("UsbWatcher poll error: %s", exc)
+                if state_changed:
+                    self.current_interval = self.base_interval
+                else:
+                    self.current_interval = min(self.current_interval * 1.5, self.MAX_POLL_INTERVAL)
 
-            if state_changed:
-                self.current_interval = self.base_interval
-            else:
-                self.current_interval = min(self.current_interval * 1.5, self.MAX_POLL_INTERVAL)
-
-            try:
-                await asyncio.sleep(self.current_interval)
-            except asyncio.CancelledError:
-                break
+                try:
+                    await asyncio.wait_for(self._wake_event.wait(), timeout=self.current_interval)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self._stop_track_devices()
 
     async def _poll_once(self) -> bool:
         """Inspect connected devices and configure bidirectional USB mappings on authorized devices.

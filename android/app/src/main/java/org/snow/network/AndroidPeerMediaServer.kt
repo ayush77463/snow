@@ -1,9 +1,12 @@
 package org.snow.network
 
+import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import org.snow.capabilities.AndroidFileHandler
 import org.snow.security.SafeLog
 import org.snow.security.TokenStorage
+import org.snow.ui.files.SafFolderManager
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -101,7 +104,9 @@ class AndroidPeerMediaServer(
     private val perDeviceProfileProvider: ((String) -> String)? = null,
     private val freeSpaceProvider: ((File) -> Long)? = null,
     val maxTransferSizeBytes: Long = MAX_SUPPORTED_TRANSFER_SIZE_BYTES,
-    private val secondaryTokenStorage: TokenStorage? = null
+    private val secondaryTokenStorage: TokenStorage? = null,
+    private val context: Context? = null,
+    private val uploadCommitter: ((stagedPartFile: File, safeFileName: String, expectedBytes: Long) -> Result<Pair<String, String>>)? = null
 ) {
     companion object {
         private const val TAG = "AndroidPeerMediaServer"
@@ -905,11 +910,81 @@ class AndroidPeerMediaServer(
             return writeJson(output, 422, JSONObject().put("error", "SHA-256 integrity mismatch").put("expected", rec.sha256).put("actual", actualSha))
         }
 
-        val finalDest = resolveConflictSafeDestFile(rec.fileName)
-            ?: return writeJson(output, 500, JSONObject().put("error", "Unable to resolve safe destination"))
-        finalDest.parentFile?.mkdirs()
-        if (!partFile.renameTo(finalDest)) {
-            streamMoveFallback(partFile, finalDest)
+        val safeName = try {
+            sanitizeFilename(rec.fileName)
+        } catch (e: Exception) {
+            synchronized(rec.stateLock) {
+                rec.state = PeerTransferState.FAILED
+                rec.errorMessage = "Unsafe filename"
+                rec.updatedAtMs = System.currentTimeMillis()
+            }
+            deletePartFile(tid)
+            return writeJson(output, 400, JSONObject().put("error", e.message ?: "Unsafe filename"))
+        }
+
+        var committedPath: String? = null
+        var committedStorageMode = "app_transfers"
+        var committedDisplayName = safeName
+
+        val committer = uploadCommitter
+        if (committer != null) {
+            val res = committer.invoke(partFile, safeName, rec.fileSize)
+            if (res.isSuccess) {
+                val pair = res.getOrNull()!!
+                committedPath = pair.first
+                committedStorageMode = pair.second
+                committedDisplayName = File(pair.first).name.ifBlank { safeName }
+                if (partFile.exists()) deletePartFile(tid)
+            } else {
+                synchronized(rec.stateLock) {
+                    rec.state = PeerTransferState.FAILED
+                    rec.errorMessage = res.exceptionOrNull()?.message ?: "Commit failed"
+                    rec.updatedAtMs = System.currentTimeMillis()
+                }
+                deletePartFile(tid)
+                return writeJson(output, 500, JSONObject().put("error", rec.errorMessage ?: "Commit failed"))
+            }
+        } else if (context != null) {
+            val safMgr = try { SafFolderManager(context) } catch (_: Exception) { null }
+            val hasSaf = try { safMgr?.hasValidPersistedFolderUri() == true } catch (_: Exception) { false }
+            val fallbackFile = resolveConflictSafeDestFile(safeName)
+            val destResult = AndroidFileHandler.commitDownloadedFileToDestination(
+                context = context,
+                stagedFile = partFile,
+                safeFileName = safeName,
+                expectedBytes = rec.fileSize,
+                safManager = safMgr,
+                hasConfiguredSaf = hasSaf,
+                fallbackDir = fallbackFile?.parentFile ?: transfersRoot
+            )
+            if (destResult.isSuccess) {
+                val pair = destResult.getOrNull()!!
+                committedPath = pair.first
+                committedStorageMode = pair.second
+                committedDisplayName = File(pair.first).name.ifBlank { safeName }
+                if (partFile.exists()) deletePartFile(tid)
+            } else {
+                // If SAF/MediaStore failed on a constrained environment, fall back to transfersRoot
+                val finalDest = fallbackFile
+                    ?: return writeJson(output, 500, JSONObject().put("error", destResult.exceptionOrNull()?.message ?: "Unable to resolve safe destination"))
+                finalDest.parentFile?.mkdirs()
+                if (!partFile.renameTo(finalDest)) {
+                    streamMoveFallback(partFile, finalDest)
+                }
+                committedPath = finalDest.absolutePath
+                committedDisplayName = finalDest.name
+                committedStorageMode = "app_transfers"
+            }
+        } else {
+            val finalDest = resolveConflictSafeDestFile(safeName)
+                ?: return writeJson(output, 500, JSONObject().put("error", "Unable to resolve safe destination"))
+            finalDest.parentFile?.mkdirs()
+            if (!partFile.renameTo(finalDest)) {
+                streamMoveFallback(partFile, finalDest)
+            }
+            committedPath = finalDest.absolutePath
+            committedDisplayName = finalDest.name
+            committedStorageMode = "app_transfers"
         }
 
         synchronized(rec.stateLock) {
@@ -917,7 +992,7 @@ class AndroidPeerMediaServer(
                 return writeJson(output, 409, JSONObject().put("error", "Transfer cancelled before finalization"))
             }
             rec.currentOffset = rec.fileSize
-            rec.filePath = finalDest.absolutePath
+            rec.filePath = committedPath
             rec.state = PeerTransferState.COMPLETED
             rec.errorMessage = null
             rec.updatedAtMs = System.currentTimeMillis()
@@ -932,7 +1007,9 @@ class AndroidPeerMediaServer(
                 .put("transfer_id", tid)
                 .put("sha256", actualSha)
                 .put("bytes_transferred", rec.fileSize)
-                .put("file_name", finalDest.name)
+                .put("file_name", committedDisplayName)
+                .put("saved_path", committedPath)
+                .put("storage_mode", committedStorageMode)
         )
     }
 

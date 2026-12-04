@@ -275,6 +275,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        handleIncomingNavigationIntent(intent)
         checkScreenCaptureRequest(intent)
     }
 
@@ -285,7 +286,24 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleIncomingNavigationIntent(intent)
         checkScreenCaptureRequest(intent)
+    }
+
+    private fun handleIncomingNavigationIntent(intent: Intent?) {
+        val data = intent?.data
+        val isOAuthApproveDeepLink = data != null &&
+            data.scheme.equals("snow", ignoreCase = true) &&
+            data.host.equals("oauth", ignoreCase = true) &&
+            (data.path.isNullOrBlank() || data.path?.startsWith("/approve") == true)
+        val approvalReqId = intent?.getStringExtra("APPROVAL_REQUEST_ID")?.trim()
+        if (isOAuthApproveDeepLink || !approvalReqId.isNullOrBlank()) {
+            repository.refreshPendingApprovals(force = true)
+            repository.requestOpenApprovalsSheet()
+            if (!approvalReqId.isNullOrBlank()) {
+                intent?.removeExtra("APPROVAL_REQUEST_ID")
+            }
+        }
     }
 
     private fun checkScreenCaptureRequest(intent: Intent?) {

@@ -362,7 +362,7 @@ class AndroidMcpResponder(
 
         val method = req.method.uppercase(Locale.ROOT)
         if (method !in setOf("POST", "GET", "DELETE")) {
-            return methodNotAllowed()
+            return methodNotAllowed("POST, DELETE, OPTIONS")
         }
 
         val (issuer, expectedResource, _) = oauthManager.resolveIssuerAndResource(req)
@@ -422,7 +422,8 @@ class AndroidMcpResponder(
                 405,
                 JSONObject()
                     .put("error", "sse_not_supported")
-                    .put("error_description", "Use POST /mcp Streamable HTTP JSON-RPC requests.")
+                    .put("error_description", "Use POST /mcp Streamable HTTP JSON-RPC requests."),
+                mapOf("Allow" to "POST, DELETE, OPTIONS")
             )
         }
 
@@ -2246,8 +2247,12 @@ class AndroidMcpResponder(
         return if (stripped.length > 1) stripped.trimEnd('/') else stripped
     }
 
-    private fun methodNotAllowed(): McpHttpResponse =
-        McpHttpResponse.json(405, JSONObject().put("error", "method_not_allowed"))
+    private fun methodNotAllowed(allow: String? = null): McpHttpResponse =
+        McpHttpResponse.json(
+            405,
+            JSONObject().put("error", "method_not_allowed"),
+            if (allow != null) mapOf("Allow" to allow) else emptyMap()
+        )
 
     private fun jsonRpcResultResponse(rpcId: Any?, result: JSONObject): McpHttpResponse =
         McpHttpResponse.json(

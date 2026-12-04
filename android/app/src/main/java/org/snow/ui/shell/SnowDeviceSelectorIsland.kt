@@ -66,7 +66,10 @@ fun SnowDeviceSelectorIsland(
     onJoinAnotherNetwork: () -> Unit,
     federationGrants: List<Map<String, Any?>> = emptyList(),
     onFederationGrantClick: () -> Unit = {},
-    localPhoneTelemetry: PhoneTelemetry = PhoneTelemetry.UNAVAILABLE
+    localPhoneTelemetry: PhoneTelemetry = PhoneTelemetry.UNAVAILABLE,
+    transportSnapshots: Map<String, org.snow.network.DeviceTransportSnapshot> = emptyMap(),
+    connectedPeerSessions: Map<String, org.snow.ui.ConnectedPeerSession> = emptyMap(),
+    activeDeviceId: String? = null
 ) {
     if (!visible) return
 
@@ -240,15 +243,30 @@ fun SnowDeviceSelectorIsland(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             pairedDevices.forEach { dev ->
-                                val isActive = dev.host == activeDeviceHost || (activeDeviceHost == "127.0.0.1" && dev.host == "127.0.0.1")
-                                val isPhone = dev.isPhone
-                                val transportLabel = when {
-                                    dev.connectionMode in setOf("remote", "remote_relay", "remote_only") ||
-                                        dev.host.contains("relay") || dev.host.contains("tunnel") -> "Remote • Uses Data"
-                                    isPhone -> "Direct Peer"
-                                    dev.host == "127.0.0.1" || dev.host == "localhost" -> "USB"
-                                    else -> "Wi-Fi"
+                                val snap = transportSnapshots[dev.deviceId]
+                                val liveSess = connectedPeerSessions.values.firstOrNull {
+                                    it.deviceId.equals(dev.deviceId, ignoreCase = true) ||
+                                        (!dev.snowId.isNullOrBlank() && it.snowId.equals(dev.snowId, ignoreCase = true))
                                 }
+                                val isActive = (!activeDeviceId.isNullOrBlank() && dev.deviceId.equals(activeDeviceId, ignoreCase = true)) ||
+                                    snap?.activeRoute != null ||
+                                    (activeDeviceHost.isNotBlank() && ((liveSess?.host?.ifBlank { dev.host } ?: dev.host) == activeDeviceHost))
+                                val isPhone = dev.isPhone
+                                val transportLabel = snap?.activeRoute?.shortLabel
+                                    ?: liveSess?.let {
+                                        org.snow.network.TransportClassifier.classifyRoute(
+                                            transport = it.transportKind,
+                                            host = it.host,
+                                            mode = dev.connectionMode
+                                        ).shortLabel
+                                    }
+                                    ?: when {
+                                        dev.connectionMode in setOf("remote", "remote_relay", "remote_only") ||
+                                            dev.host.contains("relay") || dev.host.contains("tunnel") -> "Remote • Uses Data"
+                                        isPhone -> "Direct Peer"
+                                        dev.host == "127.0.0.1" || dev.host == "localhost" -> "USB"
+                                        else -> "Wi-Fi"
+                                    }
 
                                 Surface(
                                     modifier = Modifier

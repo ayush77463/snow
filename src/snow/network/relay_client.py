@@ -138,6 +138,8 @@ class RelayTunnelClient:
         self._incoming_file_transfers: Dict[Tuple[str, str], _RelayIncomingFileState] = {}
         self._cancelled_transfers: Set[str] = set()
         self._pending_file_acks: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self._routing_update_future: Optional[asyncio.Future[Dict[str, Any]]] = None
+        self._routing_update_lock: Optional[asyncio.Lock] = None
 
         # Optional request dispatcher callback: async (source_id: str, msg: SnowMessage) -> Optional[SnowMessage]
         self.request_dispatcher: Optional[Callable[[str, SnowMessage], Any]] = None
@@ -223,10 +225,82 @@ class RelayTunnelClient:
             await self.disconnect()
             return False
 
+    async def update_routing(
+        self,
+        hub_token: str,
+        network_ids: Sequence[str],
+        peer_snow_ids: Sequence[str],
+        network_id: str = "",
+        timeout: float = 5.0,
+    ) -> bool:
+        """Refresh active relay group & peer routing in-band without closing the tunnel socket."""
+        if not self._is_connected or self._ws is None or self._ws.closed:
+            return False
+        if not hub_token:
+            return False
+        if self._routing_update_lock is None:
+            self._routing_update_lock = asyncio.Lock()
+        clean_nets = sorted({
+            str(n).strip().upper()
+            for n in (network_ids or [])
+            if str(n or "").strip()
+        })
+        clean_peers = sorted({
+            str(p).strip().upper()
+            for p in (peer_snow_ids or [])
+            if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+        })
+        clean_net = str(network_id or "").strip().upper()
+        payload: Dict[str, Any] = {
+            "type": "update_routing",
+            "hub_token": hub_token,
+            "network_ids": clean_nets,
+            "peer_snow_ids": clean_peers,
+        }
+        if clean_net:
+            payload["network_id"] = clean_net
+
+        async with self._routing_update_lock:
+            if not self._is_connected or self._ws is None or self._ws.closed:
+                return False
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+            self._routing_update_future = fut
+            try:
+                await self._ws.send_json(payload)
+                ack = await asyncio.wait_for(fut, timeout=timeout)
+            except Exception as exc:
+                logger.debug("In-band update_routing failed: %s", exc)
+                return False
+            finally:
+                if self._routing_update_future is fut:
+                    self._routing_update_future = None
+
+            if isinstance(ack, dict) and ack.get("success"):
+                self.hub_token = hub_token
+                self.network_ids = list(ack.get("network_ids") or clean_nets)
+                self.peer_snow_ids = sorted({
+                    str(p).strip().upper()
+                    for p in (ack.get("peer_snow_ids") if ack.get("peer_snow_ids") is not None else clean_peers)
+                    if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+                })
+                if clean_net:
+                    self.network_id = clean_net
+                return True
+            logger.warning(
+                "Relay server rejected in-band update_routing: %s",
+                ack.get("error") if isinstance(ack, dict) else ack,
+            )
+            return False
+
     async def disconnect(self) -> None:
         """Disconnect from the relay and tear down active tunnels."""
         self._manual_disconnect = True
         self._is_connected = False
+        fut = getattr(self, "_routing_update_future", None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        self._routing_update_future = None
         current_task = asyncio.current_task()
         for task_attr in ("_heartbeat_task", "_receive_task"):
             t = getattr(self, task_attr, None)
@@ -687,6 +761,11 @@ class RelayTunnelClient:
                             continue
                         await self._handle_incoming_relay_bytes(source_id, raw_bytes)
 
+                    elif mtype == "routing_updated":
+                        fut = getattr(self, "_routing_update_future", None)
+                        if fut is not None and not fut.done():
+                            fut.set_result(data)
+                        continue
                     elif mtype == "relay_error":
                         logger.warning("Relay error: %s (%s)", data.get("message"), data.get("error_code"))
                     elif mtype == "pong":

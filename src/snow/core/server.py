@@ -1045,6 +1045,51 @@ class SnowCoreServer:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    @staticmethod
+    def _fit_relay_jpeg_bytes(raw_bytes: bytes, max_bytes: int = 524288) -> Optional[bytes]:
+        """Downscale/re-encode oversized JPEG frame cleanly until <= max_bytes (returns None if impossible)."""
+        if not raw_bytes:
+            return None
+        if len(raw_bytes) <= max_bytes:
+            return bytes(raw_bytes)
+        try:
+            import io
+            from PIL import Image
+        except ImportError:
+            return None
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as src_img:
+                img = src_img.convert("RGB") if src_img.mode != "RGB" else src_img.copy()
+        except Exception:
+            return None
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        for quality in (55, 40, 30):
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            out = buf.getvalue()
+            if len(out) <= max_bytes:
+                return out
+
+        cur_img = img
+        for _ in range(4):
+            w, h = cur_img.size
+            if w <= 64 or h <= 64:
+                break
+            next_w = max(1, int(round(w * 0.75)))
+            next_h = max(1, int(round(h * 0.75)))
+            if next_w == w and next_h == h:
+                break
+            cur_img = cur_img.resize((next_w, next_h), resample)
+            for quality in (40, 30):
+                buf = io.BytesIO()
+                cur_img.save(buf, format="JPEG", quality=quality, optimize=True)
+                out = buf.getvalue()
+                if len(out) <= max_bytes:
+                    return out
+        return None
+
     async def _on_pc_screen_frame_ready(self, meta: dict[str, Any], jpeg_bytes: bytes) -> None:
         """Deliver bounded PC JPEG frames concurrently to E2E Relay and peer PC HTTPS targets (WSS stays media-free)."""
         targets = list(meta.get("target_device_ids") or [])
@@ -1052,6 +1097,8 @@ class SnowCoreServer:
             return
         relay_jpeg = meta.pop("relay_jpeg_bytes", None)
         clean_meta = {k: v for k, v in meta.items() if k != "relay_jpeg_bytes"}
+        fitted_relay_payload: Optional[bytes] = None
+        fitted_relay_computed = False
         if not hasattr(self, "_last_relay_screen_sent_at"):
             self._last_relay_screen_sent_at: dict[str, float] = {}
         in_flight = getattr(self, "_screen_push_in_flight", None)
@@ -1119,9 +1166,24 @@ class SnowCoreServer:
                     last_sent = self._last_relay_screen_sent_at.get(tid, 0.0)
                     if (now_mono - last_sent) < 0.20:  # Throttle remote relay stream cleanly to <= 5 FPS
                         continue
-                    payload_bytes = relay_jpeg if isinstance(relay_jpeg, (bytes, bytearray)) and len(relay_jpeg) <= 524288 else jpeg_bytes
-                    if len(payload_bytes) > 524288:
-                        continue
+                    if isinstance(relay_jpeg, (bytes, bytearray)) and len(relay_jpeg) <= 524288:
+                        payload_bytes = bytes(relay_jpeg)
+                    elif len(jpeg_bytes) <= 524288:
+                        payload_bytes = bytes(jpeg_bytes)
+                    else:
+                        if not fitted_relay_computed:
+                            fitted_relay_computed = True
+                            src_bytes = (
+                                bytes(relay_jpeg)
+                                if isinstance(relay_jpeg, (bytes, bytearray)) and len(relay_jpeg) > 0
+                                else bytes(jpeg_bytes)
+                            )
+                            fitted_relay_payload = await asyncio.to_thread(
+                                self._fit_relay_jpeg_bytes, src_bytes, 524288
+                            )
+                        if not fitted_relay_payload or len(fitted_relay_payload) > 524288:
+                            continue
+                        payload_bytes = fitted_relay_payload
                     self._last_relay_screen_sent_at[tid] = now_mono
                     relay_fps = min(float(clean_meta.get("fps") or 5.0), 5.0)
                     relay_in_flight.add(tid)
@@ -2154,10 +2216,15 @@ class SnowCoreServer:
             http_clean = http_clean[: -len("/v1/tunnel")].rstrip("/")
         return ws_clean, http_clean
 
-    async def _acquire_relay_hub_session(self, hub_http_url: str, timeout: float = 8.0) -> tuple[bool, str, str, str]:
+    async def _acquire_relay_hub_session(
+        self,
+        hub_http_url: str,
+        timeout: float = 8.0,
+        session: Optional[Any] = None,
+    ) -> tuple[bool, str, str, str]:
         """Acquire a short-lived per-device Ed25519 hub-session token for Render Hub /v1/tunnel."""
         import aiohttp
-        from snow.security.identity import load_or_create_device_identity, load_or_create_device_key_identity
+        from snow.security.identity import load_or_create_device_identity
 
         try:
             dev_key = self._load_instance_device_key()
@@ -2171,82 +2238,107 @@ class SnowCoreServer:
             return False, "", "", f"Failed loading Ed25519 device identity: {exc}"
 
         base = hub_http_url.rstrip("/")
+        req_timeout = aiohttp.ClientTimeout(total=timeout)
+        owns_session = session is None
+        sess = session if session is not None else aiohttp.ClientSession(timeout=req_timeout)
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as sess:
-                ch_body: dict[str, Any] = {
-                    "auth_kind": "device",
-                    "network_id": shared_net_id,
-                    "public_key": dev_key.public_key_b64,
-                    "device_id": local_dev_id,
-                    "snow_id": canonical_snow,
-                    "audience": "render-hub-tunnel",
-                }
-                if all_net_ids:
-                    ch_body["network_ids"] = all_net_ids
-                if paired_snow_ids:
-                    ch_body["peer_snow_ids"] = paired_snow_ids
-                async with sess.post(
-                    f"{base}/v1/hub/challenge",
-                    json=ch_body,
-                ) as ch_resp:
-                    ch_data = await ch_resp.json(content_type=None)
-                    if ch_resp.status != 200 or not isinstance(ch_data, dict) or not ch_data.get("challenge_id"):
-                        return False, "", "", str(
-                            (ch_data or {}).get("error") or f"Hub challenge failed (HTTP {ch_resp.status})."
-                        )
-
-                sig_b64 = dev_key.sign_device_hub_challenge(
-                    ch_data,
-                    device_id=local_dev_id,
-                    network_id=shared_net_id,
-                    audience="render-hub-tunnel",
-                    network_ids=all_net_ids if all_net_ids else None,
-                    peer_snow_ids=paired_snow_ids if paired_snow_ids else None,
-                )
-                sess_body: dict[str, Any] = {
-                    "challenge_id": ch_data["challenge_id"],
-                    "network_id": shared_net_id,
-                    "public_key": dev_key.public_key_b64,
-                    "signature": sig_b64,
-                    "device_id": local_dev_id,
-                    "snow_id": canonical_snow,
-                    "audience": "render-hub-tunnel",
-                }
-                if all_net_ids:
-                    sess_body["network_ids"] = all_net_ids
-                if paired_snow_ids:
-                    sess_body["peer_snow_ids"] = paired_snow_ids
-                # Optional cryptographic ownership attestation if this host owns network_key.json
+            last_err = ""
+            for attempt in range(2):
                 try:
-                    from snow.security.identity import load_or_create_network_key_identity
-                    db_raw = getattr(self.db_manager, "db_path", None) if getattr(self, "db_manager", None) else None
-                    if isinstance(db_raw, (str, Path)) and str(db_raw) and str(db_raw) != ":memory:":
-                        net_key_file = Path(db_raw).parent / "network_key.json"
-                        if net_key_file.is_file():
-                            nk = load_or_create_network_key_identity(data_dir=Path(db_raw).parent)
-                            if nk.network_id and (nk.network_id == shared_net_id or nk.network_id in all_net_ids):
-                                sess_body["network_public_key"] = nk.public_key_b64
-                                sess_body["network_attestation"] = nk.sign_network_attestation(
-                                    snow_id=canonical_snow,
-                                    network_id=nk.network_id,
-                                    challenge_id=str(ch_data["challenge_id"]),
-                                    nonce=str(ch_data.get("nonce") or ""),
-                                )
-                except Exception:
-                    pass
-                async with sess.post(
-                    f"{base}/v1/hub/session",
-                    json=sess_body,
-                ) as sess_resp:
-                    sess_data = await sess_resp.json(content_type=None)
-                    token = str((sess_data or {}).get("token") or "").strip()
-                    if sess_resp.status != 200 or not (sess_data or {}).get("success") or not token:
-                        return False, "", "", str(
-                            (sess_data or {}).get("error") or f"Hub session rejected (HTTP {sess_resp.status})."
-                        )
-                    return True, token, shared_net_id, ""
-        except Exception as exc:
-            return False, "", "", f"Hub session request failed: {exc}"
+                    ch_body: dict[str, Any] = {
+                        "auth_kind": "device",
+                        "network_id": shared_net_id,
+                        "public_key": dev_key.public_key_b64,
+                        "device_id": local_dev_id,
+                        "snow_id": canonical_snow,
+                        "audience": "render-hub-tunnel",
+                    }
+                    if all_net_ids:
+                        ch_body["network_ids"] = all_net_ids
+                    if paired_snow_ids:
+                        ch_body["peer_snow_ids"] = paired_snow_ids
+                    async with sess.post(
+                        f"{base}/v1/hub/challenge",
+                        json=ch_body,
+                        timeout=req_timeout,
+                    ) as ch_resp:
+                        ch_data = await ch_resp.json(content_type=None)
+                        if ch_resp.status in (502, 503) and attempt == 0:
+                            last_err = f"Hub challenge transient HTTP {ch_resp.status}"
+                            await asyncio.sleep(0.25)
+                            continue
+                        if ch_resp.status != 200 or not isinstance(ch_data, dict) or not ch_data.get("challenge_id"):
+                            return False, "", "", str(
+                                (ch_data or {}).get("error") or f"Hub challenge failed (HTTP {ch_resp.status})."
+                            )
+
+                    sig_b64 = dev_key.sign_device_hub_challenge(
+                        ch_data,
+                        device_id=local_dev_id,
+                        network_id=shared_net_id,
+                        audience="render-hub-tunnel",
+                        network_ids=all_net_ids if all_net_ids else None,
+                        peer_snow_ids=paired_snow_ids if paired_snow_ids else None,
+                    )
+                    sess_body: dict[str, Any] = {
+                        "challenge_id": ch_data["challenge_id"],
+                        "network_id": shared_net_id,
+                        "public_key": dev_key.public_key_b64,
+                        "signature": sig_b64,
+                        "device_id": local_dev_id,
+                        "snow_id": canonical_snow,
+                        "audience": "render-hub-tunnel",
+                    }
+                    if all_net_ids:
+                        sess_body["network_ids"] = all_net_ids
+                    if paired_snow_ids:
+                        sess_body["peer_snow_ids"] = paired_snow_ids
+                    # Optional cryptographic ownership attestation if this host owns network_key.json
+                    try:
+                        from snow.security.identity import load_or_create_network_key_identity
+                        db_raw = getattr(self.db_manager, "db_path", None) if getattr(self, "db_manager", None) else None
+                        if isinstance(db_raw, (str, Path)) and str(db_raw) and str(db_raw) != ":memory:":
+                            net_key_file = Path(db_raw).parent / "network_key.json"
+                            if net_key_file.is_file():
+                                nk = load_or_create_network_key_identity(data_dir=Path(db_raw).parent)
+                                if nk.network_id and (nk.network_id == shared_net_id or nk.network_id in all_net_ids):
+                                    sess_body["network_public_key"] = nk.public_key_b64
+                                    sess_body["network_attestation"] = nk.sign_network_attestation(
+                                        snow_id=canonical_snow,
+                                        network_id=nk.network_id,
+                                        challenge_id=str(ch_data["challenge_id"]),
+                                        nonce=str(ch_data.get("nonce") or ""),
+                                    )
+                    except Exception:
+                        pass
+                    async with sess.post(
+                        f"{base}/v1/hub/session",
+                        json=sess_body,
+                        timeout=req_timeout,
+                    ) as sess_resp:
+                        sess_data = await sess_resp.json(content_type=None)
+                        if sess_resp.status in (502, 503) and attempt == 0:
+                            last_err = f"Hub session transient HTTP {sess_resp.status}"
+                            await asyncio.sleep(0.25)
+                            continue
+                        token = str((sess_data or {}).get("token") or "").strip()
+                        if sess_resp.status != 200 or not (sess_data or {}).get("success") or not token:
+                            return False, "", "", str(
+                                (sess_data or {}).get("error") or f"Hub session rejected (HTTP {sess_resp.status})."
+                            )
+                        return True, token, shared_net_id, ""
+                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError) as exc:
+                    last_err = f"Hub session request failed: {exc}"
+                    if attempt == 0:
+                        await asyncio.sleep(0.25)
+                        continue
+                    return False, "", "", last_err
+                except Exception as exc:
+                    return False, "", "", f"Hub session request failed: {exc}"
+            return False, "", "", last_err or "Hub session request failed."
+        finally:
+            if owns_session:
+                await sess.close()
 
     def get_active_rendezvous_id(self) -> Optional[str]:
         """Return currently cached unexpired rendezvous_id if open."""
@@ -2295,59 +2387,80 @@ class SnowCoreServer:
 
         async def _do_open() -> Optional[str]:
             try:
-                ok_hub, hub_token, hub_net_id, err_hub = await self._acquire_relay_hub_session(
-                    hub_http_base, timeout=2.5
-                )
-                if not ok_hub or not hub_token:
-                    logger.warning("Skipping hub rendezvous open (%s): %s", hub_http_base, err_hub)
-                    return None
-                from snow.security.identity import (
-                    load_or_create_device_key_identity,
-                    resolve_canonical_device_snow_id,
-                )
-                ws_srv = getattr(self, "ws_server", None)
-                cert_info = getattr(ws_srv, "certificate_info", None)
-                fp = getattr(cert_info, "fingerprint_sha256", "") if cert_info else ""
-                dev_ident = getattr(self, "device_identity", None)
-                host_dev_id = str(getattr(dev_ident, "device_id", "") or "").strip() or "desktop-core"
-                try:
-                    host_snow_id = self._load_instance_device_key().snow_id
-                except Exception:
-                    host_snow_id, _ = resolve_canonical_device_snow_id(fallback_identity=dev_ident)
-                body: dict[str, Any] = {
-                    "mode": "pairing",
-                    "host_device_id": host_dev_id,
-                    "host_snow_id": host_snow_id,
-                    "ttl_seconds": min(120.0, max(10.0, float(ttl_seconds))),
-                }
-                if hub_net_id:
-                    body["network_id"] = hub_net_id
-                if fp:
-                    body["cert_fingerprint"] = fp
-                if pin:
-                    body["pin"] = pin
-                if handshake_token:
-                    body["handshake_token"] = handshake_token
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.0)) as sess:
-                    async with sess.post(
-                        f"{hub_http_base}/v1/rendezvous/open",
-                        headers={"Authorization": f"Bearer {hub_token}"},
-                        json=body,
-                    ) as resp:
-                        res_data = await resp.json(content_type=None)
-                        if resp.status == 200 and isinstance(res_data, dict) and res_data.get("success"):
-                            rdv_id = str(res_data.get("rendezvous_id") or "").strip()
-                            if rdv_id:
-                                self._active_rendezvous = {
-                                    "cred_digest": cred_digest,
-                                    "rendezvous_id": rdv_id,
-                                    "hub_http_base": hub_http_base,
-                                    "hub_token": hub_token,
-                                    "expires_at": float(res_data.get("expires_at") or (time.time() + ttl_seconds)),
-                                }
-                                logger.info("Opened Render Hub rendezvous slot %s", rdv_id)
-                                return rdv_id
-                        logger.warning("Hub rendezvous open returned HTTP %s: %s", resp.status, res_data)
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8.0)) as sess:
+                    for attempt in range(2):
+                        try:
+                            try:
+                                ok_hub, hub_token, hub_net_id, err_hub = await self._acquire_relay_hub_session(
+                                    hub_http_base, timeout=8.0, session=sess
+                                )
+                            except TypeError:
+                                ok_hub, hub_token, hub_net_id, err_hub = await self._acquire_relay_hub_session(
+                                    hub_http_base, timeout=8.0
+                                )
+                            if not ok_hub or not hub_token:
+                                if attempt == 0 and any(tok in (err_hub or "").lower() for tok in ("502", "503", "timeout", "timed out")):
+                                    await asyncio.sleep(0.25)
+                                    continue
+                                logger.warning("Skipping hub rendezvous open (%s): %s", hub_http_base, err_hub)
+                                return None
+
+                            from snow.security.identity import resolve_canonical_device_snow_id
+                            ws_srv = getattr(self, "ws_server", None)
+                            cert_info = getattr(ws_srv, "certificate_info", None)
+                            fp = getattr(cert_info, "fingerprint_sha256", "") if cert_info else ""
+                            dev_ident = getattr(self, "device_identity", None)
+                            host_dev_id = str(getattr(dev_ident, "device_id", "") or "").strip() or "desktop-core"
+                            try:
+                                host_snow_id = self._load_instance_device_key().snow_id
+                            except Exception:
+                                host_snow_id, _ = resolve_canonical_device_snow_id(fallback_identity=dev_ident)
+                            body: dict[str, Any] = {
+                                "mode": "pairing",
+                                "host_device_id": host_dev_id,
+                                "host_snow_id": host_snow_id,
+                                "ttl_seconds": min(120.0, max(10.0, float(ttl_seconds))),
+                            }
+                            if hub_net_id:
+                                body["network_id"] = hub_net_id
+                            if fp:
+                                body["cert_fingerprint"] = fp
+                            if pin:
+                                body["pin"] = pin
+                            if handshake_token:
+                                body["handshake_token"] = handshake_token
+                            async with sess.post(
+                                f"{hub_http_base}/v1/rendezvous/open",
+                                headers={"Authorization": f"Bearer {hub_token}"},
+                                json=body,
+                                timeout=aiohttp.ClientTimeout(total=8.0),
+                            ) as resp:
+                                res_data = await resp.json(content_type=None)
+                                if resp.status in (502, 503) and attempt == 0:
+                                    logger.warning("Hub rendezvous open transient HTTP %s; retrying once.", resp.status)
+                                    await asyncio.sleep(0.25)
+                                    continue
+                                if resp.status == 200 and isinstance(res_data, dict) and res_data.get("success"):
+                                    rdv_id = str(res_data.get("rendezvous_id") or "").strip()
+                                    if rdv_id:
+                                        self._active_rendezvous = {
+                                            "cred_digest": cred_digest,
+                                            "rendezvous_id": rdv_id,
+                                            "hub_http_base": hub_http_base,
+                                            "hub_token": hub_token,
+                                            "expires_at": float(res_data.get("expires_at") or (time.time() + ttl_seconds)),
+                                        }
+                                        logger.info("Opened Render Hub rendezvous slot %s", rdv_id)
+                                        return rdv_id
+                                logger.warning("Hub rendezvous open returned HTTP %s: %s", resp.status, res_data)
+                                return None
+                        except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError) as exc:
+                            if attempt == 0:
+                                logger.warning("Hub rendezvous open transient error (%s); retrying once.", exc)
+                                await asyncio.sleep(0.25)
+                                continue
+                            logger.warning("Non-fatal hub rendezvous open skip: %s", exc)
+                            return None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2360,7 +2473,7 @@ class SnowCoreServer:
         should_await = await_sync if await_sync is not None else is_local_hub
         if should_await:
             try:
-                return await asyncio.wait_for(_do_open(), timeout=2.0)
+                return await asyncio.wait_for(_do_open(), timeout=12.0)
             except Exception:
                 return None
 
@@ -2702,6 +2815,36 @@ class SnowCoreServer:
             ):
                 return self.get_relay_status()
 
+            if (
+                "configure_relay" not in self.__dict__
+                and not (self.relay_ticket or "").strip()
+            ):
+                update_fn = getattr(self.relay_client, "update_routing", None)
+                ws_obj = getattr(self.relay_client, "_ws", None)
+                if (
+                    callable(update_fn)
+                    and ws_obj is not None
+                    and not getattr(ws_obj, "closed", True)
+                ):
+                    from snow.core.config import resolve_default_hub_url
+                    hub_raw = (self.relay_url or "").strip() or resolve_default_hub_url(
+                        db_manager=getattr(self, "db_manager", None)
+                    )
+                    _, hub_http_base = self._normalize_relay_ws_and_http_urls(hub_raw)
+                    if hub_http_base:
+                        ok_hub, hub_tok, _, _ = await self._acquire_relay_hub_session(hub_http_base)
+                        if ok_hub and hub_tok:
+                            upd_ok = await update_fn(
+                                hub_tok,
+                                all_nets,
+                                paired_peers,
+                                network_id=shared_net_id,
+                            )
+                            if upd_ok is True:
+                                self.relay_client.group_id = desired_group_id
+                                self.relay_group_id = desired_group_id
+                                return self.get_relay_status()
+
         return await self.configure_relay(enabled=True, group_id=desired_group_id)
 
     async def _trigger_relay_resync_safe(self) -> None:
@@ -2803,42 +2946,85 @@ class SnowCoreServer:
         action = req.action
         data = req.data
         paired = self.db_manager.get_paired_device(source_id) if self.db_manager else None
+        if action in ("pair_request", "pair_verify") and self.ws_server is not None:
+            # Allow cryptographic pairing / re-pairing verification strictly via PairingManager.
+            captured_responses: list[str] = []
+
+            class _RelayCaptureWs:
+                async def send(self, payload_text: str) -> None:
+                    captured_responses.append(payload_text)
+
+                async def close(self, *args: Any, **kwargs: Any) -> None:
+                    return None
+
+            class _RelayCaptureClient:
+                def __init__(self) -> None:
+                    self.connection_id = f"relay:{source_id}"
+                    self.remote_address = ("relay", 0)
+                    self.websocket = _RelayCaptureWs()
+
+            pair_data = dict(data) if isinstance(data, dict) else {}
+            pair_data.setdefault("device_id", source_id)
+            if not pair_data.get("cert_fingerprint") and self.relay_client is not None:
+                tunnels = getattr(self.relay_client, "_tunnels", None)
+                if isinstance(tunnels, dict):
+                    tun = tunnels.get(source_id)
+                    peer_fp = getattr(tun, "peer_fingerprint", None) if tun else None
+                    if peer_fp:
+                        pair_data["cert_fingerprint"] = peer_fp
+            await self.ws_server._handle_pairing_request(
+                _RelayCaptureClient(), req, action, pair_data
+            )
+            if captured_responses:
+                try:
+                    resp_msg = SnowMessage.from_json(captured_responses[-1])
+                except Exception:
+                    resp_msg = None
+                if resp_msg is not None:
+                    is_pair_success = (
+                        resp_msg.type == MessageType.RESPONSE
+                        and isinstance(resp_msg.payload, dict)
+                        and resp_msg.payload.get("status") == "success"
+                    )
+                    if is_pair_success:
+                        paired_now = self.db_manager.get_paired_device(source_id) if self.db_manager else None
+                        if paired_now is not None:
+                            try:
+                                from snow.security.identity import is_valid_snow_id
+                                peer_snow = str(
+                                    pair_data.get("snow_id")
+                                    or getattr(paired_now, "snow_id", None)
+                                    or ""
+                                ).strip().upper()
+                                if (
+                                    is_valid_snow_id(peer_snow)
+                                    and self.db_manager is not None
+                                    and hasattr(self.db_manager, "set_setting")
+                                ):
+                                    self.db_manager.set_setting(f"device_snow_id:{source_id}", peer_snow)
+                            except Exception as exc:
+                                logger.debug("Non-fatal error persisting relayed peer snow_id: %s", exc)
+                            pin_fp = str(
+                                pair_data.get("cert_fingerprint")
+                                or getattr(paired_now, "cert_fingerprint", None)
+                                or ""
+                            ).strip()
+                            if (
+                                pin_fp
+                                and self.relay_client is not None
+                                and hasattr(self.relay_client, "set_peer_pinned_fingerprint")
+                            ):
+                                try:
+                                    self.relay_client.set_peer_pinned_fingerprint(source_id, pin_fp)
+                                except Exception as exc:
+                                    logger.debug("Non-fatal error pinning relayed peer cert: %s", exc)
+                            try:
+                                await self._trigger_relay_resync_safe()
+                            except Exception as exc:
+                                logger.debug("Non-fatal error triggering relay resync after pairing: %s", exc)
+                    return resp_msg
+
         if not paired:
-            # Bootstrap rendezvous peers may ONLY complete cryptographic pairing verification
-            # via the real PairingManager path; all other capability requests remain strictly denied.
-            if action in ("pair_request", "pair_verify") and self.ws_server is not None:
-                captured_responses: list[str] = []
-
-                class _RelayCaptureWs:
-                    async def send(self, payload_text: str) -> None:
-                        captured_responses.append(payload_text)
-
-                    async def close(self, *args: Any, **kwargs: Any) -> None:
-                        return None
-
-                class _RelayCaptureClient:
-                    def __init__(self) -> None:
-                        self.connection_id = f"relay:{source_id}"
-                        self.remote_address = ("relay", 0)
-                        self.websocket = _RelayCaptureWs()
-
-                pair_data = dict(data) if isinstance(data, dict) else {}
-                pair_data.setdefault("device_id", source_id)
-                if not pair_data.get("cert_fingerprint") and self.relay_client is not None:
-                    tunnels = getattr(self.relay_client, "_tunnels", None)
-                    if isinstance(tunnels, dict):
-                        tun = tunnels.get(source_id)
-                        peer_fp = getattr(tun, "peer_fingerprint", None) if tun else None
-                        if peer_fp:
-                            pair_data["cert_fingerprint"] = peer_fp
-                await self.ws_server._handle_pairing_request(
-                    _RelayCaptureClient(), req, action, pair_data
-                )
-                if captured_responses:
-                    try:
-                        return SnowMessage.from_json(captured_responses[-1])
-                    except Exception:
-                        pass
             logger.warning("Incoming relay request from unpaired peer [%s] rejected.", source_id)
             return SnowMessage.create_error(
                 code="UNAUTHORIZED",
@@ -2986,6 +3172,7 @@ class SnowCoreServer:
             "desktop_app_launch",
             "desktop_clipboard_get",
             "desktop_clipboard_set",
+            "clipboard_push",
             "desktop_clipboard_sync_toggle",
             "notification_event",
             "desktop_file_list",
@@ -3144,6 +3331,7 @@ class SnowCoreServer:
                 getattr(self, "usb_watcher", None) and self.usb_watcher.get_status_snapshot().get("usb_ready")
             ),
         )
+        self.http_transfer_server.ws_server = self.ws_server
         self.ws_server.http_transfer_server = self.http_transfer_server
         self.capability_engine.http_transfer_server = self.http_transfer_server
         await self.http_transfer_server.start()

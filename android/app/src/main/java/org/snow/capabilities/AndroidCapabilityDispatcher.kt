@@ -95,7 +95,10 @@ class AndroidCapabilityDispatcher(
             "android_clipboard_push", "android_clipboard_get", "snow_android_clipboard_get",
             "android_clipboard_set", "snow_android_clipboard_set",
             "clipboard_buffer_updated", "clipboard_buffer_list", "snow_clipboard_buffer_list",
+            "clipboard_buffer_get", "snow_clipboard_buffer_get",
             "clipboard_buffer_add", "snow_clipboard_buffer_add",
+            "clipboard_buffer_pin", "snow_clipboard_buffer_pin",
+            "clipboard_buffer_clear", "snow_clipboard_buffer_clear",
             "clipboard_buffer_apply", "snow_clipboard_buffer_apply",
             "clipboard_search", "snow_clipboard_search", "clipboard_ack",
             "sync_clipboard", "snow_sync_clipboard"
@@ -662,7 +665,10 @@ class AndroidCapabilityDispatcher(
             }
             "clipboard_search", "snow_clipboard_search",
             "clipboard_buffer_list", "snow_clipboard_buffer_list",
+            "clipboard_buffer_get", "snow_clipboard_buffer_get",
             "clipboard_buffer_add", "snow_clipboard_buffer_add",
+            "clipboard_buffer_pin", "snow_clipboard_buffer_pin",
+            "clipboard_buffer_clear", "snow_clipboard_buffer_clear",
             "clipboard_buffer_apply", "snow_clipboard_buffer_apply",
             "sync_clipboard", "snow_sync_clipboard" -> {
                 val canonicalAction = action.removePrefix("snow_")
@@ -747,6 +753,10 @@ class AndroidCapabilityDispatcher(
 
         if (repo != null && repo.isSelfOriginClipboardEvent(originDeviceId)) {
             SafeLog.i(TAG, "Suppressed self-origin clipboard_push echo (event=$eventId).")
+            return Pair(mapOf("status" to "success", "ignored_echo" to true), null)
+        }
+        if (repo != null && eventId.isNotBlank() && repo.hasSeenClipboardEventId(eventId)) {
+            SafeLog.i(TAG, "Suppressed already-seen clipboard_push event=$eventId.")
             return Pair(mapOf("status" to "success", "ignored_echo" to true), null)
         }
 
@@ -916,18 +926,26 @@ class AndroidCapabilityDispatcher(
             }
         }
 
-        val text = data?.get("text") as? String
+        val text = (data?.get("text") as? String) ?: (data?.get("content") as? String)
         if (!ClipboardHandler.isTextWithinLimit(text)) {
             return Pair(
                 null,
                 SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "Clipboard text missing or exceeds 64 KiB limit.")
             )
         }
+        try {
+            repo?.recordIncomingClipboardText(text)
+        } catch (_: Exception) {}
         val effectiveClipboard = clipboardHandlerOverride ?: clipboardHandler
         val res = effectiveClipboard.pushClipboard(text)
         return if (res["status"] == "success" || res["success"] == true) {
             try {
-                repo?.recordIncomingClipboardText(text)
+                if (repo != null && (data?.get("relay_mode") == true || serverHost.equals("relay", ignoreCase = true))) {
+                    val relayCaller = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                        ?: originDeviceId?.takeIf { it.isNotBlank() }
+                        ?: serverHost
+                    repo.onInboundPeerClipboardEvent(relayCaller, "clipboard_push", data ?: emptyMap())
+                }
                 if (seq > 0L && eventId.isNotBlank()) {
                     repo?.sendClipboardAck(seq, eventId)
                 }

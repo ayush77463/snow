@@ -15,6 +15,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import socket
 import ssl
@@ -45,6 +46,89 @@ SUPPORTED_OAUTH_SCOPES: tuple[str, ...] = (
     "snow:execute",
     "snow:mesh",
 )
+BENIGN_OIDC_SCOPES: frozenset[str] = frozenset({"openid", "profile", "email"})
+SUPPORTED_TOKEN_AUTH_METHODS: tuple[str, ...] = (
+    "none",
+    "client_secret_post",
+    "client_secret_basic",
+)
+BLOCKED_REDIRECT_URI_SCHEMES: frozenset[str] = frozenset({
+    "javascript",
+    "data",
+    "file",
+    "intent",
+    "content",
+    "vbscript",
+    "blob",
+    "about",
+})
+_RFC3986_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
+
+
+def normalize_oauth_scope(raw_scope: Optional[str]) -> tuple[bool, str]:
+    """Validate requested OAuth scopes and strip benign OIDC scopes safely."""
+    if raw_scope is None:
+        return True, "snow:mcp"
+    if not isinstance(raw_scope, str):
+        return False, ""
+    tokens = [tok.strip() for tok in raw_scope.split() if tok.strip()]
+    if not tokens:
+        return True, "snow:mcp"
+    allowed = set(SUPPORTED_OAUTH_SCOPES) | BENIGN_OIDC_SCOPES
+    for tok in tokens:
+        if tok not in allowed:
+            return False, raw_scope
+    effective: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok in BENIGN_OIDC_SCOPES or tok in seen:
+            continue
+        seen.add(tok)
+        effective.append(tok)
+    if not effective:
+        return True, "snow:mcp"
+    return True, " ".join(effective)
+
+
+def validate_redirect_uri(uri: Any) -> tuple[bool, str]:
+    """Validate OAuth 2.1 / RFC 8252 redirect URI (allowing safe custom native schemes)."""
+    if not isinstance(uri, str) or not uri or len(uri) > 2048:
+        return False, "redirect_uri must be a non-empty string."
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in uri):
+        return False, "redirect_uri must not contain whitespace or control characters."
+    if "*" in uri:
+        return False, "Wildcard redirect_uri is forbidden."
+    if "#" in uri:
+        return False, "redirect_uri must not contain a fragment."
+
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.fragment:
+        return False, "redirect_uri must not contain a fragment."
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False, "redirect_uri must not contain userinfo credentials."
+
+    scheme = (parsed.scheme or "").lower()
+    if not scheme or not _RFC3986_SCHEME_RE.match(scheme):
+        return False, "redirect_uri missing valid scheme."
+    if scheme in BLOCKED_REDIRECT_URI_SCHEMES:
+        return False, f"Blocked dangerous redirect_uri scheme '{scheme}:'."
+
+    if scheme == "http":
+        host = (parsed.hostname or "").lower()
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            return False, "Non-loopback http:// redirect_uri is forbidden."
+    elif scheme == "https":
+        if not parsed.hostname:
+            return False, "HTTPS redirect_uri must include a hostname."
+    elif scheme == "urn":
+        if uri != "urn:ietf:wg:oauth:2.0:oob":
+            return False, "Unsupported urn: redirect_uri."
+    else:
+        # RFC 8252 native custom URI scheme (e.g. claude://..., com.anthropic.claude://...)
+        if not (parsed.netloc or parsed.path):
+            return False, "Custom-scheme redirect_uri must include an authority or path."
+
+    return True, ""
 
 # Cloud metadata and link-local service IPs strictly forbidden for CIMD resolution
 RESTRICTED_METADATA_IPS: set[str] = {
@@ -310,10 +394,11 @@ class OAuthServer:
                 }
 
             for uri in redirect_uris:
-                if not isinstance(uri, str) or not uri.strip():
+                ok_uri, uri_err = validate_redirect_uri(uri)
+                if not ok_uri:
                     return False, {
                         "error": "invalid_client",
-                        "error_description": "CIMD document contains empty or invalid redirect_uri",
+                        "error_description": f"CIMD document contains invalid redirect_uri: {uri_err}",
                     }
 
             return True, doc
@@ -332,13 +417,32 @@ class OAuthServer:
         scope: str = "snow:mcp",
         is_confidential: bool = False,
         owner_snow_id: Optional[str] = None,
+        token_endpoint_auth_method: Optional[str] = None,
     ) -> dict[str, Any]:
         """Perform Dynamic Client Registration (RFC 7591) with SQLite persistence."""
+        auth_method = (
+            str(token_endpoint_auth_method).strip()
+            if token_endpoint_auth_method is not None
+            else ("client_secret_post" if is_confidential else "none")
+        )
+        if auth_method not in SUPPORTED_TOKEN_AUTH_METHODS:
+            raise ValueError(f"Unsupported token_endpoint_auth_method: '{auth_method}'")
+        eff_confidential = bool(is_confidential or auth_method in ("client_secret_post", "client_secret_basic"))
+
+        uris = redirect_uris or ["http://localhost", "http://127.0.0.1", "urn:ietf:wg:oauth:2.0:oob"]
+        for u in uris:
+            ok_u, u_err = validate_redirect_uri(u)
+            if not ok_u:
+                raise ValueError(f"Invalid redirect_uri '{u}': {u_err}")
+
+        ok_scope, norm_scope = normalize_oauth_scope(scope)
+        if not ok_scope:
+            raise ValueError(f"Invalid scope '{scope}'")
+
         client_id = f"snow_client_{secrets.token_hex(12)}"
-        client_secret = secrets.token_urlsafe(32) if is_confidential else None
+        client_secret = secrets.token_urlsafe(32) if eff_confidential else None
         client_secret_hash = hash_token(client_secret) if client_secret else None
         now = time.time()
-        uris = redirect_uris or ["http://localhost", "http://127.0.0.1", "urn:ietf:wg:oauth:2.0:oob"]
         resolved_owner = (owner_snow_id or "").strip().upper() or None
         if not resolved_owner:
             try:
@@ -351,9 +455,9 @@ class OAuthServer:
             client_id=client_id,
             client_name=client_name or "AI Assistant Client",
             redirect_uris=uris,
-            scope=scope,
+            scope=norm_scope,
             client_secret_hash=client_secret_hash,
-            is_confidential=is_confidential,
+            is_confidential=eff_confidential,
             created_at=now,
             owner_snow_id=resolved_owner,
         )
@@ -363,8 +467,8 @@ class OAuthServer:
             "client_id": client_id,
             "client_name": client_name or "AI Assistant Client",
             "redirect_uris": uris,
-            "scope": scope,
-            "token_endpoint_auth_method": "client_secret_post" if is_confidential else "none",
+            "scope": norm_scope,
+            "token_endpoint_auth_method": auth_method,
         }
         if client_secret:
             res["client_secret"] = client_secret
@@ -433,11 +537,24 @@ class OAuthServer:
         if not client:
             return False, {"error": "unauthorized_client", "error_description": "Unknown client_id"}
 
-        # Strict exact redirect URI matching against registered metadata
+        # Strict exact redirect URI matching against registered metadata & safety validation
+        ok_uri, uri_err = validate_redirect_uri(redirect_uri)
+        if not ok_uri:
+            return False, {
+                "error": "invalid_request",
+                "error_description": uri_err,
+            }
         if redirect_uri not in client.redirect_uris:
             return False, {
                 "error": "invalid_request",
                 "error_description": f"Redirect URI '{redirect_uri}' is not registered for client '{client_id}'",
+            }
+
+        ok_scope, norm_scope = normalize_oauth_scope(scope)
+        if not ok_scope:
+            return False, {
+                "error": "invalid_scope",
+                "error_description": f"Requested unauthorized or unsupported scope '{scope}'",
             }
 
         if code_challenge_method != "S256":
@@ -463,7 +580,7 @@ class OAuthServer:
             redirect_uri=redirect_uri,
             code_challenge=code_challenge,
             code_challenge_method=code_challenge_method,
-            scope=scope,
+            scope=norm_scope,
             expires_at=expires_at,
             created_at=now,
         )

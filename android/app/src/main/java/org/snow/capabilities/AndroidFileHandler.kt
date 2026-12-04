@@ -124,23 +124,109 @@ class AndroidFileHandler @JvmOverloads constructor(
             val rootPath = root.canonicalPath
             return candPath == rootPath || candPath.startsWith(rootPath + File.separator)
         }
+
+        fun resolveAppTransfersDirectory(context: Context): File {
+            val extDir = try { context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) } catch (_: Exception) { null }
+            val dir = if (extDir != null) {
+                File(extDir, "SNOW")
+            } else {
+                File(context.filesDir, "transfers")
+            }
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+            return dir
+        }
+
+        fun commitDownloadedFileToDestination(
+            context: Context,
+            stagedFile: File,
+            safeFileName: String,
+            expectedBytes: Long,
+            safManager: SafFolderManager? = null,
+            hasConfiguredSaf: Boolean = false,
+            fallbackDir: File? = null
+        ): Result<Pair<String, String>> {
+            if (!stagedFile.exists()) {
+                return Result.failure(IllegalStateException("Staged transfer file missing before destination commit."))
+            }
+
+            // 1. User-configured SAF directory takes strict precedence when configured
+            if (hasConfiguredSaf && safManager != null) {
+                val safRes = safManager.commitVerifiedDownload(stagedFile, safeFileName)
+                return safRes.map { saved -> saved to "saf_tree" }
+            }
+
+            // 2. Supported public Downloads/SNOW destination via MediaStore (Android 10+ / scoped storage safe)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = try { context.contentResolver } catch (_: Exception) { null }
+                if (resolver != null) {
+                    try {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, safeFileName)
+                            put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SNOW")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        if (itemUri != null) {
+                            var copied = 0L
+                            resolver.openOutputStream(itemUri)?.use { out ->
+                                stagedFile.inputStream().use { input ->
+                                    copied = input.copyTo(out)
+                                }
+                                out.flush()
+                            } ?: throw IllegalStateException("ContentResolver output stream unavailable")
+                            if (copied != expectedBytes) {
+                                resolver.delete(itemUri, null, null)
+                                throw IllegalStateException("Incomplete MediaStore write ($copied/$expectedBytes bytes)")
+                            }
+                            val publishValues = ContentValues().apply {
+                                put(MediaStore.Downloads.IS_PENDING, 0)
+                            }
+                            resolver.update(itemUri, publishValues, null, null)
+                            stagedFile.delete()
+                            return Result.success("Downloads/SNOW/$safeFileName" to "public_downloads")
+                        }
+                    } catch (e: Exception) {
+                        SafeLog.w(TAG, "MediaStore Downloads save fell back: ${e.message}")
+                    }
+                }
+            }
+
+            // 3. Direct public Downloads/SNOW file commit (or SAF fallback if available)
+            if (safManager != null) {
+                val directRes = safManager.commitVerifiedDownload(stagedFile, safeFileName)
+                if (directRes.isSuccess) {
+                    return directRes.map { saved -> saved to "public_downloads" }
+                }
+            }
+
+            // 4. Last-resort verified app-scoped fallback (primarily for constrained test hosts)
+            val resolvedFallbackDir = (fallbackDir ?: resolveAppTransfersDirectory(context)).apply { mkdirs() }
+            val targetFile = File(resolvedFallbackDir, safeFileName)
+            return try {
+                stagedFile.inputStream().use { input ->
+                    targetFile.outputStream().use { out ->
+                        input.copyTo(out)
+                        out.flush()
+                    }
+                }
+                if (!targetFile.exists() || targetFile.length() != expectedBytes) {
+                    return Result.failure(IllegalStateException("Destination file write verification failed."))
+                }
+                stagedFile.delete()
+                Result.success(targetFile.absolutePath to "app_transfers")
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
     }
 
     /**
      * Resolves the primary app-scoped directory for transferred files.
      */
-    fun getTransfersDirectory(): File {
-        val extDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        val dir = if (extDir != null) {
-            File(extDir, "SNOW")
-        } else {
-            File(context.filesDir, "transfers")
-        }
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
-        return dir
-    }
+    fun getTransfersDirectory(): File = resolveAppTransfersDirectory(context)
 
     fun cancelTransfer(transferId: String): Boolean {
         val cleanId = transferId.trim()
@@ -489,81 +575,15 @@ class AndroidFileHandler @JvmOverloads constructor(
         expectedBytes: Long,
         safManager: SafFolderManager?,
         hasConfiguredSaf: Boolean,
-    ): Result<Pair<String, String>> {
-        if (!stagedFile.exists()) {
-            return Result.failure(IllegalStateException("Staged transfer file missing before destination commit."))
-        }
-
-        // 1. User-configured SAF directory takes strict precedence when configured
-        if (hasConfiguredSaf && safManager != null) {
-            val safRes = safManager.commitVerifiedDownload(stagedFile, safeFileName)
-            return safRes.map { saved -> saved to "saf_tree" }
-        }
-
-        // 2. Supported public Downloads/SNOW destination via MediaStore (Android 10+ / scoped storage safe)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = try { context.contentResolver } catch (_: Exception) { null }
-            if (resolver != null) {
-                try {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, safeFileName)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SNOW")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (itemUri != null) {
-                        var copied = 0L
-                        resolver.openOutputStream(itemUri)?.use { out ->
-                            stagedFile.inputStream().use { input ->
-                                copied = input.copyTo(out)
-                            }
-                            out.flush()
-                        } ?: throw IllegalStateException("ContentResolver output stream unavailable")
-                        if (copied != expectedBytes) {
-                            resolver.delete(itemUri, null, null)
-                            throw IllegalStateException("Incomplete MediaStore write ($copied/$expectedBytes bytes)")
-                        }
-                        val publishValues = ContentValues().apply {
-                            put(MediaStore.Downloads.IS_PENDING, 0)
-                        }
-                        resolver.update(itemUri, publishValues, null, null)
-                        stagedFile.delete()
-                        return Result.success("Downloads/SNOW/$safeFileName" to "public_downloads")
-                    }
-                } catch (e: Exception) {
-                    SafeLog.w(TAG, "MediaStore Downloads save fell back: ${e.message}")
-                }
-            }
-        }
-
-        // 3. Direct public Downloads/SNOW file commit (or SAF fallback if available)
-        if (safManager != null) {
-            val directRes = safManager.commitVerifiedDownload(stagedFile, safeFileName)
-            if (directRes.isSuccess) {
-                return directRes.map { saved -> saved to "public_downloads" }
-            }
-        }
-
-        // 4. Last-resort verified app-scoped fallback (primarily for constrained test hosts)
-        val fallbackDir = getTransfersDirectory()
-        val targetFile = File(fallbackDir, safeFileName)
-        return try {
-            stagedFile.inputStream().use { input ->
-                targetFile.outputStream().use { out ->
-                    input.copyTo(out)
-                    out.flush()
-                }
-            }
-            if (!targetFile.exists() || targetFile.length() != expectedBytes) {
-                return Result.failure(IllegalStateException("Destination file write verification failed."))
-            }
-            stagedFile.delete()
-            Result.success(targetFile.absolutePath to "app_transfers")
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
+    ): Result<Pair<String, String>> = commitDownloadedFileToDestination(
+        context = context,
+        stagedFile = stagedFile,
+        safeFileName = safeFileName,
+        expectedBytes = expectedBytes,
+        safManager = safManager,
+        hasConfiguredSaf = hasConfiguredSaf,
+        fallbackDir = getTransfersDirectory()
+    )
 
     /**
      * Handle Android -> desktop file request.

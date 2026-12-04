@@ -124,6 +124,8 @@ fun DevicesScreen(
     onUpdateNetworkPolicy: (networkId: String, policy: String) -> Unit = { _, _ -> },
     onProposeNetworkMember: (networkId: String, deviceId: String) -> Unit = { _, _ -> },
     isRelayConfigured: Boolean = true,
+    connectedPeerSessions: Map<String, org.snow.ui.ConnectedPeerSession> = emptyMap(),
+    activeDeviceId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSnowColors.current
@@ -303,8 +305,14 @@ fun DevicesScreen(
         } else {
             items(filteredDevices, key = { it.deviceId.ifBlank { it.snowId ?: it.host } }) { dev ->
                 val snap = transportSnapshots[dev.deviceId]
+                val liveSess = connectedPeerSessions.values.firstOrNull {
+                    it.deviceId.equals(dev.deviceId, ignoreCase = true) ||
+                        (!dev.snowId.isNullOrBlank() && it.snowId.equals(dev.snowId, ignoreCase = true))
+                }
                 val isActive = isConnected && (
                     (snap?.activeRoute != null) ||
+                    (liveSess != null) ||
+                    (!activeDeviceId.isNullOrBlank() && dev.deviceId.equals(activeDeviceId, ignoreCase = true)) ||
                     (!activeHost.isNullOrBlank() && dev.host == activeHost) ||
                     (activeHost == "127.0.0.1" && dev.host == "127.0.0.1")
                 )
@@ -313,6 +321,7 @@ fun DevicesScreen(
                     isActive = isActive,
                     isBusy = isConnectionBusy,
                     transportSnapshot = snap,
+                    liveSession = liveSess,
                     isRelayConfigured = isRelayConfigured,
                     onConnect = { onConnectDevice(dev) },
                     onDisconnect = onDisconnectDevice,
@@ -366,6 +375,7 @@ private fun DeviceListItem(
     isActive: Boolean,
     isBusy: Boolean = false,
     transportSnapshot: org.snow.network.DeviceTransportSnapshot? = null,
+    liveSession: org.snow.ui.ConnectedPeerSession? = null,
     isRelayConfigured: Boolean = true,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -375,22 +385,30 @@ private fun DeviceListItem(
 ) {
     val colors = LocalSnowColors.current
     val isPhone = device.isPhone
-    val transportLabel = transportSnapshot?.activeBadge ?: when {
-        device.connectionMode in setOf("remote", "remote_relay", "remote_only") -> "Remote • Uses Data"
-        isPhone -> "Direct Peer"
-        else -> when (
+    val transportLabel = transportSnapshot?.activeBadge
+        ?: liveSession?.let {
             org.snow.network.TransportClassifier.classifyRoute(
-                transport = transportSnapshot?.activeRoute?.wireName,
-                host = device.host,
+                transport = it.transportKind,
+                host = it.host,
                 mode = device.connectionMode
-            )
-        ) {
-            org.snow.network.TransportRoute.USB -> "USB • Zero Data"
-            org.snow.network.TransportRoute.HOTSPOT -> "Hotspot • Zero Data"
-            org.snow.network.TransportRoute.WIFI_LAN -> "Wi-Fi • Zero Data"
-            org.snow.network.TransportRoute.REMOTE_RELAY -> "Remote • Uses Data"
+            ).badge
         }
-    }
+        ?: when {
+            device.connectionMode in setOf("remote", "remote_relay", "remote_only") -> "Remote • Uses Data"
+            isPhone -> "Direct Peer"
+            else -> when (
+                org.snow.network.TransportClassifier.classifyRoute(
+                    transport = transportSnapshot?.activeRoute?.wireName,
+                    host = device.host,
+                    mode = device.connectionMode
+                )
+            ) {
+                org.snow.network.TransportRoute.USB -> "USB • Zero Data"
+                org.snow.network.TransportRoute.HOTSPOT -> "Hotspot • Zero Data"
+                org.snow.network.TransportRoute.WIFI_LAN -> "Wi-Fi • Zero Data"
+                org.snow.network.TransportRoute.REMOTE_RELAY -> "Remote • Uses Data"
+            }
+        }
 
     SnowCard(
         modifier = Modifier.fillMaxWidth(),
@@ -503,13 +521,14 @@ private fun DeviceListItem(
                     "local_only" -> "auto"
                     else -> "auto"
                 }
+                val effectiveHost = liveSession?.host?.ifBlank { device.host } ?: device.host
                 val routeMap = transportSnapshot?.routes?.associateBy { it.route } ?: emptyMap()
                 val routeChoices = listOf(
                     Triple("auto", "Auto", true),
-                    Triple("usb", "USB", routeMap[org.snow.network.TransportRoute.USB]?.verified == true || (isActive && device.host == "127.0.0.1")),
-                    Triple("wifi", "Wi-Fi", routeMap[org.snow.network.TransportRoute.WIFI_LAN]?.verified == true || (isActive && !org.snow.network.TransportClassifier.isHotspotHostOrHint(device.host) && device.host != "127.0.0.1" && !device.host.contains("relay"))),
-                    Triple("hotspot", "Hotspot", routeMap[org.snow.network.TransportRoute.HOTSPOT]?.verified == true || (isActive && org.snow.network.TransportClassifier.isHotspotHostOrHint(device.host))),
-                    Triple("remote", "Remote", isRelayConfigured || routeMap[org.snow.network.TransportRoute.REMOTE_RELAY]?.verified == true || canonicalSelectedWire == "remote")
+                    Triple("usb", "USB", routeMap[org.snow.network.TransportRoute.USB]?.verified == true || (isActive && effectiveHost == "127.0.0.1")),
+                    Triple("wifi", "Wi-Fi", routeMap[org.snow.network.TransportRoute.WIFI_LAN]?.verified == true || (isActive && !org.snow.network.TransportClassifier.isHotspotHostOrHint(effectiveHost) && effectiveHost != "127.0.0.1" && !effectiveHost.contains("relay") && liveSession?.transportKind != "relay")),
+                    Triple("hotspot", "Hotspot", routeMap[org.snow.network.TransportRoute.HOTSPOT]?.verified == true || (isActive && org.snow.network.TransportClassifier.isHotspotHostOrHint(effectiveHost))),
+                    Triple("remote", "Remote", isRelayConfigured || routeMap[org.snow.network.TransportRoute.REMOTE_RELAY]?.verified == true || liveSession?.transportKind == "relay" || canonicalSelectedWire == "remote")
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(

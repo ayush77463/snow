@@ -253,11 +253,20 @@ class AndroidPeerHostManager(
     private var activeRendezvousRegisterJob: Job? = null
     private val hubHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .build()
     }
+    @Volatile
+    internal var hubHttpClientForTest: OkHttpClient? = null
+    @Volatile
+    private var activeDispatcher: AndroidCapabilityDispatcher? = null
+    @Volatile
+    private var activePerDeviceProfileProvider: ((String) -> String)? = null
+
+    @Volatile
+    var capabilityDispatcherProvider: (() -> AndroidCapabilityDispatcher?)? = null
 
     @Volatile
     var secondaryTokenStorage: TokenStorage? = null
@@ -479,6 +488,32 @@ class AndroidPeerHostManager(
                 }
                 onTransportModeSync?.invoke(cleanSource, reqTargetId, normMode, payload)
                 mapOf("status" to "success", "action" to "transport_mode_sync", "data" to mapOf("mode" to normMode)) to null
+            }
+            "desktop_file_stage_download", "file_stage_download" -> {
+                val disp = activeDispatcher ?: capabilityDispatcherProvider?.invoke()
+                    ?: return null to SnowError(ErrorCode.INTERNAL_ERROR, "Capability dispatcher unavailable for file staging.")
+                val peerProfile = cleanSource.takeIf { it.isNotBlank() }?.let { activePerDeviceProfileProvider?.invoke(it) }
+                    ?: disp.activePermissionProfile
+                val profileAllowed = try {
+                    val temp = AndroidCapabilityDispatcher(
+                        context = disp.contextProviderForProfileCheck(),
+                        transferClientProvider = { null }
+                    )
+                    temp.activePermissionProfile = peerProfile
+                    temp.isActionAllowedByProfile("file_list")
+                } catch (_: Exception) {
+                    false
+                }
+                if (!profileAllowed) {
+                    return null to SnowError(ErrorCode.UNAUTHORIZED, "PERMISSION_DENIED: File staging blocked by profile '$peerProfile'.")
+                }
+                resolveAndStageDownloadForPeer(
+                    ms = mediaServer,
+                    dispatcher = disp,
+                    peerDeviceId = cleanSource.ifBlank { configuredLocalDeviceId.ifBlank { "relay-peer" } },
+                    data = payload,
+                    defaultPrincipal = "AI_MCP"
+                )
             }
             else -> null
         }
@@ -743,7 +778,7 @@ class AndroidPeerHostManager(
     fun registerRendezvousSlotSync(
         pin: String = "",
         handshakeToken: String? = null,
-        timeoutMs: Long = 5_000L
+        timeoutMs: Long = 12_000L
     ): String? {
         val now = clockMillis()
         val effectivePin = pin.trim().takeIf { it.length == 6 && it.all(Char::isDigit) }
@@ -809,8 +844,36 @@ class AndroidPeerHostManager(
                 latch.countDown()
             }
         }
-        latch.await(timeoutMs.coerceIn(500L, 15_000L), TimeUnit.MILLISECONDS)
+        latch.await(timeoutMs.coerceIn(500L, 20_000L), TimeUnit.MILLISECONDS)
         return resolvedRdvId ?: lastRendezvousId
+    }
+
+    private fun executeHubCallWithTransientRetry(
+        client: OkHttpClient,
+        request: Request
+    ): okhttp3.Response {
+        var lastException: Exception? = null
+        for (attempt in 0..1) {
+            try {
+                val resp = client.newCall(request).execute()
+                if ((resp.code == 502 || resp.code == 503) && attempt == 0) {
+                    SafeLog.w(TAG, "Rendezvous Hub returned HTTP ${resp.code}; retrying once...")
+                    try { resp.close() } catch (_: Exception) {}
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+                    continue
+                }
+                return resp
+            } catch (e: java.io.IOException) {
+                lastException = e
+                if (attempt == 0) {
+                    SafeLog.w(TAG, "Rendezvous Hub transient I/O error (${e.message}); retrying once...")
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastException ?: java.io.IOException("Hub request failed")
     }
 
     private fun openRendezvousSlotOnHub(
@@ -825,6 +888,7 @@ class AndroidPeerHostManager(
         ttlSeconds: Long
     ): String? {
         try {
+            val httpClient = hubHttpClientForTest ?: hubHttpClient
             val mediaType = "application/json; charset=utf-8".toMediaType()
             val challengeReqJson = JSONObject().apply {
                 put("snow_id", devKey.snowId)
@@ -837,7 +901,7 @@ class AndroidPeerHostManager(
                 .post(challengeReqJson.toString().toRequestBody(mediaType))
                 .build()
 
-            val chObj = hubHttpClient.newCall(challengeReq).execute().use { resp ->
+            val chObj = executeHubCallWithTransientRetry(httpClient, challengeReq).use { resp ->
                 if (!resp.isSuccessful) {
                     SafeLog.w(TAG, "Rendezvous hub challenge failed: HTTP ${resp.code}")
                     return null
@@ -874,7 +938,7 @@ class AndroidPeerHostManager(
                 .post(sessionReqJson.toString().toRequestBody(mediaType))
                 .build()
 
-            val hubToken = hubHttpClient.newCall(sessionReq).execute().use { resp ->
+            val hubToken = executeHubCallWithTransientRetry(httpClient, sessionReq).use { resp ->
                 if (!resp.isSuccessful) {
                     SafeLog.w(TAG, "Rendezvous hub session exchange failed: HTTP ${resp.code}")
                     return null
@@ -898,7 +962,7 @@ class AndroidPeerHostManager(
                 .addHeader("Authorization", "Bearer $hubToken")
                 .post(openJson.toString().toRequestBody(mediaType))
                 .build()
-            return hubHttpClient.newCall(openReq).execute().use { resp ->
+            return executeHubCallWithTransientRetry(httpClient, openReq).use { resp ->
                 if (resp.isSuccessful) {
                     val rdvId = JSONObject(resp.body?.string().orEmpty()).optString("rendezvous_id").trim()
                         .takeIf { it.isNotEmpty() }
@@ -1346,6 +1410,8 @@ class AndroidPeerHostManager(
         }
 
         disableHostMode()
+        activeDispatcher = dispatcher
+        activePerDeviceProfileProvider = perDeviceProfileProvider
         configuredSnowId = snowId?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         configuredNetworkId = networkId?.trim()?.uppercase()?.takeIf { isValidCanonicalNetworkId(it) }
         configuredLocalDeviceId = localDeviceId.trim()
@@ -1470,7 +1536,8 @@ class AndroidPeerHostManager(
                     storageRootDir = transferStorageDir,
                     perDeviceProfileProvider = perDeviceProfileProvider,
                     freeSpaceProvider = freeSpaceProvider,
-                    secondaryTokenStorage = secondaryTokenStorage
+                    secondaryTokenStorage = secondaryTokenStorage,
+                    context = appContext
                 )
                 if (ms.start()) {
                     mediaServer = ms
@@ -1561,6 +1628,40 @@ class AndroidPeerHostManager(
         dispatcher: AndroidCapabilityDispatcher,
         peerDeviceId: String,
         data: Map<String, Any?>
+    ): Pair<Map<String, Any?>?, SnowError?> = resolveAndStageDownloadForPeer(
+        ms = ms,
+        dispatcher = dispatcher,
+        peerDeviceId = peerDeviceId,
+        data = data,
+        defaultPrincipal = "OWNER_MANUAL"
+    )
+
+    private fun resolveSafNodeFile(
+        fh: org.snow.capabilities.AndroidFileHandler,
+        subpath: String?,
+        fileName: String
+    ): org.snow.capabilities.AndroidFileHandler.SafNode? {
+        var cur = fh.safNodeProviderOverride?.invoke() ?: return null
+        if (!cur.exists || !cur.isDirectory) return null
+        val cleanSub = subpath?.trim()?.trim('/')
+        if (!cleanSub.isNullOrEmpty()) {
+            for (seg in cleanSub.split('/')) {
+                if (seg.isBlank() || seg == ".") continue
+                if (seg == "..") return null
+                cur = cur.findChild(seg) ?: return null
+                if (!cur.isDirectory) return null
+            }
+        }
+        val target = cur.findChild(fileName) ?: return null
+        return if (target.exists && target.isFile) target else null
+    }
+
+    private fun resolveAndStageDownloadForPeer(
+        ms: AndroidPeerMediaServer?,
+        dispatcher: AndroidCapabilityDispatcher,
+        peerDeviceId: String,
+        data: Map<String, Any?>,
+        defaultPrincipal: String
     ): Pair<Map<String, Any?>?, SnowError?> {
         val rawPath = (data["path"] as? String)?.trim()?.replace('\\', '/')?.trim('/')
             ?: (data["file_name"] as? String)?.trim()?.replace('\\', '/')?.trim('/')
@@ -1574,57 +1675,133 @@ class AndroidPeerHostManager(
         if (fileName.isBlank() || fileName == "." || fileName == "..") {
             return null to SnowError(ErrorCode.INVALID_PAYLOAD, "Invalid file name.")
         }
-        val principal = (data["principal"] as? String)?.trim() ?: "OWNER_MANUAL"
+        val principal = (data["principal"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: defaultPrincipal
         val scope = (data["scope"] as? String)?.trim()
+        val relayMode = (data["relay_mode"] as? Boolean) == true || ms == null
         val fh = dispatcher.fileHandler
 
-        var localFile: File? = if (fh.isAllFilesAccessGranted() && principal == "OWNER_MANUAL" && scope != "saf") {
+        val localFile: File? = if (fh.isAllFilesAccessGranted() && principal == "OWNER_MANUAL" && scope != "saf") {
             fh.resolveSharedStorageFile(subpath, fileName)?.takeIf { it.exists() && it.isFile && it.canRead() }
         } else {
             null
         }
 
-        if (localFile == null) {
-            val safDoc = fh.resolveSafDocument(subpath, fileName)
-            if (safDoc == null || !safDoc.exists() || !safDoc.isFile) {
-                return null to SnowError(ErrorCode.FILE_NOT_FOUND, "File '$rawPath' not found on peer device.")
+        if (localFile != null) {
+            val sha256 = try {
+                FileTransferClient.computeSha256(localFile)
+            } catch (e: Exception) {
+                return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed computing digest: ${e.message}")
             }
+            val fileSize = localFile.length()
+            val transferId = if (!relayMode && ms != null) {
+                try {
+                    ms.registerDownloadTransfer(
+                        deviceId = peerDeviceId,
+                        file = localFile,
+                        sha256 = sha256,
+                        fileSize = fileSize
+                    ).transferId
+                } catch (e: Exception) {
+                    return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed registering transfer: ${e.message}")
+                }
+            } else {
+                "stage_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            }
+            return mapOf(
+                "status" to "success",
+                "data" to buildMap<String, Any?> {
+                    put("transfer_id", transferId)
+                    put("file_name", File(fileName).name)
+                    put("file_size", fileSize)
+                    put("sha256", sha256)
+                    put("relay_staged", false)
+                    if (ms != null) put("transfer_port", ms.boundPort)
+                }
+            ) to null
+        }
+
+        val safDoc = fh.resolveSafDocument(subpath, fileName)
+        val safNode = if (safDoc == null) resolveSafNodeFile(fh, subpath, fileName) else null
+        if ((safDoc == null || !safDoc.exists() || !safDoc.isFile) && safNode == null) {
+            return null to SnowError(ErrorCode.FILE_NOT_FOUND, "File '$rawPath' not found on peer device.")
+        }
+
+        val openSafStream: () -> java.io.InputStream? = {
+            if (safDoc != null) {
+                dispatcher.contextProviderForProfileCheck().contentResolver.openInputStream(safDoc.uri)
+            } else {
+                safNode?.openInputStream()
+            }
+        }
+        val declaredSafLength = safDoc?.length() ?: safNode?.length ?: 0L
+
+        if (!relayMode && ms != null) {
             val staged = File(ms.partsRoot, "staged_${UUID.randomUUID().toString().take(8)}_${File(fileName).name}")
             try {
-                dispatcher.contextProviderForProfileCheck().contentResolver.openInputStream(safDoc.uri)?.use { input ->
+                openSafStream()?.use { input ->
                     staged.outputStream().use { out -> input.copyTo(out) }
                 } ?: return null to SnowError(ErrorCode.INTERNAL_ERROR, "Unable to read SAF file stream.")
             } catch (e: Exception) {
                 staged.delete()
                 return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed staging SAF file: ${e.message}")
             }
-            localFile = staged
+            val sha256 = try {
+                FileTransferClient.computeSha256(staged)
+            } catch (e: Exception) {
+                staged.delete()
+                return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed computing digest: ${e.message}")
+            }
+            val record = try {
+                ms.registerDownloadTransfer(
+                    deviceId = peerDeviceId,
+                    file = staged,
+                    sha256 = sha256,
+                    fileSize = staged.length()
+                )
+            } catch (e: Exception) {
+                staged.delete()
+                return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed registering transfer: ${e.message}")
+            }
+            return mapOf(
+                "status" to "success",
+                "data" to mapOf(
+                    "transfer_id" to record.transferId,
+                    "file_name" to File(fileName).name,
+                    "file_size" to record.fileSize,
+                    "sha256" to record.sha256,
+                    "transfer_port" to ms.boundPort,
+                    "relay_staged" to false
+                )
+            ) to null
         }
 
-        val sha256 = try {
-            FileTransferClient.computeSha256(localFile)
+        val (sha256, computedBytes) = try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            val buf = ByteArray(64 * 1024)
+            openSafStream()?.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                    total += n
+                }
+            } ?: return null to SnowError(ErrorCode.INTERNAL_ERROR, "Unable to read SAF file stream.")
+            digest.digest().joinToString("") { "%02x".format(it) } to total
         } catch (e: Exception) {
-            return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed computing digest: ${e.message}")
+            return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed computing SAF digest: ${e.message}")
         }
-        val record = try {
-            ms.registerDownloadTransfer(
-                deviceId = peerDeviceId,
-                file = localFile,
-                sha256 = sha256,
-                fileSize = localFile.length()
-            )
-        } catch (e: Exception) {
-            return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed registering transfer: ${e.message}")
-        }
+        val transferId = "stage_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         return mapOf(
             "status" to "success",
-            "data" to mapOf(
-                "transfer_id" to record.transferId,
-                "file_name" to File(fileName).name,
-                "file_size" to record.fileSize,
-                "sha256" to record.sha256,
-                "transfer_port" to ms.boundPort
-            )
+            "data" to buildMap<String, Any?> {
+                put("transfer_id", transferId)
+                put("file_name", File(fileName).name)
+                put("file_size", if (declaredSafLength > 0L) declaredSafLength else computedBytes)
+                put("sha256", sha256)
+                put("relay_staged", false)
+                if (ms != null) put("transfer_port", ms.boundPort)
+            }
         ) to null
     }
 

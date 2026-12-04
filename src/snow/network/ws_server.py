@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -160,6 +161,7 @@ class SnowWebSocketServer:
         self._last_processed_canonical_hash: str = ""
         self._last_processed_clipboard_at: float = 0.0
         self._last_snow_write_hydrated: bool = False
+        self._clipboard_event_dedup: OrderedDict[str, float] = OrderedDict()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         # Phase 21: Live in-memory notification cache (strictly never persisted to disk)
         self.live_notifications: dict[str, list[dict[str, Any]]] = {}
@@ -767,7 +769,8 @@ class SnowWebSocketServer:
                 )
 
                 # 4. Peer capability authorization check before dispatch
-                capability = ACTION_TO_CAPABILITY.get(action)
+                cap_action = "desktop_clipboard_set" if action == "clipboard_push" else action
+                capability = ACTION_TO_CAPABILITY.get(cap_action)
                 if capability is not None:
                     if not self.capability_policy.is_authorized(session.device_id, capability, ctx=ctx):
                         logger.warning(
@@ -838,7 +841,7 @@ class SnowWebSocketServer:
                 await self._handle_desktop_app_launch(client, message, data, session, ctx)
             elif action == "desktop_clipboard_get":
                 await self._handle_desktop_clipboard_get(client, message, data, session, ctx)
-            elif action == "desktop_clipboard_set":
+            elif action in ("desktop_clipboard_set", "clipboard_push"):
                 await self._handle_desktop_clipboard_set(client, message, data, session, ctx)
             elif action == "desktop_clipboard_sync_toggle":
                 await self._handle_desktop_clipboard_sync_toggle(client, message, data, session, ctx)
@@ -2586,7 +2589,7 @@ class SnowWebSocketServer:
                 await client.websocket.send(error_response.to_json())
                 return
 
-            cap = ACTION_TO_CAPABILITY.get(relay_action)
+            cap = ACTION_TO_CAPABILITY.get("desktop_clipboard_set" if relay_action == "clipboard_push" else relay_action)
             relay_ctx = ExecutionContext(
                 principal=ExecutionPrincipal.AI_MCP,
                 origin=f"relay:{caller_device_id}",
@@ -4602,6 +4605,94 @@ class SnowWebSocketServer:
             return item_meta
         return None
 
+    _CLIPBOARD_EVENT_DEDUP_TTL_SECONDS: float = 120.0
+    _CLIPBOARD_EVENT_DEDUP_MAX: int = 256
+
+    def _prune_clipboard_event_dedup(self, now: Optional[float] = None) -> None:
+        cur = time.monotonic() if now is None else now
+        dedup = getattr(self, "_clipboard_event_dedup", None)
+        if not isinstance(dedup, OrderedDict):
+            dedup = OrderedDict()
+            self._clipboard_event_dedup = dedup
+        expired = [
+            k for k, ts in dedup.items()
+            if (cur - ts) > self._CLIPBOARD_EVENT_DEDUP_TTL_SECONDS
+        ]
+        for k in expired:
+            dedup.pop(k, None)
+        while len(dedup) > self._CLIPBOARD_EVENT_DEDUP_MAX:
+            dedup.popitem(last=False)
+
+    def _is_seen_clipboard_event_id(self, event_id: str) -> bool:
+        clean_id = str(event_id or "").strip()
+        if not clean_id:
+            return False
+        now = time.monotonic()
+        self._prune_clipboard_event_dedup(now)
+        dedup = self._clipboard_event_dedup
+        if clean_id in dedup:
+            dedup.move_to_end(clean_id)
+            return True
+        return False
+
+    def _record_clipboard_event_id(self, event_id: str) -> None:
+        clean_id = str(event_id or "").strip()
+        if not clean_id:
+            return
+        now = time.monotonic()
+        self._prune_clipboard_event_dedup(now)
+        dedup = self._clipboard_event_dedup
+        dedup[clean_id] = now
+        dedup.move_to_end(clean_id)
+        while len(dedup) > self._CLIPBOARD_EVENT_DEDUP_MAX:
+            dedup.popitem(last=False)
+
+    def _is_local_clipboard_origin(self, origin_device_id: str) -> bool:
+        clean = str(origin_device_id or "").strip()
+        if not clean:
+            return False
+        local_ids = {"desktop_windows"}
+        dev_id = str(getattr(getattr(self, "device_identity", None), "device_id", "") or "").strip()
+        if dev_id:
+            local_ids.add(dev_id)
+        snow_id = str(getattr(getattr(self, "device_identity", None), "snow_id", "") or "").strip().upper()
+        if snow_id:
+            local_ids.add(snow_id)
+        db = getattr(self, "db_manager", None)
+        if db is not None and hasattr(db, "get_setting"):
+            try:
+                db_snow = str(db.get_setting("device_snow_id") or "").strip().upper()
+                if db_snow:
+                    local_ids.add(db_snow)
+            except Exception:
+                pass
+        return clean in local_ids or clean.upper() in {x.upper() for x in local_ids}
+
+    def _find_duplicate_text_clipboard_item(self, text_sha256: str) -> Optional[dict[str, Any]]:
+        clean_sha = str(text_sha256 or "").strip().lower()
+        if not clean_sha:
+            return None
+        cb_buf = getattr(self, "clipboard_buffer", None) or getattr(
+            getattr(self, "capability_engine", None), "clipboard_buffer", None
+        )
+        if cb_buf is not None:
+            try:
+                with cb_buf._lock:
+                    top_item = cb_buf._items[0] if cb_buf._items else None
+                    if top_item is not None and top_item.content_type == "text":
+                        if (top_item.sha256 or "").lower() == clean_sha:
+                            return top_item.to_metadata()
+            except Exception:
+                pass
+        last_sha = getattr(self, "_last_processed_clipboard_hash", "").lower()
+        if not last_sha:
+            persisted_sha, _, written_at = self._load_persisted_snow_clipboard_write()
+            if persisted_sha and (written_at <= 0.0 or (time.time() - written_at) <= 300.0):
+                last_sha = persisted_sha.lower()
+        if last_sha and last_sha == clean_sha:
+            return {"item_id": None, "sha256": clean_sha}
+        return None
+
     async def _handle_desktop_clipboard_set(
         self,
         client,
@@ -4611,8 +4702,88 @@ class SnowWebSocketServer:
         ctx: Optional[ExecutionContext] = None,
     ) -> None:
         """Handle request to write text, image, or verified file/bundle to Windows clipboard."""
+        incoming_action = str(
+            (message.payload.get("action") if isinstance(getattr(message, "payload", None), dict) else None)
+            or "desktop_clipboard_set"
+        )
+        resp_action = incoming_action if incoming_action in ("desktop_clipboard_set", "clipboard_push") else "desktop_clipboard_set"
+
+        # Enforce 5-tier device_profile and PeerCapabilityPolicy uniformly for direct & aliased calls
+        if session is not None and isinstance(getattr(session, "device_id", None), str) and session.device_id.strip():
+            sess_dev_id = session.device_id.strip()
+            from snow.network.router import is_inbound_capability_allowed_by_profile
+            allowed_by_profile, eff_prof = is_inbound_capability_allowed_by_profile(
+                getattr(self, "db_manager", None), sess_dev_id, resp_action
+            )
+            if not allowed_by_profile:
+                error_response = SnowMessage.create_error(
+                    code=ErrorCode.UNAUTHORIZED,
+                    message=f"PERMISSION_DENIED: Action '{resp_action}' is blocked by active permission profile '{eff_prof}'.",
+                    correlation_id=message.id,
+                )
+                await client.websocket.send(error_response.to_json())
+                return
+            cap_policy = getattr(self, "capability_policy", None)
+            if cap_policy is not None:
+                eff_ctx = ctx
+                if eff_ctx is None:
+                    is_owner = str(getattr(session, "trust_tier", "peer")).lower() == "owner"
+                    eff_ctx = ExecutionContext(
+                        principal=ExecutionPrincipal.OWNER_MANUAL if is_owner else ExecutionPrincipal.AI_MCP,
+                        device_id=sess_dev_id,
+                        session_id=getattr(session, "session_id", None),
+                        origin="wss",
+                    )
+                if not cap_policy.is_authorized(sess_dev_id, "desktop.clipboard.write", ctx=eff_ctx):
+                    error_response = SnowMessage.create_error(
+                        code=ErrorCode.UNAUTHORIZED,
+                        message=f"Capability 'desktop.clipboard.write' is not authorized for device '{sess_dev_id}'.",
+                        correlation_id=message.id,
+                    )
+                    await client.websocket.send(error_response.to_json())
+                    return
+
         source_device_id, source_device_name = self._resolve_session_device_identity(session)
         user_initiated = bool(data.get("user_initiated") or data.get("explicit"))
+        origin_device_id = str(data.get("origin_device_id") or "").strip()
+        event_id = str(data.get("event_id") or "").strip()
+
+        if not user_initiated and origin_device_id and self._is_local_clipboard_origin(origin_device_id):
+            if event_id:
+                self._record_clipboard_event_id(event_id)
+            response = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={
+                    "status": "success",
+                    "action": resp_action,
+                    "error": None,
+                    "data": {
+                        "success": True,
+                        "deduplicated": True,
+                        "suppressed_reason": "origin_self_echo",
+                    },
+                },
+            )
+            await client.websocket.send(response.to_json())
+            return
+
+        if not user_initiated and event_id and self._is_seen_clipboard_event_id(event_id):
+            response = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={
+                    "status": "success",
+                    "action": resp_action,
+                    "error": None,
+                    "data": {
+                        "success": True,
+                        "deduplicated": True,
+                        "suppressed_reason": "duplicate_event_id",
+                        "event_id": event_id,
+                    },
+                },
+            )
+            await client.websocket.send(response.to_json())
+            return
 
         # 0. Single file or multi-file bundle clipboard set (CF_HDROP after port 8766 SHA-256 verify)
         if data.get("type") in ("file", "file_bundle"):
@@ -4775,6 +4946,8 @@ class SnowWebSocketServer:
                     files=buffer_specs,
                     user_initiated=user_initiated,
                 )
+                if event_id:
+                    self._record_clipboard_event_id(event_id)
                 if item_meta and item_meta.get("sha256"):
                     self._record_snow_clipboard_write(
                         sha256=item_meta["sha256"],
@@ -4788,7 +4961,7 @@ class SnowWebSocketServer:
                 correlation_id=message.id,
                 payload={
                     "status": "success" if res.get("success") else "error",
-                    "action": "desktop_clipboard_set",
+                    "action": resp_action,
                     "error": res.get("error"),
                     "data": {**res, "committed_files": [p.name for p in committed_paths]},
                 },
@@ -4883,6 +5056,8 @@ class SnowWebSocketServer:
                         }
 
             if duplicate_top_item is not None:
+                if event_id:
+                    self._record_clipboard_event_id(event_id)
                 self._record_snow_clipboard_write(
                     sha256=computed_sha256,
                     canonical_sha256=effective_canonical,
@@ -4895,7 +5070,7 @@ class SnowWebSocketServer:
                     correlation_id=message.id,
                     payload={
                         "status": "success",
-                        "action": "desktop_clipboard_set",
+                        "action": resp_action,
                         "error": None,
                         "data": {
                             "success": True,
@@ -4918,6 +5093,8 @@ class SnowWebSocketServer:
             )
             res = await asyncio.to_thread(self.capability_engine.clipboard.set_image_sync, target_path)
             if res.get("success"):
+                if event_id:
+                    self._record_clipboard_event_id(event_id)
                 if sys.platform == "win32":
                     try:
                         import ctypes
@@ -4950,7 +5127,7 @@ class SnowWebSocketServer:
                 correlation_id=message.id,
                 payload={
                     "status": "success" if res.get("success") else "error",
-                    "action": "desktop_clipboard_set",
+                    "action": resp_action,
                     "error": res.get("error"),
                     "data": res,
                 },
@@ -4978,19 +5155,50 @@ class SnowWebSocketServer:
             await client.websocket.send(error_response.to_json())
             return
 
+        text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest().lower()
+        if not user_initiated:
+            dup_text_item = self._find_duplicate_text_clipboard_item(text_sha256)
+            if dup_text_item is not None:
+                if event_id:
+                    self._record_clipboard_event_id(event_id)
+                self._record_snow_clipboard_write(sha256=text_sha256, canonical_sha256="")
+                for cid in self._active_sync_connections:
+                    self._last_synced_clipboard_hash[cid] = text_sha256
+                    if dup_text_item.get("event_id"):
+                        self._last_synced_clipboard_event[cid] = dup_text_item["event_id"]
+                response = SnowMessage.create_response(
+                    correlation_id=message.id,
+                    payload={
+                        "status": "success",
+                        "action": resp_action,
+                        "error": None,
+                        "data": {
+                            "success": True,
+                            "deduplicated": True,
+                            "sha256": text_sha256,
+                            "item_id": dup_text_item.get("item_id"),
+                            "item": dup_text_item,
+                        },
+                    },
+                )
+                await client.websocket.send(response.to_json())
+                return
+
+        self._record_snow_clipboard_write(sha256=text_sha256, canonical_sha256="")
         req = CapabilityRequest(action="desktop_clipboard_set", params={"text": text})
         res = await self.capability_engine.execute(req, ctx=ctx)
         if res.success:
+            if event_id:
+                self._record_clipboard_event_id(event_id)
             if sys.platform == "win32":
                 try:
                     import ctypes
                     self._last_local_write_seq = ctypes.windll.user32.GetClipboardSequenceNumber()
                 except Exception:
                     pass
-            h = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            self._record_snow_clipboard_write(sha256=h, canonical_sha256="")
+            self._record_snow_clipboard_write(sha256=text_sha256, canonical_sha256="")
             for cid in self._active_sync_connections:
-                self._last_synced_clipboard_hash[cid] = h
+                self._last_synced_clipboard_hash[cid] = text_sha256
             item_meta = await self._persist_and_broadcast_clipboard_buffer(
                 content_type="text",
                 source_device_id=source_device_id,
@@ -5006,7 +5214,7 @@ class SnowWebSocketServer:
             correlation_id=message.id,
             payload={
                 "status": "success" if res.success else "error",
-                "action": "desktop_clipboard_set",
+                "action": resp_action,
                 "error": res.error,
                 "data": res.data,
             },

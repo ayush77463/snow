@@ -143,6 +143,13 @@ fun SnowApp(
     var showDeviceIsland by remember { mutableStateOf(false) }
     var showApprovalsSheet by remember { mutableStateOf(false) }
     var approvalsInitialTab by remember { mutableIntStateOf(0) }
+    val openApprovalsSignal by repository.openApprovalsSheetSignal.collectAsState()
+    LaunchedEffect(openApprovalsSignal) {
+        if (openApprovalsSignal > 0) {
+            approvalsInitialTab = 0
+            showApprovalsSheet = true
+        }
+    }
     var showConnectSheet by remember { mutableStateOf(false) }
     var showPeerHostQrDialog by remember { mutableStateOf(false) }
     var peerHostQrJson by remember { mutableStateOf<String?>(null) }
@@ -295,14 +302,11 @@ fun SnowApp(
         ?: (if (targetDeviceType == TargetDeviceType.WINDOWS_PC) pcTelemetry.hostname?.ifBlank { null } else null)
         ?: if (isTrulyConnected) "SNOW Core" else "No device"
 
-    val transport = remember(connectedEndpoint, activeSession) {
-        val ep = connectedEndpoint ?: ""
-        when {
-            activeSession?.transportKind == "relay" -> "Relay"
-            activeSession?.transportKind == "peer_host" -> "Wi-Fi Peer"
-            ep.isBlank() -> if (activeSession != null) "Direct" else "Auto"
-            else -> org.snow.network.TransportClassifier.classifyRoute(host = ep).shortLabel
-        }
+    val transport = remember(connectedEndpoint, activeSession, transportSnapshots, activeTargetId) {
+        repository.resolveConsistentTransportBadge(activeTargetId, shortLabel = true)
+    }
+    val homeTransportBadge = remember(connectedEndpoint, activeSession, transportSnapshots, activeTargetId) {
+        if (isTrulyConnected) repository.resolveConsistentTransportBadge(activeTargetId, shortLabel = false) else null
     }
 
     LaunchedEffect(targetDeviceType) {
@@ -498,6 +502,7 @@ fun SnowApp(
                             connectionState = connectionState,
                             connectedDevice = activeDevice,
                             connectedEndpoint = connectedEndpoint,
+                            transportBadge = homeTransportBadge,
                             pcTelemetry = pcTelemetry,
                             phoneTelemetry = phoneTelemetry,
                             activeTransfer = activeTransfer,
@@ -675,6 +680,8 @@ fun SnowApp(
                                 }
                             },
                             transportSnapshots = transportSnapshots,
+                            connectedPeerSessions = connectedPeerSessions,
+                            activeDeviceId = activeTargetId,
                             onSwitchDeviceTransport = { devId, mode ->
                                 scope.launch {
                                     val (ok, msg) = repository.switchDeviceTransport(devId, mode)
@@ -830,8 +837,18 @@ fun SnowApp(
                                 }
                             },
                             onLaunchPeerApp = { target, friendlyName ->
-                                repository.launchPeerApp(target = target, targetDeviceId = activeTargetId) { success, err ->
-                                    Toast.makeText(context, if (success) "Launched $friendlyName" else "Launch failed: $err", Toast.LENGTH_SHORT).show()
+                                repository.launchPeerApp(target = target, targetDeviceId = activeTargetId) { success, msg ->
+                                    val toastText = when {
+                                        !msg.isNullOrBlank() -> msg
+                                        success -> "Launched $friendlyName"
+                                        else -> "Launch failed"
+                                    }
+                                    val duration = if (msg?.contains("notification", ignoreCase = true) == true || !success) {
+                                        Toast.LENGTH_LONG
+                                    } else {
+                                        Toast.LENGTH_SHORT
+                                    }
+                                    Toast.makeText(context, toastText, duration).show()
                                 }
                             },
                             isScreenSharing = isScreenSharing,
@@ -1067,7 +1084,10 @@ fun SnowApp(
                     onFederationGrantClick = {
                         currentTab = SnowTab.DEVICES
                     },
-                    localPhoneTelemetry = phoneTelemetry
+                    localPhoneTelemetry = phoneTelemetry,
+                    transportSnapshots = transportSnapshots,
+                    connectedPeerSessions = connectedPeerSessions,
+                    activeDeviceId = activeTargetId
                 )
 
                 SnowApprovalsSheet(
