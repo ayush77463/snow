@@ -6111,7 +6111,7 @@ class SnowWebServer:
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.1"},
+                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.2"},
                 },
             }
             if proc.stdin is None or proc.stdout is None:
@@ -6121,7 +6121,7 @@ class SnowWebServer:
             await proc.stdin.drain()
 
             # Read initialize response
-            init_line = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
+            init_line = await asyncio.wait_for(proc.stdout.readline(), timeout=12.0)
             if not init_line:
                 raise RuntimeError("Process closed stdout before responding to initialize.")
             init_resp = json.loads(init_line.decode("utf-8").strip())
@@ -6138,7 +6138,7 @@ class SnowWebServer:
             proc.stdin.write((json.dumps(tools_req) + "\n").encode("utf-8"))
             await proc.stdin.drain()
 
-            tools_line = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
+            tools_line = await asyncio.wait_for(proc.stdout.readline(), timeout=12.0)
             if not tools_line:
                 raise RuntimeError("Process closed stdout before responding to tools/list.")
             tools_resp = json.loads(tools_line.decode("utf-8").strip())

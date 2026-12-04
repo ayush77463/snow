@@ -40,39 +40,39 @@ class TestStage6CWS4VersionAndFrozenInvariants(unittest.TestCase):
     """Verify V7.0.0 version alignment across Python, Windows installer, Web UI, Android, and frozen invariants."""
 
     def test_v710_version_alignment_across_all_surfaces(self) -> None:
-        self.assertEqual(snow.__version__, "7.1.1")
-        self.assertEqual(CURRENT_VERSION, "7.1.1")
-        self.assertEqual(CoreConfig().version, "7.1.1")
-        self.assertEqual(CoreConfig.from_env().version, "7.1.1")
+        self.assertEqual(snow.__version__, "7.1.2")
+        self.assertEqual(CURRENT_VERSION, "7.1.2")
+        self.assertEqual(CoreConfig().version, "7.1.2")
+        self.assertEqual(CoreConfig.from_env().version, "7.1.2")
 
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "7.1.1"', pyproject_txt)
+        self.assertIn('version = "7.1.2"', pyproject_txt)
 
         iss_txt = (REPO_ROOT / "packaging" / "windows" / "snow_setup.iss").read_text(encoding="utf-8")
-        self.assertIn('#define MyAppVersion "7.1.1"', iss_txt)
+        self.assertIn('#define MyAppVersion "7.1.2"', iss_txt)
         self.assertIn('#define MyAppURL "https://github.com/ayush77463/snow"', iss_txt)
 
         gradle_txt = (REPO_ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        self.assertTrue("versionCode = 6" in gradle_txt or "versionCode = 7" in gradle_txt)
-        self.assertTrue('versionName = "7.1.0"' in gradle_txt or 'versionName = "7.1.1"' in gradle_txt)
+        self.assertIn("versionCode = 8", gradle_txt)
+        self.assertIn('versionName = "7.1.2"', gradle_txt)
 
         index_html = (REPO_ROOT / "src" / "snow" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("v7.1.1", index_html)
+        self.assertIn("v7.1.2", index_html)
         self.assertNotIn("v5.2.0", index_html)
 
         app_js = (REPO_ROOT / "src" / "snow" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('"7.1.1"', app_js)
+        self.assertIn('"7.1.2"', app_js)
         self.assertNotIn('"5.2.0"', app_js)
 
         settings_kt = (
             REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "org" / "snow" / "ui" / "settings" / "SettingsScreen.kt"
         ).read_text(encoding="utf-8")
-        self.assertTrue("7.1.0" in settings_kt or "7.1.1" in settings_kt)
+        self.assertIn("7.1.2", settings_kt)
 
         snow_app_kt = (
             REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "org" / "snow" / "ui" / "SnowApp.kt"
         ).read_text(encoding="utf-8")
-        self.assertTrue("7.1.0" in snow_app_kt or "7.1.1" in snow_app_kt)
+        self.assertIn("7.1.2", snow_app_kt)
 
     def test_frozen_protocol_schema_and_64_fastmcp_tools(self) -> None:
         self.assertEqual(PROTOCOL_VERSION, 1)

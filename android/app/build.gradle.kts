@@ -65,8 +65,8 @@ android {
         applicationId = "org.snow"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "7.1.1"
+        versionCode = 8
+        versionName = "7.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

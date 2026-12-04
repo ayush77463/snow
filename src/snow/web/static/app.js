@@ -3523,7 +3523,7 @@
                 if (apkUrlEl) apkUrlEl.textContent = res.download_url || "Ready for LAN download";
                 if (dlBtn) {
                     dlBtn.href = res.local_download_url || res.download_url || "#";
-                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.1"})`;
+                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.2"})`;
                     dlBtn.classList.remove("d-none");
                 }
             } else {
@@ -5045,7 +5045,7 @@
                     applyBtn?.classList.add("d-none");
                     if (banner) {
                         banner.textContent = res && res.success
-                            ? `Current version ${res?.current_version || "7.1.1"} is up to date.`
+                            ? `Current version ${res?.current_version || "7.1.2"} is up to date.`
                             : (res?.error || "Update check failed.");
                         banner.classList.remove("d-none");
                     }

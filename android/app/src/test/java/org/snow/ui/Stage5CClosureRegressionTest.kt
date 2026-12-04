@@ -229,8 +229,8 @@ class Stage5CClosureRegressionTest {
             assertTrue(repoSource.contains("Intent.FLAG_GRANT_READ_URI_PERMISSION"))
 
             val gradleText = resolveModuleFile("build.gradle.kts").readText()
-            assertTrue(gradleText.contains("versionCode = 7"))
-            assertTrue(gradleText.contains("versionName = \"7.1.1\""))
+            assertTrue(gradleText.contains("versionCode = 8"))
+            assertTrue(gradleText.contains("versionName = \"7.1.2\""))
         } finally {
             tempDir.deleteRecursively()
         }

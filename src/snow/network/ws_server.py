@@ -6461,14 +6461,19 @@ class SnowWebSocketServer:
                             self.db_manager.set_setting(f"device_snow_id:{mid}", msid)
                         except Exception:
                             pass
-            if local_dev_id and local_dev_id in active_set and not dissolved:
+            if dissolved or (local_dev_id and local_dev_id not in active_set):
+                conn.execute("DELETE FROM network_identity WHERE network_id = ?;", (net_id,))
+            elif local_dev_id and local_dev_id in active_set:
                 if conn.execute("SELECT 1 FROM network_identity LIMIT 1;").fetchone() is None:
                     conn.execute(
                         "INSERT OR REPLACE INTO network_identity (network_id, network_name, owner_id, created_timestamp) VALUES (?, ?, ?, ?);",
                         (net_id, net_name, head_dev, now_str),
                     )
         if hasattr(self, "federation_manager") and self.federation_manager is not None:
-            if not dissolved and local_dev_id in member_ids:
+            if dissolved or (local_dev_id and local_dev_id not in active_set):
+                if str(getattr(self.federation_manager, "local_network_id", "") or "").strip().upper() == net_id:
+                    self.federation_manager.local_network_id = ""
+            elif not dissolved and local_dev_id in member_ids:
                 self.federation_manager.local_network_id = net_id
                 self.federation_manager.local_network_name = net_name
         return self.db_manager.get_network(net_id)

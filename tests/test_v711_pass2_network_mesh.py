@@ -403,6 +403,78 @@ class TestFix3ExplicitNetworkAndHeadAuthority(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_apply_network_roster_locally_cleans_stale_identity_and_federation(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="snow_v712_roster_clean_"))
+        try:
+            db = DatabaseManager(tmp / "clean.db")
+            local_id = str(uuid.uuid4())
+            head_id = str(uuid.uuid4())
+            ws_srv = SnowWebSocketServer(
+                config=CoreConfig(bind_host="127.0.0.1", port=_free_port(), transfer_root=str(tmp)),
+                pairing_manager=PairingManager(),
+                device_identity=DeviceIdentity(local_id, "LocalNode", "2026-01-01T00:00:00Z", snow_id="SNW-LOCL-1111"),
+                db_manager=db,
+                session_manager=SessionManager(),
+            )
+
+            class _StubFedMgr:
+                def __init__(self) -> None:
+                    self.local_network_id = ""
+                    self.local_network_name = ""
+
+            ws_srv.federation_manager = _StubFedMgr()
+
+            # 1. Join roster places node into network_identity and federation_manager
+            net_id_a = "SNW-NET-AAAA1111"
+            ws_srv.apply_network_roster_locally({
+                "network_id": net_id_a,
+                "network_name": "Alpha Mesh",
+                "head_device_id": head_id,
+                "head_snow_id": "SNW-HEAD-2222",
+                "members": [{"device_id": head_id}, {"device_id": local_id}],
+            })
+            self.assertEqual(net_id_a, ws_srv.federation_manager.local_network_id)
+            with db._get_connection() as conn:
+                self.assertIsNotNone(conn.execute("SELECT 1 FROM network_identity WHERE network_id = ?;", (net_id_a,)).fetchone())
+
+            # 2. Local node removed from active roster -> clears network_identity and federation_manager
+            ws_srv.apply_network_roster_locally(
+                {
+                    "network_id": net_id_a,
+                    "network_name": "Alpha Mesh",
+                    "head_device_id": head_id,
+                    "members": [{"device_id": head_id}],
+                },
+                removed_device_id=local_id,
+            )
+            self.assertEqual("", ws_srv.federation_manager.local_network_id)
+            with db._get_connection() as conn:
+                self.assertIsNone(conn.execute("SELECT 1 FROM network_identity WHERE network_id = ?;", (net_id_a,)).fetchone())
+
+            # 3. Dissolved flag also clears matching network_identity and federation_manager
+            net_id_b = "SNW-NET-BBBB2222"
+            ws_srv.apply_network_roster_locally({
+                "network_id": net_id_b,
+                "network_name": "Beta Mesh",
+                "head_device_id": local_id,
+                "members": [{"device_id": local_id}],
+            })
+            self.assertEqual(net_id_b, ws_srv.federation_manager.local_network_id)
+            ws_srv.apply_network_roster_locally(
+                {
+                    "network_id": net_id_b,
+                    "network_name": "Beta Mesh",
+                    "head_device_id": local_id,
+                    "members": [],
+                },
+                dissolved=True,
+            )
+            self.assertEqual("", ws_srv.federation_manager.local_network_id)
+            with db._get_connection() as conn:
+                self.assertIsNone(conn.execute("SELECT 1 FROM network_identity WHERE network_id = ?;", (net_id_b,)).fetchone())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestFix4DedicatedJoinNetworkFlow(unittest.IsolatedAsyncioTestCase):
     """FIX 4: Head Join PIN/QR over Render Hub + Path B offline/online Head approval."""

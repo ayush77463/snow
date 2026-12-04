@@ -956,10 +956,13 @@ class TestUnit2BrowserPollingCDP(unittest.IsolatedAsyncioTestCase):
             deadline = time.monotonic() + 8.0
             while time.monotonic() < deadline:
                 if devtools_file.exists():
-                    lines = devtools_file.read_text(encoding="utf-8").splitlines()
-                    if lines and lines[0].strip().isdigit():
-                        devtools_port = int(lines[0].strip())
-                        break
+                    try:
+                        lines = devtools_file.read_text(encoding="utf-8").splitlines()
+                        if lines and lines[0].strip().isdigit():
+                            devtools_port = int(lines[0].strip())
+                            break
+                    except OSError:
+                        pass
                 await asyncio.sleep(0.1)
             self.assertIsNotNone(devtools_port, "Headless Chromium did not publish DevToolsActivePort")
 

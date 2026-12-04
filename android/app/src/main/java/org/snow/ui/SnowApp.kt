@@ -1127,7 +1127,7 @@ fun SnowApp(
                                 repository.checkAppUpdate { info ->
                                     isCheckingUpdate = false
                                     updateInfo = info
-                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.1 • Up to date"
+                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.2 • Up to date"
                                 }
                             },
                             updateStatusText = appUpdateStatusText,

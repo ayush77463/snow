@@ -419,12 +419,12 @@ class TestV510IconsBundleVersionsAndOta(unittest.TestCase):
         self.assertIn("bundle_cloudflared: bool = False", build_txt)
 
     def test_version_alignment_and_local_ota_manifest_discovery(self) -> None:
-        self.assertEqual(snow.__version__, "7.1.1")
-        self.assertEqual(CURRENT_VERSION, "7.1.1")
-        self.assertEqual(CoreConfig().version, "7.1.1")
+        self.assertEqual(snow.__version__, "7.1.2")
+        self.assertEqual(CURRENT_VERSION, "7.1.2")
+        self.assertEqual(CoreConfig().version, "7.1.2")
         gradle_txt = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
-        self.assertTrue("versionCode = 6" in gradle_txt or "versionCode = 7" in gradle_txt)
-        self.assertTrue('versionName = "7.1.0"' in gradle_txt or 'versionName = "7.1.1"' in gradle_txt)
+        self.assertIn("versionCode = 8", gradle_txt)
+        self.assertIn('versionName = "7.1.2"', gradle_txt)
 
         with tempfile.TemporaryDirectory() as tmp:
             pkg_out = Path(tmp) / "packaging" / "output"

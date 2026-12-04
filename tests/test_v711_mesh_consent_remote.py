@@ -117,19 +117,19 @@ class TestV711VersionAndUiInvariants(unittest.TestCase):
     def test_v711_version_and_web_ui_cleanup(self) -> None:
         import snow
 
-        self.assertEqual("7.1.1", snow.__version__)
-        self.assertEqual("7.1.1", CURRENT_VERSION)
-        self.assertEqual("7.1.1", CoreConfig().version)
+        self.assertEqual("7.1.2", snow.__version__)
+        self.assertEqual("7.1.2", CURRENT_VERSION)
+        self.assertEqual("7.1.2", CoreConfig().version)
 
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         iss_txt = (REPO_ROOT / "packaging" / "windows" / "snow_setup.iss").read_text(encoding="utf-8")
         app_js = (REPO_ROOT / "src" / "snow" / "web" / "static" / "app.js").read_text(encoding="utf-8")
         index_html = (REPO_ROOT / "src" / "snow" / "web" / "static" / "index.html").read_text(encoding="utf-8")
 
-        self.assertIn('version = "7.1.1"', pyproject_txt)
-        self.assertIn('#define MyAppVersion "7.1.1"', iss_txt)
-        self.assertIn("v7.1.1", index_html)
-        self.assertIn('"7.1.1"', app_js)
+        self.assertIn('version = "7.1.2"', pyproject_txt)
+        self.assertIn('#define MyAppVersion "7.1.2"', iss_txt)
+        self.assertIn("v7.1.2", index_html)
+        self.assertIn('"7.1.2"', app_js)
 
         # Policy dropdown & policy badge removed
         self.assertNotIn("net-policy-select", app_js)
