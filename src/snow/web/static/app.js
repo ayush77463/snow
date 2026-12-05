@@ -5643,23 +5643,33 @@
             };
 
             if (isLocalHead && otherMembers.length > 0) {
+                const knownDevs = Array.isArray(registeredDevices) ? registeredDevices : [];
+                const memberNameFor = (mid) => {
+                    const mObj = members.find(m => m && m.device_id === mid) || {};
+                    const dObj = knownDevs.find(d => d && d.device_id === mid) || {};
+                    const friendly = String(mObj.device_name || dObj.device_name || "").trim();
+                    const snow = String(mObj.snow_id || dObj.snow_id || "").trim();
+                    return friendly || snow || (mid.length > 12 ? `${mid.slice(0, 8)}...` : mid);
+                };
                 const xferRow = document.createElement("div");
                 xferRow.className = "flex items-center justify-between gap-2 pt-2";
                 xferRow.style = "border-top: 1px solid var(--snow-border-subtle);";
-                const selOpts = otherMembers.map(mid => `<option value="${escapeHtml(mid)}">${escapeHtml(mid)}</option>`).join("");
+                const selOpts = otherMembers.map(mid => `<option value="${escapeHtml(mid)}">${escapeHtml(memberNameFor(mid))}</option>`).join("");
                 xferRow.innerHTML = `
                     <select class="form-select text-xs flex-1 net-transfer-head-select">${selOpts}</select>
                     <button class="btn btn-xs btn-tonal net-transfer-head-btn" type="button">Transfer Head</button>
                 `;
                 xferRow.querySelector(".net-transfer-head-btn").onclick = async () => {
-                    const targetId = xferRow.querySelector(".net-transfer-head-select").value;
+                    const selEl = xferRow.querySelector(".net-transfer-head-select");
+                    const targetId = selEl.value;
                     if (!targetId) return;
+                    const targetLabel = selEl.options?.[selEl.selectedIndex]?.text || targetId;
                     const tRes = await apiRequest("/api/networks/transfer-head", "POST", {
                         network_id: nid,
                         new_head_device_id: targetId,
                     });
                     if (tRes && tRes.success) {
-                        showNotificationToast(`Transferred Network Head to ${targetId}.`, "success");
+                        showNotificationToast(`Transferred Network Head to ${targetLabel}.`, "success");
                         refreshAllData();
                     } else {
                         showNotificationToast(tRes?.error || "Failed transferring Network Head", "error");

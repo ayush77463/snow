@@ -1416,6 +1416,39 @@ class SnowWebSocketServer:
         session: Optional[SessionRecord],
     ) -> None:
         """Apply incoming non-credential network roster / Head / link sync."""
+        if session is not None and self.db_manager and hasattr(self.db_manager, "get_active_network"):
+            snap_net = str(data.get("network_id") or "").strip().upper()
+            active_net = self.db_manager.get_active_network()
+            local_net_id = str((active_net or {}).get("network_id") or "").strip().upper()
+            if snap_net and local_net_id and snap_net == local_net_id:
+                nets = self.db_manager.list_networks(status="ACTIVE") if hasattr(self.db_manager, "list_networks") else []
+                net_rec = next(
+                    (n for n in nets if str(n.get("network_id") or "").strip().upper() == local_net_id),
+                    active_net or {},
+                )
+                owner_id = str(net_rec.get("owner_device_id") or "").strip()
+                stored_head = str(net_rec.get("head_device_id") or owner_id or "").strip()
+                active_members = {str(m).strip() for m in (net_rec.get("member_ids") or []) if str(m or "").strip()}
+                active_members.update(x for x in (owner_id, stored_head) if x)
+                if session.device_id not in active_members:
+                    err = SnowMessage.create_error(
+                        code=ErrorCode.UNAUTHORIZED,
+                        message="Sender is not an active member of this network.",
+                        correlation_id=message.id,
+                    )
+                    await client.websocket.send(err.to_json())
+                    return
+                incoming_head = str(data.get("head_device_id") or "").strip()
+                if incoming_head and stored_head and incoming_head != stored_head:
+                    if session.device_id not in ({stored_head, owner_id} - {""}):
+                        err = SnowMessage.create_error(
+                            code=ErrorCode.UNAUTHORIZED,
+                            message="Only the current Network Head or Owner may authorize a Head change.",
+                            correlation_id=message.id,
+                        )
+                        await client.websocket.send(err.to_json())
+                        return
+
         res = self._apply_non_credential_roster(data, adopt_as_active=False)
         cs = getattr(self, "core_server", None)
         if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
@@ -1491,6 +1524,14 @@ class SnowWebSocketServer:
             if hasattr(self.db_manager, "unlink_network"):
                 self.db_manager.unlink_network(peer_net, local_net)
         cs = getattr(self, "core_server", None)
+        rc = getattr(cs, "relay_client", None) if cs is not None else None
+        if rc is not None and peer_net and self.db_manager and hasattr(self.db_manager, "list_paired_devices"):
+            for peer_dev in self.db_manager.list_paired_devices() or []:
+                if str(getattr(peer_dev, "network_id", "") or "").strip().upper() == peer_net:
+                    try:
+                        await rc.close_tunnel(peer_dev.device_id)
+                    except Exception:
+                        pass
         if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
             await cs._trigger_relay_resync_safe()
         resp = SnowMessage.create_response(

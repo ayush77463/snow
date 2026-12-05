@@ -282,6 +282,7 @@ fun SnowConnectSheet(
                             )
                             Spacer(modifier = Modifier.height(12.dp))
 
+                            val isJoinMode = selectedPairingMode.equals("join_network", ignoreCase = true)
                             OutlinedTextField(
                                 value = inputQuery,
                                 onValueChange = {
@@ -294,10 +295,12 @@ fun SnowConnectSheet(
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
-                                label = { Text("Enter Peer SNOW ID") },
+                                label = {
+                                    Text(if (isJoinMode) "SNOW Device ID or Network ID" else "Enter Peer SNOW ID")
+                                },
                                 placeholder = {
                                     Text(
-                                        text = "SNW-XXXX-XXXX or SNW-NET-XXXXXXXX",
+                                        text = if (isJoinMode) "SNW-XXXX-XXXX or SNW-NET-XXXXXXXX" else "SNW-XXXX-XXXX",
                                         style = SnowTypography.bodyMedium,
                                         color = colors.textMuted
                                     )

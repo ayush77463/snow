@@ -1362,6 +1362,13 @@ class SnowCoreServer:
                 await ws_srv.broadcast_network_roster_sync(clean_local)
             except Exception:
                 pass
+        if self.relay_client is not None and hasattr(db, "list_paired_devices"):
+            for peer_dev in db.list_paired_devices() or []:
+                if str(getattr(peer_dev, "network_id", "") or "").strip().upper() == clean_peer:
+                    try:
+                        await self.relay_client.close_tunnel(peer_dev.device_id)
+                    except Exception:
+                        pass
         if self.relay_enabled:
             await self._trigger_relay_resync_safe()
         return {"success": True, "revoked": revoked, "local_network_id": clean_local, "peer_network_id": clean_peer}

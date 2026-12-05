@@ -2698,6 +2698,21 @@ class SnowWebServer:
                 act = db_mgr.get_active_network() if hasattr(db_mgr, "get_active_network") else None
                 local_net = str((act or {}).get("network_id") or "").strip().upper()
             revoked = db_mgr.unlink_network(local_net or "", peer_net)
+            daemon_mgr = getattr(self.bridge, "daemon_manager", None)
+            core_srv = getattr(self, "core_server", None) or getattr(daemon_mgr, "_core_server", None) or getattr(self.bridge, "core_server", None)
+            rc = getattr(core_srv, "relay_client", None) if core_srv is not None else None
+            if rc is not None and db_mgr and hasattr(db_mgr, "list_paired_devices"):
+                for peer_dev in db_mgr.list_paired_devices() or []:
+                    if str(getattr(peer_dev, "network_id", "") or "").strip().upper() == peer_net:
+                        try:
+                            await rc.close_tunnel(peer_dev.device_id)
+                        except Exception:
+                            pass
+            if core_srv is not None and hasattr(core_srv, "_trigger_relay_resync_safe"):
+                try:
+                    await core_srv._trigger_relay_resync_safe()
+                except Exception:
+                    pass
             return web.json_response({"success": True, "revoked": revoked, "local_network_id": local_net, "peer_network_id": peer_net})
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)

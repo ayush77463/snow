@@ -453,12 +453,14 @@ class SnowRelayServer:
         if ok_hub and sess:
             sess_nets = list(sess.get("network_ids") or ([sess["network_id"]] if sess.get("network_id") else []))
             sess_peers = list(sess.get("peer_snow_ids") or [])
+            sess_feds = list(sess.get("federated_network_ids") or [])
             return True, None, {
                 "role": "hub",
                 "auth_kind": sess.get("auth_kind", "network"),
                 "network_id": sess.get("network_id") or "",
                 "network_ids": sess_nets,
                 "peer_snow_ids": sess_peers,
+                "federated_network_ids": sess_feds,
                 "group_id": sess.get("network_id") or "",
                 "snow_id": sess.get("snow_id") or "",
                 "device_id": sess.get("device_id", ""),
@@ -1657,9 +1659,15 @@ class SnowRelayServer:
                 if raw_snow_id in r_nids:
                     for fn in (r_net.get("federated_network_ids") or []):
                         cfn = str(fn or "").strip().upper()
-                        if cfn and cfn in caller_nets:
+                        if (
+                            cfn
+                            and cfn in caller_nets
+                            and federated_bridge_group_id(raw_snow_id, cfn) in caller_groups
+                        ):
                             has_fed_link = True
                             break
+                if has_fed_link:
+                    break
             caller_authorized_for_net = is_admin or (raw_snow_id in caller_groups) or has_fed_link
             if not caller_authorized_for_net:
                 if online_members or has_open_net_rdv:

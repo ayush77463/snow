@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 import aiohttp
@@ -27,11 +27,14 @@ import snow
 from snow.core.config import CoreConfig
 from snow.core.server import SnowCoreServer
 from snow.network.peer_client import SnowPeerClient
+from snow.protocol.constants import ErrorCode
+from snow.protocol.models import SnowMessage
 from snow.relay.auth import federated_bridge_group_id
 from snow.relay.config import RelayConfig
 from snow.relay.server import SnowRelayServer
 from snow.security.db import SCHEMA_VERSION, DatabaseManager, hash_token
 from snow.security.identity import DeviceIdentity, load_or_create_device_key_identity
+from snow.security.session import SessionRecord
 from snow.security.tls import ensure_tls_certificate
 from snow.web.server import SnowWebServer
 
@@ -355,6 +358,44 @@ class TestV713Pass2RelayAndMigration(unittest.TestCase):
                         self.assertTrue(jdata["success"])
                         self.assertEqual(jdata["host_device_id"], dev_b)
                         self.assertEqual(jdata["head_snow_id"], key_b.snow_id)
+
+                        # Mutual federation resolve (A <-> B) succeeds with 200 OK
+                        r_mut = await http.get(
+                            f"{hub_http}/v1/directory/resolve/{net_b}",
+                            headers={"Authorization": f"Bearer {tok_a['token']}"},
+                        )
+                        self.assertEqual(r_mut.status, 200, await r_mut.text())
+
+                        # Unilateral link (E links A, but A does NOT link E) MUST be rejected with 403 PIN required!
+                        key_e = load_or_create_device_key_identity(tmp_path / "e.key.json")
+                        net_e = "SNW-NET-EEEE5555"
+                        dev_e = "dev-e-5"
+                        tok_e = await _issue_hub_token(
+                            http, hub_http, key_e, dev_e,
+                            network_id=net_e, network_ids=[net_e], federated_network_ids=[net_a],
+                        )
+                        ws_e = await http.ws_connect(relay_ws)
+                        await ws_e.send_json({
+                            "type": "hello",
+                            "hub_token": tok_e["token"],
+                            "snow_id": key_e.snow_id,
+                            "device_id": dev_e,
+                            "network_id": net_e,
+                            "network_ids": [net_e],
+                            "federated_network_ids": [net_a],
+                            "head_device_id": dev_e,
+                            "head_snow_id": key_e.snow_id,
+                            "head_device_name": "Peer E",
+                            "is_network_head": True,
+                        })
+                        self.assertTrue((await ws_e.receive_json())["success"])
+                        r_unilat = await http.get(
+                            f"{hub_http}/v1/directory/resolve/{net_e}",
+                            headers={"Authorization": f"Bearer {tok_a['token']}"},
+                        )
+                        self.assertEqual(r_unilat.status, 403, await r_unilat.text())
+                        self.assertTrue((await r_unilat.json()).get("requires_pin"))
+                        await ws_e.close()
 
                         await ws_a.close()
                         await ws_b.close()
@@ -775,6 +816,149 @@ class TestV713Pass2PairingCasesAndWebGuard(unittest.TestCase):
         self.assertIn("Pair Device", connect_kt)
         self.assertIn("Join Network", connect_kt)
         self.assertNotIn("Invite Peers", connect_kt)
+        self.assertIn('"SNOW Device ID or Network ID"', connect_kt)
+        self.assertIn('"SNW-XXXX-XXXX"', connect_kt)
+
+        app_js = (REPO_ROOT / "src" / "snow" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("memberNameFor", app_js)
+
+    def test_06_roster_sync_authority_and_instant_unlink_teardown(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                with patch.dict(
+                    os.environ,
+                    {
+                        "SNOW_DATA_DIR": str(tmp_path / "snow_data"),
+                        "SNOW_RELAY_ENABLED": "0",
+                        "SNOW_DISCOVERY_ENABLED": "0",
+                    },
+                ):
+                    db = DatabaseManager(tmp_path / "auth_unlink.db")
+                    host_id = str(uuid.uuid4())
+                    member_id = str(uuid.uuid4())
+                    outsider_id = str(uuid.uuid4())
+                    ext_peer_id = str(uuid.uuid4())
+                    host_ident = DeviceIdentity(
+                        device_id=host_id,
+                        device_name="Head Host PC",
+                        created_at="2026-12-01T00:00:00Z",
+                        snow_id="SNW-HEAD-0001",
+                    )
+                    cfg = CoreConfig(
+                        bind_host="127.0.0.1",
+                        port=_free_port(),
+                        ipc_port=_free_port(),
+                        transfer_port=_free_port(),
+                        tls_enabled=False,
+                        relay_enabled=True,
+                        discovery_enabled=False,
+                    )
+                    core = SnowCoreServer(config=cfg, db_manager=db, device_identity=host_ident)
+                    core._trigger_relay_resync_safe = AsyncMock()
+                    net = db.ensure_active_network(
+                        network_name="Auth Mesh",
+                        owner_device_id=host_id,
+                        network_id="SNW-NET-1111AAAA",
+                        head_device_id=host_id,
+                        head_snow_id="SNW-HEAD-0001",
+                        head_device_name="Head Host PC",
+                    )
+                    net_id = net["network_id"]
+                    db.insert_paired_device(
+                        device_id=member_id,
+                        device_name="Member Phone",
+                        auth_token_hash=hash_token("tok-member"),
+                        trust_tier="peer",
+                        platform="android",
+                        network_id=net_id,
+                        relationship="member",
+                    )
+                    db.add_network_membership(net_id, member_id, role="member")
+
+                    ext_net = "SNW-NET-F00DBABE"
+                    db.insert_paired_device(
+                        device_id=ext_peer_id,
+                        device_name="External Peer",
+                        auth_token_hash=hash_token("tok-ext"),
+                        trust_tier="peer",
+                        platform="android",
+                        network_id=ext_net,
+                        relationship="external_network",
+                    )
+
+                    sent: list[dict] = []
+                    fake_client = MagicMock()
+                    fake_client.websocket = MagicMock()
+                    fake_client.websocket.send = AsyncMock(side_effect=lambda raw: sent.append(json.loads(raw)))
+
+                    sess_outsider = SessionRecord("s-out", outsider_id, "c-out", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z")
+                    sess_member = SessionRecord("s-mem", member_id, "c-mem", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z")
+                    sess_head = SessionRecord("s-head", host_id, "c-head", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z")
+
+                    # 1. Outsider cannot sync into our active local network
+                    msg_out = SnowMessage.create_request("network_roster_sync", {"network_id": net_id, "head_device_id": host_id})
+                    await core.ws_server._handle_network_roster_sync(fake_client, msg_out, msg_out.payload["data"], sess_outsider)
+                    self.assertEqual(sent[-1].get("error", {}).get("code"), ErrorCode.UNAUTHORIZED.value)
+
+                    # 2. Active non-Head member cannot unilaterally reassign head_device_id via roster sync
+                    msg_spoof = SnowMessage.create_request("network_roster_sync", {"network_id": net_id, "head_device_id": member_id})
+                    await core.ws_server._handle_network_roster_sync(fake_client, msg_spoof, msg_spoof.payload["data"], sess_member)
+                    self.assertEqual(sent[-1].get("error", {}).get("code"), ErrorCode.UNAUTHORIZED.value)
+                    self.assertEqual(db.get_network(net_id)["head_device_id"], host_id)
+
+                    # 3. Current Head/Owner IS authorized to transfer Head via roster sync
+                    msg_ok = SnowMessage.create_request("network_roster_sync", {"network_id": net_id, "head_device_id": member_id})
+                    await core.ws_server._handle_network_roster_sync(fake_client, msg_ok, msg_ok.payload["data"], sess_head)
+                    self.assertEqual(sent[-1]["payload"]["status"], "success")
+                    self.assertEqual(db.get_network(net_id)["head_device_id"], member_id)
+
+                    # 4. Instant unlink tunnel teardown in core.unlink_network, ws_server._handle_network_link_revoke, and web API
+                    mock_rc = MagicMock()
+                    mock_rc._is_connected = True
+                    mock_rc._tunnels = {ext_peer_id: MagicMock()}
+                    mock_rc.send_message = AsyncMock(return_value=True)
+                    mock_rc.close_tunnel = AsyncMock(return_value=True)
+                    core.relay_client = mock_rc
+                    core._trigger_relay_resync_safe.reset_mock()
+
+                    db.link_networks(net_id, ext_net, peer_head_device_id=ext_peer_id)
+                    unlinked = await core.unlink_network(ext_net, local_network_id=net_id)
+                    self.assertTrue(unlinked["success"])
+                    mock_rc.close_tunnel.assert_awaited_with(ext_peer_id)
+                    core._trigger_relay_resync_safe.assert_awaited()
+
+                    # Test ws_server._handle_network_link_revoke immediate close_tunnel + resync
+                    mock_rc.close_tunnel.reset_mock()
+                    core._trigger_relay_resync_safe.reset_mock()
+                    db.link_networks(net_id, ext_net, peer_head_device_id=ext_peer_id)
+                    msg_rev = SnowMessage.create_request("network_link_revoke", {"local_network_id": net_id, "peer_network_id": ext_net})
+                    await core.ws_server._handle_network_link_revoke(fake_client, msg_rev, msg_rev.payload["data"], sess_head)
+                    self.assertTrue(sent[-1]["payload"]["data"]["revoked"])
+                    mock_rc.close_tunnel.assert_awaited_with(ext_peer_id)
+                    core._trigger_relay_resync_safe.assert_awaited()
+
+                    # Test web server /api/networks/unlink fallback immediate close_tunnel + resync
+                    mock_rc.close_tunnel.reset_mock()
+                    core._trigger_relay_resync_safe.reset_mock()
+                    db.link_networks(net_id, ext_net, peer_head_device_id=ext_peer_id)
+                    web = SnowWebServer(port=0, auto_open_browser=False)
+                    web.db_manager = db
+                    web.core_server = core
+                    with patch.object(web.bridge.daemon_manager, "is_ipc_ready", new=AsyncMock(return_value=False)):
+                        async with TestClient(TestServer(web._build_app())) as cli:
+                            auth_resp = await cli.post("/api/auth/session", json={"token": web.bootstrap_token})
+                            csrf_tok = (await auth_resp.json())["csrf_token"]
+                            r_un = await cli.post(
+                                "/api/networks/unlink",
+                                headers={"X-CSRF-Token": csrf_tok},
+                                json={"local_network_id": net_id, "peer_network_id": ext_net},
+                            )
+                            self.assertEqual(r_un.status, 200, await r_un.text())
+                    mock_rc.close_tunnel.assert_awaited_with(ext_peer_id)
+                    core._trigger_relay_resync_safe.assert_awaited()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
