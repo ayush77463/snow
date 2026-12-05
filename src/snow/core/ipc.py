@@ -670,6 +670,8 @@ class SnowIpcServer:
             "network_proposal_create",
             "network_proposals_list",
             "network_proposal_vote",
+            "network_transfer_head",
+            "network_unlink",
         ):
             if op != "networks_list" and op != "network_proposals_list" and (not ctx or ctx.principal != ExecutionPrincipal.OWNER_MANUAL):
                 return {
@@ -723,6 +725,59 @@ class SnowIpcServer:
                         "success": True,
                         "status": "SUCCESS",
                         "data": {"proposals": props},
+                    }, now_authed
+
+                if op == "network_transfer_head":
+                    net_id = str(payload.get("network_id") or "").strip().upper()
+                    new_head = str(payload.get("new_head_device_id") or "").strip()
+                    cs = self.core_server
+                    if cs is not None and callable(getattr(cs, "transfer_network_head", None)):
+                        res = await cs.transfer_network_head(
+                            network_id=net_id,
+                            new_head_device_id=new_head,
+                            new_head_snow_id=str(payload.get("new_head_snow_id") or ""),
+                            new_head_device_name=str(payload.get("new_head_device_name") or ""),
+                        )
+                        return {
+                            "version": IPC_PROTOCOL_VERSION,
+                            "request_id": request_id,
+                            "success": True,
+                            "status": "SUCCESS",
+                            "data": res,
+                        }, now_authed
+                    local_id_tmp = load_or_create_device_identity().device_id
+                    updated = db_mgr.transfer_network_head(net_id, local_id_tmp, new_head)
+                    return {
+                        "version": IPC_PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "success": True,
+                        "status": "SUCCESS",
+                        "data": {"network": updated},
+                    }, now_authed
+
+                if op == "network_unlink":
+                    peer_net = str(payload.get("peer_network_id") or "").strip().upper()
+                    local_net = str(payload.get("local_network_id") or "").strip().upper() or None
+                    cs = self.core_server
+                    if cs is not None and callable(getattr(cs, "unlink_network", None)):
+                        res = await cs.unlink_network(peer_network_id=peer_net, local_network_id=local_net)
+                        return {
+                            "version": IPC_PROTOCOL_VERSION,
+                            "request_id": request_id,
+                            "success": bool(res.get("success")),
+                            "status": "SUCCESS" if res.get("success") else "INVALID_ARGUMENT",
+                            "data": res,
+                        }, now_authed
+                    if not local_net:
+                        act = db_mgr.get_active_network() if hasattr(db_mgr, "get_active_network") else None
+                        local_net = str((act or {}).get("network_id") or "").strip().upper()
+                    revoked = db_mgr.unlink_network(local_net or "", peer_net)
+                    return {
+                        "version": IPC_PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "success": True,
+                        "status": "SUCCESS",
+                        "data": {"revoked": revoked, "local_network_id": local_net, "peer_network_id": peer_net},
                     }, now_authed
 
                 from snow.security.identity import load_or_create_device_identity

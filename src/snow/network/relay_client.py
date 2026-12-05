@@ -80,6 +80,11 @@ class RelayTunnelClient:
         snow_id: Optional[str] = None,
         network_ids: Optional[Sequence[str]] = None,
         peer_snow_ids: Optional[Sequence[str]] = None,
+        federated_network_ids: Optional[Sequence[str]] = None,
+        head_device_id: Optional[str] = None,
+        head_snow_id: Optional[str] = None,
+        head_device_name: Optional[str] = None,
+        is_network_head: Optional[bool] = None,
         staging_dir: Optional[Union[str, Path]] = None,
         register_network_coordinator: Optional[bool] = None,
         on_disconnected: Optional[Callable[[Optional[str]], Any]] = None,
@@ -107,8 +112,23 @@ class RelayTunnelClient:
             for p in (peer_snow_ids or [])
             if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
         })
+        self.federated_network_ids = sorted({
+            str(f).strip().upper()
+            for f in (federated_network_ids or [])
+            if str(f or "").strip().upper().startswith("SNW-NET-")
+            and str(f or "").strip().upper() not in norm_nets
+        })
+        self.head_device_id = str(head_device_id or "").strip()
+        self.head_snow_id = str(head_snow_id or "").strip().upper()
+        self.head_device_name = str(head_device_name or "").strip()
+        self.is_network_head = (
+            bool(is_network_head)
+            if is_network_head is not None
+            else bool(self.head_device_id and self.head_device_id == device_id)
+        )
         self.hub_network_ids: list[str] = []
         self.hub_peer_snow_ids: list[str] = []
+        self.hub_federated_network_ids: list[str] = []
         self._pending_routing_future: Optional[asyncio.Future[Dict[str, Any]]] = None
         self._routing_lock: asyncio.Lock = asyncio.Lock()
         self._dispatching_pairs: Set[Tuple[str, str]] = set()
@@ -194,6 +214,16 @@ class RelayTunnelClient:
                     hello_payload["network_ids"] = list(self.network_ids)
                 if self.peer_snow_ids:
                     hello_payload["peer_snow_ids"] = list(self.peer_snow_ids)
+                if self.federated_network_ids:
+                    hello_payload["federated_network_ids"] = list(self.federated_network_ids)
+                if self.head_device_id:
+                    hello_payload["head_device_id"] = self.head_device_id
+                if self.head_snow_id:
+                    hello_payload["head_snow_id"] = self.head_snow_id
+                if self.head_device_name:
+                    hello_payload["head_device_name"] = self.head_device_name
+                if self.head_device_id or self.is_network_head:
+                    hello_payload["is_network_head"] = bool(self.is_network_head)
                 if self.register_network_coordinator is not None:
                     hello_payload["register_network_coordinator"] = bool(self.register_network_coordinator)
             elif self.bootstrap_token:
@@ -227,6 +257,12 @@ class RelayTunnelClient:
                     str(p).strip().upper()
                     for p in ack_data["peer_snow_ids"]
                     if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
+                })
+            if isinstance(ack_data.get("federated_network_ids"), list):
+                self.hub_federated_network_ids = sorted({
+                    str(f).strip().upper()
+                    for f in ack_data["federated_network_ids"]
+                    if str(f or "").strip().upper().startswith("SNW-NET-")
                 })
             self._receive_task = asyncio.create_task(self._read_loop())
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -274,8 +310,9 @@ class RelayTunnelClient:
         self,
         network_ids: Sequence[str],
         peer_snow_ids: Sequence[str],
+        federated_network_ids: Optional[Sequence[str]] = None,
     ) -> bool:
-        """Return True if Hub-confirmed routing differs from desired network_ids / peer_snow_ids."""
+        """Return True if Hub-confirmed routing differs from desired network/peer/federated IDs."""
         target_nets = sorted({
             str(n).strip().upper()
             for n in (network_ids or [])
@@ -286,7 +323,19 @@ class RelayTunnelClient:
             for p in (peer_snow_ids or [])
             if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
         })
-        return bool(target_nets != self.hub_network_ids or target_peers != self.hub_peer_snow_ids)
+        if federated_network_ids is None:
+            return bool(target_nets != self.hub_network_ids or target_peers != self.hub_peer_snow_ids)
+        target_feds = sorted({
+            str(f).strip().upper()
+            for f in (federated_network_ids or [])
+            if str(f or "").strip().upper().startswith("SNW-NET-")
+            and str(f or "").strip().upper() not in target_nets
+        })
+        return bool(
+            target_nets != self.hub_network_ids
+            or target_peers != self.hub_peer_snow_ids
+            or target_feds != self.hub_federated_network_ids
+        )
 
     async def update_routing(
         self,
@@ -294,9 +343,13 @@ class RelayTunnelClient:
         network_ids: Sequence[str],
         peer_snow_ids: Sequence[str],
         network_id: Optional[str] = None,
+        federated_network_ids: Optional[Sequence[str]] = None,
+        head_device_id: Optional[str] = None,
+        head_snow_id: Optional[str] = None,
+        head_device_name: Optional[str] = None,
         timeout: float = 8.0,
     ) -> bool:
-        """Atomically refresh network_ids / peer_snow_ids on the active relay WS without reconnecting."""
+        """Atomically refresh routing sets on the active relay WS without reconnecting."""
         if not self._is_connected or self._ws is None or self._ws.closed:
             return False
         clean_tok = str(hub_token or "").strip()
@@ -313,6 +366,12 @@ class RelayTunnelClient:
             for p in (peer_snow_ids or [])
             if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
         })
+        norm_feds = sorted({
+            str(f).strip().upper()
+            for f in (federated_network_ids or [])
+            if str(f or "").strip().upper().startswith("SNW-NET-")
+            and str(f or "").strip().upper() not in norm_nets
+        })
         clean_net = str(network_id or "").strip().upper()
 
         async with self._routing_lock:
@@ -325,6 +384,14 @@ class RelayTunnelClient:
                 "network_ids": norm_nets,
                 "peer_snow_ids": norm_peers,
             }
+            if federated_network_ids is not None:
+                payload["federated_network_ids"] = norm_feds
+            if head_device_id is not None:
+                payload["head_device_id"] = str(head_device_id or "").strip()
+            if head_snow_id is not None:
+                payload["head_snow_id"] = str(head_snow_id or "").strip().upper()
+            if head_device_name is not None:
+                payload["head_device_name"] = str(head_device_name or "").strip()
             if clean_net:
                 payload["network_id"] = clean_net
             try:
@@ -351,6 +418,20 @@ class RelayTunnelClient:
                 for p in (ack.get("peer_snow_ids") if isinstance(ack.get("peer_snow_ids"), list) else norm_peers)
                 if str(p or "").strip() and str(p or "").strip().upper() != self.snow_id
             })
+            if isinstance(ack.get("federated_network_ids"), list) or federated_network_ids is not None:
+                self.hub_federated_network_ids = sorted({
+                    str(f).strip().upper()
+                    for f in (ack.get("federated_network_ids") if isinstance(ack.get("federated_network_ids"), list) else norm_feds)
+                    if str(f or "").strip().upper().startswith("SNW-NET-")
+                })
+                self.federated_network_ids = list(self.hub_federated_network_ids)
+            if head_device_id is not None:
+                self.head_device_id = str(head_device_id or "").strip()
+                self.is_network_head = bool(self.head_device_id and self.head_device_id == self.device_id)
+            if head_snow_id is not None:
+                self.head_snow_id = str(head_snow_id or "").strip().upper()
+            if head_device_name is not None:
+                self.head_device_name = str(head_device_name or "").strip()
             self.network_ids = list(self.hub_network_ids)
             self.peer_snow_ids = list(self.hub_peer_snow_ids)
             ack_net = str(ack.get("network_id") or "").strip().upper()

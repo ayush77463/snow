@@ -267,6 +267,18 @@ class AndroidPeerHostManager(
     var onPeerDisconnected: ((peerDeviceId: String) -> Unit)? = null
 
     @Volatile
+    var hostNetworkMetaProvider: (() -> Map<String, Any?>)? = null
+
+    @Volatile
+    var onNetworkNegotiationOutcomeCallback: ((NetworkNegotiationOutcome) -> Unit)? = null
+
+    @Volatile
+    var networkControlHandler: ((action: String, callerDeviceId: String, data: Map<String, Any?>) -> Pair<Map<String, Any?>?, SnowError?>)? = null
+
+    @Volatile
+    var federatedNetworkIdsProvider: (() -> List<String>)? = null
+
+    @Volatile
     var hubHttpUrlProvider: (() -> String?)? = null
 
     @Volatile
@@ -603,11 +615,28 @@ class AndroidPeerHostManager(
                 .callTimeout(callTimeoutMs.coerceIn(1_500L, 12_000L), TimeUnit.MILLISECONDS)
                 .build()
             val mediaType = "application/json; charset=utf-8".toMediaType()
+            val netMeta = hostNetworkMetaProvider?.invoke().orEmpty()
+            val fedNets = federatedNetworkIdsProvider?.invoke().orEmpty()
+                .map { it.trim().uppercase(Locale.ROOT) }
+                .filter { isValidCanonicalNetworkId(it) && !it.equals(networkId, ignoreCase = true) }
+                .distinct()
+                .sorted()
+            val headDev = (netMeta["head_device_id"] as? String)?.trim().orEmpty().ifBlank {
+                if (networkId.isNotBlank()) deviceId else ""
+            }
+            val headSnow = (netMeta["head_snow_id"] as? String)?.trim()?.uppercase(Locale.ROOT).orEmpty().ifBlank {
+                if (networkId.isNotBlank()) snowId else ""
+            }
+            val headName = (netMeta["head_device_name"] as? String)?.trim().orEmpty().ifBlank {
+                if (networkId.isNotBlank()) (android.os.Build.MODEL ?: deviceId) else ""
+            }
+            val isLocalHead = headDev.isNotBlank() && headDev.equals(deviceId, ignoreCase = true)
             val challengeReqJson = JSONObject().apply {
                 put("snow_id", devKey.snowId)
                 put("public_key", devKey.publicKeyB64)
                 put("device_id", deviceId)
                 if (networkId.isNotBlank()) put("network_id", networkId)
+                if (fedNets.isNotEmpty()) put("federated_network_ids", org.json.JSONArray(fedNets))
             }
             val challengeReq = Request.Builder()
                 .url("$hubBase/v1/hub/challenge")
@@ -636,7 +665,8 @@ class AndroidPeerHostManager(
                 expiresAt = expiresAt,
                 deviceId = deviceId,
                 networkId = networkId,
-                audience = audience
+                audience = audience,
+                federatedNetworkIds = if (fedNets.isNotEmpty()) fedNets else null
             )
             val sessionReqJson = JSONObject().apply {
                 put("challenge_id", challengeId)
@@ -645,6 +675,7 @@ class AndroidPeerHostManager(
                 put("signature", signature)
                 put("device_id", deviceId)
                 if (networkId.isNotBlank()) put("network_id", networkId)
+                if (fedNets.isNotEmpty()) put("federated_network_ids", org.json.JSONArray(fedNets))
             }
             val sessionReq = Request.Builder()
                 .url("$hubBase/v1/hub/session")
@@ -665,6 +696,10 @@ class AndroidPeerHostManager(
                 put("host_device_id", deviceId)
                 put("host_snow_id", snowId)
                 if (!certFingerprintHex.isNullOrBlank()) put("cert_fingerprint", certFingerprintHex)
+                if (headDev.isNotBlank()) put("head_device_id", headDev)
+                if (headSnow.isNotBlank()) put("head_snow_id", headSnow)
+                if (headName.isNotBlank()) put("head_device_name", headName)
+                if (networkId.isNotBlank()) put("is_network_head", isLocalHead)
                 put("mode", "pairing")
                 put("ttl_seconds", ttlSeconds)
                 if (pin.isNotBlank()) put("pin", pin)
@@ -1119,12 +1154,19 @@ class AndroidPeerHostManager(
                         status = "PENDING"
                     )
                 }
+                try {
+                    onNetworkNegotiationOutcomeCallback?.invoke(outcome)
+                } catch (e: Exception) {
+                    SafeLog.w(TAG, "onNetworkNegotiationOutcomeCallback error: ${e.message}")
+                }
             },
             mergeDecisionHandler = { txId, decision, actingDev ->
                 resolveMergeDecision(txId, decision, actingDev)
             },
             perDeviceProfileProvider = perDeviceProfileProvider,
-            secondaryTokenStorage = secondaryTokenStorage
+            secondaryTokenStorage = secondaryTokenStorage,
+            hostNetworkMetaProvider = hostNetworkMetaProvider,
+            networkControlHandler = networkControlHandler
         )
 
         val success = newServer.start()
@@ -1263,10 +1305,14 @@ class AndroidPeerHostManager(
         val cleanSource = sourceId.trim().ifBlank { configuredLocalDeviceId }
         return when (action.trim().lowercase(Locale.ROOT)) {
             "desktop_file_stage_download", "file_stage_download" -> {
-                val ms = mediaServer ?: return null to SnowError(
-                    ErrorCode.DEVICE_NOT_FOUND,
-                    "Android Peer Media Server is not active to stage downloads."
-                )
+                val ms = mediaServer
+                val isRelayMode = (data["relay_mode"] as? Boolean) == true
+                if (ms == null && !isRelayMode) {
+                    return null to SnowError(
+                        ErrorCode.DEVICE_NOT_FOUND,
+                        "Android Peer Media Server is not active to stage downloads."
+                    )
+                }
                 val disp = dispatcher ?: appContext?.let { ctx ->
                     AndroidCapabilityDispatcher(ctx) { null }.apply {
                         val settings = ctx.getSharedPreferences("snow_settings", Context.MODE_PRIVATE)
@@ -1276,7 +1322,11 @@ class AndroidPeerHostManager(
                         ) ?: "full_control"
                     }
                 } ?: return null to SnowError(ErrorCode.INTERNAL_ERROR, "Capability dispatcher unavailable.")
-                stageDownloadForPeer(ms, disp, cleanSource, data)
+                if (ms != null) {
+                    stageDownloadForPeer(ms, disp, cleanSource, data)
+                } else {
+                    stageRelayMetadataWithoutMediaServer(disp, data)
+                }
             }
             "clipboard_buffer_list" -> {
                 val limit = (data["limit"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 25
@@ -1301,16 +1351,25 @@ class AndroidPeerHostManager(
                     null to SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found.")
                 }
             }
+            "network_roster_sync", "network_head_transfer", "network_link_revoke" -> {
+                networkControlHandler?.invoke(action.trim().lowercase(Locale.ROOT), cleanSource, data)
+                    ?: (mapOf("status" to "success", "action" to action.trim().lowercase(Locale.ROOT)) to null)
+            }
             else -> null to SnowError(ErrorCode.UNSUPPORTED_ACTION, "Unsupported relayed control action '$action'.")
         }
     }
 
-    private fun stageDownloadForPeer(
-        ms: AndroidPeerMediaServer,
+    private data class ResolvedStageFile(
+        val file: File,
+        val baseName: String,
+        val isEphemeralCopy: Boolean
+    )
+
+    private fun resolveFileForStage(
         dispatcher: AndroidCapabilityDispatcher,
-        peerDeviceId: String,
-        data: Map<String, Any?>
-    ): Pair<Map<String, Any?>?, SnowError?> {
+        data: Map<String, Any?>,
+        stagingDir: File
+    ): Pair<ResolvedStageFile?, SnowError?> {
         val rawPath = (data["path"] as? String)?.trim()?.replace('\\', '/')?.trim('/')
             ?: (data["file_name"] as? String)?.trim()?.replace('\\', '/')?.trim('/')
             ?: ""
@@ -1332,13 +1391,14 @@ class AndroidPeerHostManager(
         } else {
             null
         }
-
+        var isEphemeral = false
         if (localFile == null) {
             val safDoc = fh.resolveSafDocument(subpath, fileName)
             if (safDoc == null || !safDoc.exists() || !safDoc.isFile) {
                 return null to SnowError(ErrorCode.FILE_NOT_FOUND, "File '$rawPath' not found on peer device.")
             }
-            val staged = File(ms.partsRoot, "staged_${UUID.randomUUID().toString().take(8)}_${File(fileName).name}")
+            stagingDir.mkdirs()
+            val staged = File(stagingDir, "staged_${UUID.randomUUID().toString().take(8)}_${File(fileName).name}")
             try {
                 dispatcher.contextProviderForProfileCheck().contentResolver.openInputStream(safDoc.uri)?.use { input ->
                     staged.outputStream().use { out -> input.copyTo(out) }
@@ -1348,8 +1408,54 @@ class AndroidPeerHostManager(
                 return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed staging SAF file: ${e.message}")
             }
             localFile = staged
+            isEphemeral = true
         }
+        return ResolvedStageFile(localFile, File(fileName).name, isEphemeral) to null
+    }
 
+    private fun stageRelayMetadataWithoutMediaServer(
+        dispatcher: AndroidCapabilityDispatcher,
+        data: Map<String, Any?>
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val stagingRoot = appContext?.cacheDir ?: File(System.getProperty("java.io.tmpdir"))
+        val (resolved, err) = resolveFileForStage(dispatcher, data, File(stagingRoot, "snow_relay_stage_tmp"))
+        if (err != null || resolved == null) {
+            return null to (err ?: SnowError(ErrorCode.INTERNAL_ERROR, "Failed resolving file."))
+        }
+        return try {
+            val sha256 = FileTransferClient.computeSha256(resolved.file)
+            val fileSize = resolved.file.length()
+            val txId = "relay_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            mapOf(
+                "status" to "success",
+                "data" to mapOf(
+                    "transfer_id" to txId,
+                    "file_name" to resolved.baseName,
+                    "file_size" to fileSize,
+                    "sha256" to sha256,
+                    "relay_staged" to false
+                )
+            ) to null
+        } catch (e: Exception) {
+            null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed computing digest: ${e.message}")
+        } finally {
+            if (resolved.isEphemeralCopy) {
+                resolved.file.delete()
+            }
+        }
+    }
+
+    private fun stageDownloadForPeer(
+        ms: AndroidPeerMediaServer,
+        dispatcher: AndroidCapabilityDispatcher,
+        peerDeviceId: String,
+        data: Map<String, Any?>
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val (resolved, err) = resolveFileForStage(dispatcher, data, ms.partsRoot)
+        if (err != null || resolved == null) {
+            return null to (err ?: SnowError(ErrorCode.INTERNAL_ERROR, "Failed resolving file."))
+        }
+        val localFile = resolved.file
         val sha256 = try {
             FileTransferClient.computeSha256(localFile)
         } catch (e: Exception) {
@@ -1369,7 +1475,7 @@ class AndroidPeerHostManager(
             "status" to "success",
             "data" to mapOf(
                 "transfer_id" to record.transferId,
-                "file_name" to File(fileName).name,
+                "file_name" to resolved.baseName,
                 "file_size" to record.fileSize,
                 "sha256" to record.sha256,
                 "transfer_port" to ms.boundPort

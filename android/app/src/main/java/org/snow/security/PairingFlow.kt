@@ -34,7 +34,13 @@ sealed class PairingState {
         val networkConflict: Boolean = false,
         val mergeTxId: String? = null,
         val clientNetworkId: String? = null,
-        val hostNetworkId: String? = null
+        val hostNetworkId: String? = null,
+        val networkName: String? = null,
+        val headDeviceId: String? = null,
+        val headSnowId: String? = null,
+        val headDeviceName: String? = null,
+        val roster: List<Map<String, Any?>> = emptyList(),
+        val linkedNetworks: List<Map<String, Any?>> = emptyList()
     ) : PairingState()
 
     data class WrongPin(
@@ -76,6 +82,11 @@ class PairingFlow(
     internal var localSnowIdProvider: (() -> String?)? = null
     internal var localPeerHostFingerprintProvider: (() -> String?)? = null
     internal var localTransferPortProvider: (() -> Int)? = null
+    internal var localNetworkNameProvider: (() -> String?)? = null
+    internal var localHeadDeviceIdProvider: (() -> String?)? = null
+    internal var localHeadSnowIdProvider: (() -> String?)? = null
+    internal var localHeadDeviceNameProvider: (() -> String?)? = null
+    internal var localRosterProvider: (() -> List<Map<String, Any?>>)? = null
 
     private fun acquireSubmissionLock(): Boolean {
         val now = clockMs()
@@ -98,7 +109,7 @@ class PairingFlow(
         return if (clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) clean else null
     }
 
-    private fun appendLocalPeerMetadata(requestData: MutableMap<String, Any>) {
+    private fun appendLocalPeerMetadata(requestData: MutableMap<String, Any>, pairingMode: String = "join_network") {
         requestData["device_type"] = "android"
         requestData["transfer_port"] = localTransferPortProvider?.invoke()?.takeIf { it in 1..65535 } ?: 8769
         localSnowIdProvider?.invoke()?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { cleanSnowId ->
@@ -107,10 +118,27 @@ class PairingFlow(
         normalizeSha256Hex(localPeerHostFingerprintProvider?.invoke())?.let { cleanFp ->
             requestData["cert_fingerprint"] = cleanFp
         }
-        localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
-            it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
-        }?.let { cleanClientNet ->
-            requestData["client_network_id"] = cleanClientNet
+        if (pairingMode != "pair_only") {
+            localNetworkIdProvider?.invoke()?.trim()?.uppercase()?.takeIf {
+                it.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))
+            }?.let { cleanClientNet ->
+                requestData["client_network_id"] = cleanClientNet
+                localNetworkNameProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() }?.let {
+                    requestData["client_network_name"] = it
+                }
+                localHeadDeviceIdProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() }?.let {
+                    requestData["client_head_device_id"] = it
+                }
+                localHeadSnowIdProvider?.invoke()?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let {
+                    requestData["client_head_snow_id"] = it
+                }
+                localHeadDeviceNameProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() }?.let {
+                    requestData["client_head_device_name"] = it
+                }
+                localRosterProvider?.invoke()?.takeIf { it.isNotEmpty() }?.let {
+                    requestData["client_roster"] = it
+                }
+            }
         }
     }
 
@@ -182,10 +210,10 @@ class PairingFlow(
             "connection_mode" to if (isLoopback) "usb_adb" else "wifi_lan",
             "transport_mode" to if (isLoopback) "usb_adb" else "wifi_lan"
         )
-        if (pairingMode != "join_network") {
+        if (pairingMode.isNotBlank() && pairingMode != "legacy_merge") {
             requestData["pairing_mode"] = pairingMode
         }
-        appendLocalPeerMetadata(requestData)
+        appendLocalPeerMetadata(requestData, pairingMode)
 
         client.sendRequest(
             action = "pair_request",
@@ -248,10 +276,10 @@ class PairingFlow(
         if (!networkId.isNullOrBlank() && pairingMode != "pair_only") {
             requestData["network_id"] = networkId.trim().uppercase()
         }
-        if (pairingMode != "join_network") {
+        if (pairingMode.isNotBlank() && pairingMode != "legacy_merge") {
             requestData["pairing_mode"] = pairingMode
         }
-        appendLocalPeerMetadata(requestData)
+        appendLocalPeerMetadata(requestData, pairingMode)
 
         client.sendRequest(
             action = "pair_request",
@@ -435,6 +463,14 @@ class PairingFlow(
                     ?.takeIf { it.isNotBlank() }
                 val hostNetworkId = (data?.get("host_network_id") as? String)?.trim()?.uppercase()
                     ?.takeIf { it.isNotBlank() } ?: peerNetworkId
+                val networkName = (data?.get("network_name") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                val headDeviceId = (data?.get("head_device_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                val headSnowId = (data?.get("head_snow_id") as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+                val headDeviceName = (data?.get("head_device_name") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                @Suppress("UNCHECKED_CAST")
+                val rosterList = (data?.get("roster") as? List<*>)?.mapNotNull { it as? Map<String, Any?> }.orEmpty()
+                @Suppress("UNCHECKED_CAST")
+                val linkedList = (data?.get("linked_networks") as? List<*>)?.mapNotNull { it as? Map<String, Any?> }.orEmpty()
                 val deviceType = (data?.get("device_type") as? String)
                     ?: (data?.get("platform") as? String)
                     ?: (manifest?.get("platform") as? String)
@@ -463,7 +499,13 @@ class PairingFlow(
                     networkConflict = networkConflict,
                     mergeTxId = mergeTxId,
                     clientNetworkId = clientNetworkId,
-                    hostNetworkId = hostNetworkId
+                    hostNetworkId = hostNetworkId,
+                    networkName = networkName,
+                    headDeviceId = headDeviceId,
+                    headSnowId = headSnowId,
+                    headDeviceName = headDeviceName,
+                    roster = rosterList,
+                    linkedNetworks = linkedList
                 )
             }
 

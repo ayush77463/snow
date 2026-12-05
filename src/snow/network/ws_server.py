@@ -922,6 +922,12 @@ class SnowWebSocketServer:
                 await self._handle_network_membership_proposal(client, message, data, session)
             elif action == "network_membership_vote":
                 await self._handle_network_membership_vote(client, message, data, session)
+            elif action == "network_roster_sync":
+                await self._handle_network_roster_sync(client, message, data, session)
+            elif action == "network_head_transfer":
+                await self._handle_network_head_transfer(client, message, data, session)
+            elif action == "network_link_revoke":
+                await self._handle_network_link_revoke(client, message, data, session)
             elif action in (
                 "windows_system_info",
                 "snow_windows_system_info",
@@ -1075,6 +1081,427 @@ class SnowWebSocketServer:
         except Exception as exc:
             err = SnowMessage.create_error(code=ErrorCode.INTERNAL_ERROR, message=str(exc), correlation_id=message.id)
             await client.websocket.send(err.to_json())
+
+    def _build_non_credential_roster(self, network_id: str) -> dict[str, Any]:
+        """Build a secret-free roster snapshot (IDs, SNOW IDs, names, fingerprints, Head, links)."""
+        from snow.relay.auth import is_valid_network_id
+        from snow.security.identity import resolve_canonical_device_snow_id
+
+        clean_net = str(network_id or "").strip().upper()
+        if not is_valid_network_id(clean_net) or not self.db_manager:
+            return {}
+        nets = self.db_manager.list_networks(status="ACTIVE") if hasattr(self.db_manager, "list_networks") else []
+        net_obj = next((n for n in nets if str(n.get("network_id") or "").upper() == clean_net), None)
+        if not net_obj:
+            raw_net = self.db_manager.get_network(clean_net) if hasattr(self.db_manager, "get_network") else None
+            if not raw_net or raw_net.get("status") != "ACTIVE":
+                return {}
+            net_obj = dict(raw_net)
+            net_obj["members"] = []
+            net_obj["linked_networks"] = []
+
+        db_path_raw = getattr(self.db_manager, "db_path", None)
+        local_key_dir = (
+            Path(db_path_raw).parent
+            if isinstance(db_path_raw, (str, Path))
+            and str(db_path_raw)
+            and str(db_path_raw) != ":memory:"
+            and (Path(db_path_raw).parent / "device_key.json").is_file()
+            else None
+        )
+        local_snow, _ = resolve_canonical_device_snow_id(
+            data_dir=local_key_dir,
+            fallback_identity=self.device_identity,
+        )
+        ws_cert = getattr(self, "certificate_info", None)
+        local_fp = str(getattr(ws_cert, "fingerprint_sha256", "") or "").replace(":", "").strip().upper()
+
+        member_rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        raw_members = list(net_obj.get("members") or [])
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or "").strip()
+
+        def _lookup_snow_and_meta(dev_id: str) -> tuple[str, str, str, str]:
+            if dev_id == local_dev_id:
+                return (
+                    local_snow,
+                    str(getattr(self.device_identity, "device_name", "") or dev_id),
+                    "windows",
+                    local_fp,
+                )
+            p = self.db_manager.get_paired_device(dev_id) if hasattr(self.db_manager, "get_paired_device") else None
+            s_id = ""
+            if hasattr(self.db_manager, "get_setting"):
+                s_id = str(self.db_manager.get_setting(f"device_snow_id:{dev_id}") or "").strip().upper()
+            d_name = str(getattr(p, "device_name", "") or dev_id) if p else dev_id
+            plat = str(getattr(p, "platform", "") or "unknown") if p else "unknown"
+            fp = str(getattr(p, "cert_fingerprint", "") or "").replace(":", "").strip().upper() if p else ""
+            return s_id, d_name, plat, fp
+
+        for m in raw_members:
+            did = str(m.get("device_id") or "").strip()
+            if not did or did in seen_ids:
+                continue
+            seen_ids.add(did)
+            s_id, d_name, plat, fp = _lookup_snow_and_meta(did)
+            member_rows.append({
+                "device_id": did,
+                "snow_id": str(m.get("snow_id") or s_id or "").strip().upper(),
+                "device_name": str(m.get("device_name") or d_name or did),
+                "platform": str(m.get("platform") or plat or "unknown"),
+                "role": str(m.get("role") or "member"),
+                "cert_fingerprint": str(m.get("cert_fingerprint") or fp or "").strip().upper(),
+                "joined_timestamp": str(m.get("joined_timestamp") or net_obj.get("created_timestamp") or ""),
+            })
+
+        if local_dev_id and local_dev_id not in seen_ids:
+            head_id_tmp = str(net_obj.get("head_device_id") or net_obj.get("owner_device_id") or "").strip()
+            member_rows.insert(0, {
+                "device_id": local_dev_id,
+                "snow_id": local_snow,
+                "device_name": str(getattr(self.device_identity, "device_name", "") or local_dev_id),
+                "platform": "windows",
+                "role": "owner" if local_dev_id == head_id_tmp else "member",
+                "cert_fingerprint": local_fp,
+                "joined_timestamp": str(net_obj.get("created_timestamp") or ""),
+            })
+            seen_ids.add(local_dev_id)
+
+        head_dev_id = str(net_obj.get("head_device_id") or net_obj.get("owner_device_id") or "").strip()
+        h_snow, h_name, _, _ = _lookup_snow_and_meta(head_dev_id) if head_dev_id else ("", "", "", "")
+        final_head_snow = str(net_obj.get("head_snow_id") or h_snow or "").strip().upper()
+        final_head_name = str(net_obj.get("head_device_name") or h_name or head_dev_id).strip()
+
+        safe_links = []
+        for lnk in (net_obj.get("linked_networks") or []):
+            p_nid = str(lnk.get("peer_network_id") or "").strip().upper()
+            if is_valid_network_id(p_nid) and str(lnk.get("status") or "ACTIVE").upper() == "ACTIVE":
+                safe_links.append({
+                    "peer_network_id": p_nid,
+                    "peer_network_name": str(lnk.get("peer_network_name") or p_nid),
+                    "peer_head_device_id": str(lnk.get("peer_head_device_id") or ""),
+                    "peer_head_snow_id": str(lnk.get("peer_head_snow_id") or "").strip().upper(),
+                })
+
+        return {
+            "network_id": clean_net,
+            "network_name": str(net_obj.get("network_name") or "My SNOW Network"),
+            "head_device_id": head_dev_id,
+            "head_snow_id": final_head_snow,
+            "head_device_name": final_head_name,
+            "approval_policy": str(net_obj.get("approval_policy") or "all_members"),
+            "members": member_rows,
+            "linked_networks": safe_links,
+        }
+
+    def _apply_non_credential_roster(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        adopt_as_active: bool = False,
+        relationship_hint: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Persist non-credential roster & Head/link state safely without modifying 5-tier profiles."""
+        from snow.relay.auth import is_valid_network_id
+        from snow.security.identity import is_valid_snow_id
+
+        if not self.db_manager or not isinstance(snapshot, dict):
+            return {"applied": False}
+        snap_net = str(snapshot.get("network_id") or "").strip().upper()
+        if not is_valid_network_id(snap_net):
+            return {"applied": False}
+
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or "").strip()
+        active_net = self.db_manager.get_active_network() if hasattr(self.db_manager, "get_active_network") else None
+        local_net_id = (
+            str(active_net.get("network_id") or "").strip().upper()
+            if active_net and is_valid_network_id(active_net.get("network_id"))
+            else ""
+        )
+        head_id = str(snapshot.get("head_device_id") or "").strip()
+        head_snow = str(snapshot.get("head_snow_id") or "").strip().upper()
+        head_name = str(snapshot.get("head_device_name") or "").strip()
+        net_name = str(snapshot.get("network_name") or "My SNOW Network").strip() or "My SNOW Network"
+        members = snapshot.get("members") if isinstance(snapshot.get("members"), list) else []
+        links = snapshot.get("linked_networks") if isinstance(snapshot.get("linked_networks"), list) else []
+
+        is_local_net = (snap_net == local_net_id) or (not local_net_id and adopt_as_active)
+        if is_local_net and not local_net_id and adopt_as_active:
+            rec = self.db_manager.ensure_active_network(
+                network_name=net_name,
+                owner_device_id=head_id or local_dev_id,
+                network_id=snap_net,
+                head_device_id=head_id or local_dev_id,
+                head_snow_id=head_snow,
+                head_device_name=head_name,
+                approval_policy=snapshot.get("approval_policy"),
+            )
+            local_net_id = str(rec["network_id"])
+            if getattr(self, "federation_manager", None):
+                self.federation_manager.local_network_id = local_net_id
+        elif snap_net == local_net_id and head_id and hasattr(self.db_manager, "set_network_head"):
+            try:
+                self.db_manager.set_network_head(
+                    snap_net,
+                    head_id,
+                    head_snow_id=head_snow,
+                    head_device_name=head_name,
+                )
+            except Exception:
+                pass
+
+        eff_rel = relationship_hint or ("member" if snap_net == local_net_id else "external_network")
+        cs = getattr(self, "core_server", None)
+        rc = getattr(cs, "relay_client", None) if cs is not None else None
+        enrolled_count = 0
+        for m in members:
+            if not isinstance(m, dict):
+                continue
+            m_dev = str(m.get("device_id") or "").strip()
+            if not m_dev:
+                continue
+            m_snow = str(m.get("snow_id") or "").strip().upper()
+            m_name = str(m.get("device_name") or m_dev).strip() or m_dev
+            m_plat = str(m.get("platform") or "unknown").strip().lower() or "unknown"
+            m_fp = str(m.get("cert_fingerprint") or "").replace(":", "").strip().upper() or None
+            m_role = "owner" if (str(m.get("role") or "").lower() == "owner" or (head_id and m_dev == head_id)) else "member"
+            m_joined = str(m.get("joined_timestamp") or "").strip() or None
+
+            if snap_net == local_net_id and hasattr(self.db_manager, "add_network_membership"):
+                try:
+                    self.db_manager.add_network_membership(
+                        snap_net,
+                        m_dev,
+                        role=m_role,
+                        joined_timestamp=m_joined,
+                    )
+                    enrolled_count += 1
+                except Exception:
+                    pass
+
+            if m_dev != local_dev_id:
+                existing_pd = self.db_manager.get_paired_device(m_dev)
+                if not existing_pd:
+                    placeholder_hash = hashlib.sha256(f"roster:{secrets.token_urlsafe(24)}".encode("utf-8")).hexdigest()
+                    self.db_manager.insert_paired_device(
+                        device_id=m_dev,
+                        device_name=m_name,
+                        auth_token_hash=placeholder_hash,
+                        trust_tier="peer",
+                        platform=m_plat,
+                        cert_fingerprint=m_fp,
+                        network_id=snap_net,
+                        relationship=eff_rel,
+                    )
+                else:
+                    if m_fp and not getattr(existing_pd, "cert_fingerprint", None) and hasattr(self.db_manager, "update_device_cert_fingerprint"):
+                        try:
+                            self.db_manager.update_device_cert_fingerprint(m_dev, m_fp)
+                        except Exception:
+                            pass
+                    if snap_net == local_net_id and hasattr(self.db_manager, "assign_device_network"):
+                        try:
+                            self.db_manager.assign_device_network(m_dev, snap_net, "member")
+                        except Exception:
+                            pass
+                if is_valid_snow_id(m_snow) and hasattr(self.db_manager, "set_setting"):
+                    try:
+                        self.db_manager.set_setting(f"device_snow_id:{m_dev}", m_snow)
+                    except Exception:
+                        pass
+                if rc is not None and m_fp and hasattr(rc, "set_peer_pinned_fingerprint"):
+                    try:
+                        rc.set_peer_pinned_fingerprint(m_dev, m_fp)
+                    except Exception:
+                        pass
+
+        if snap_net == local_net_id and hasattr(self.db_manager, "link_networks"):
+            for lnk in links:
+                if not isinstance(lnk, dict):
+                    continue
+                p_nid = str(lnk.get("peer_network_id") or "").strip().upper()
+                if is_valid_network_id(p_nid) and p_nid != snap_net:
+                    try:
+                        self.db_manager.link_networks(
+                            local_network_id=snap_net,
+                            peer_network_id=p_nid,
+                            peer_network_name=str(lnk.get("peer_network_name") or p_nid),
+                            peer_head_device_id=str(lnk.get("peer_head_device_id") or ""),
+                            peer_head_snow_id=str(lnk.get("peer_head_snow_id") or ""),
+                        )
+                    except Exception:
+                        pass
+        elif snap_net != local_net_id and local_net_id and hasattr(self.db_manager, "link_networks"):
+            try:
+                self.db_manager.link_networks(
+                    local_network_id=local_net_id,
+                    peer_network_id=snap_net,
+                    peer_network_name=net_name,
+                    peer_head_device_id=head_id,
+                    peer_head_snow_id=head_snow,
+                )
+            except Exception:
+                pass
+
+        return {"applied": True, "network_id": snap_net, "enrolled_count": enrolled_count}
+
+    async def broadcast_network_roster_sync(
+        self,
+        network_id: Optional[str] = None,
+        exclude_device_ids: Optional[set[str]] = None,
+    ) -> int:
+        """Broadcast latest non-credential roster & Head metadata to online local/linked peers."""
+        if not self.db_manager:
+            return 0
+        active_net = self.db_manager.get_active_network() if hasattr(self.db_manager, "get_active_network") else None
+        target_net = str(network_id or (active_net or {}).get("network_id") or "").strip().upper()
+        if not target_net:
+            return 0
+        snapshot = self._build_non_credential_roster(target_net)
+        if not snapshot:
+            return 0
+        excluded = {str(x).strip() for x in (exclude_device_ids or set()) if str(x or "").strip()}
+        msg = SnowMessage.create_request(action="network_roster_sync", data=snapshot)
+        payload_text = msg.to_json()
+        sent = 0
+        notified_devs: set[str] = set()
+
+        for conn_item in self.connection_manager.all_connections():
+            client = self.connection_manager.get(conn_item) if isinstance(conn_item, str) else conn_item
+            if not client or not getattr(client, "websocket", None) or getattr(client.websocket, "state", 1) != 1:
+                continue
+            conn_id = getattr(client, "connection_id", conn_item)
+            sess = self.session_manager.get_session_by_connection(conn_id)
+            if sess is None or not getattr(sess, "device_id", None) or sess.device_id in excluded:
+                continue
+            try:
+                await client.websocket.send(payload_text)
+                notified_devs.add(sess.device_id)
+                sent += 1
+            except Exception:
+                pass
+
+        cs = getattr(self, "core_server", None)
+        if cs is not None:
+            peer_clients = getattr(cs, "peer_clients", None) or {}
+            for dev_id, pc in list(peer_clients.items()):
+                if dev_id in excluded or dev_id in notified_devs:
+                    continue
+                if getattr(pc, "_is_connected", False) and getattr(pc, "_ws", None) is not None:
+                    try:
+                        await pc._ws.send(payload_text)
+                        notified_devs.add(dev_id)
+                        sent += 1
+                    except Exception:
+                        pass
+            rc = getattr(cs, "relay_client", None)
+            if rc is not None and bool(getattr(rc, "_is_connected", False)):
+                tunnels = getattr(rc, "_tunnels", None) or {}
+                for dev_id in list(tunnels.keys()):
+                    if dev_id in excluded or dev_id in notified_devs:
+                        continue
+                    try:
+                        if await rc.send_message(dev_id, msg):
+                            notified_devs.add(dev_id)
+                            sent += 1
+                    except Exception:
+                        pass
+        return sent
+
+    async def _handle_network_roster_sync(
+        self,
+        client: Any,
+        message: SnowMessage,
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        """Apply incoming non-credential network roster / Head / link sync."""
+        res = self._apply_non_credential_roster(data, adopt_as_active=False)
+        cs = getattr(self, "core_server", None)
+        if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+            try:
+                await cs._trigger_relay_resync_safe()
+            except Exception:
+                pass
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={"status": "success", "action": "network_roster_sync", "data": res},
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_network_head_transfer(
+        self,
+        client: Any,
+        message: SnowMessage,
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        """Verify caller is current Network Head before recording & syncing Head transfer."""
+        net_id = str(data.get("network_id") or "").strip().upper()
+        new_head = str(data.get("new_head_device_id") or "").strip()
+        caller_id = session.device_id if session else str(data.get("current_head_device_id") or "").strip()
+        if not net_id or not new_head or not caller_id:
+            err = SnowMessage.create_error(
+                code=ErrorCode.INVALID_PAYLOAD,
+                message="Requires 'network_id' and 'new_head_device_id'.",
+                correlation_id=message.id,
+            )
+            await client.websocket.send(err.to_json())
+            return
+        try:
+            updated = self.db_manager.transfer_network_head(
+                network_id=net_id,
+                current_head_device_id=caller_id,
+                new_head_device_id=new_head,
+                new_head_snow_id=str(data.get("new_head_snow_id") or ""),
+                new_head_device_name=str(data.get("new_head_device_name") or ""),
+            )
+            await self.broadcast_network_roster_sync(net_id, exclude_device_ids={caller_id})
+            cs = getattr(self, "core_server", None)
+            if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+                await cs._trigger_relay_resync_safe()
+            resp = SnowMessage.create_response(
+                correlation_id=message.id,
+                payload={"status": "success", "action": "network_head_transfer", "data": {"network": updated}},
+            )
+            await client.websocket.send(resp.to_json())
+        except PermissionError as pex:
+            err = SnowMessage.create_error(code=ErrorCode.UNAUTHORIZED, message=str(pex), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+        except Exception as exc:
+            err = SnowMessage.create_error(code=ErrorCode.INVALID_PAYLOAD, message=str(exc), correlation_id=message.id)
+            await client.websocket.send(err.to_json())
+
+    async def _handle_network_link_revoke(
+        self,
+        client: Any,
+        message: SnowMessage,
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        """Revoke an authorized cross-network link and refresh Render Hub routing immediately."""
+        local_net = str(data.get("local_network_id") or "").strip().upper()
+        peer_net = str(data.get("peer_network_id") or data.get("network_id") or "").strip().upper()
+        if not local_net:
+            act = self.db_manager.get_active_network() if hasattr(self.db_manager, "get_active_network") else None
+            local_net = str((act or {}).get("network_id") or "").strip().upper()
+        revoked = False
+        if local_net and peer_net and hasattr(self.db_manager, "unlink_network"):
+            revoked = bool(self.db_manager.unlink_network(local_net, peer_net))
+            if hasattr(self.db_manager, "unlink_network"):
+                self.db_manager.unlink_network(peer_net, local_net)
+        cs = getattr(self, "core_server", None)
+        if cs is not None and hasattr(cs, "_trigger_relay_resync_safe"):
+            await cs._trigger_relay_resync_safe()
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={
+                "status": "success",
+                "action": "network_link_revoke",
+                "data": {"revoked": revoked, "local_network_id": local_net, "peer_network_id": peer_net},
+            },
+        )
+        await client.websocket.send(resp.to_json())
 
     def _is_device_full_control(self, device_id: Optional[str]) -> bool:
         """Screen sharing is strictly permitted for Full Control peers only."""
@@ -2866,6 +3293,14 @@ class SnowWebSocketServer:
         }
         if host_network_id:
             auth_data["network_id"] = host_network_id
+            if active_net:
+                auth_data["network_name"] = str(active_net.get("network_name") or "My SNOW Network")
+                auth_data["head_device_id"] = str(active_net.get("head_device_id") or active_net.get("owner_device_id") or "")
+                auth_data["head_snow_id"] = str(active_net.get("head_snow_id") or "").strip().upper()
+                auth_data["head_device_name"] = str(active_net.get("head_device_name") or "")
+            roster_snap = self._build_non_credential_roster(host_network_id)
+            if roster_snap:
+                auth_data["network_roster"] = roster_snap
 
         response = SnowMessage.create_response(
             correlation_id=message.id,
@@ -2996,6 +3431,7 @@ class SnowWebSocketServer:
                     assigned_tier = getattr(result, "assigned_trust_tier", "peer")
 
                 from snow.relay.auth import is_valid_network_id
+                from snow.security.identity import resolve_canonical_device_snow_id
                 active_net = (
                     self.db_manager.get_active_network()
                     if hasattr(self.db_manager, "get_active_network")
@@ -3005,6 +3441,19 @@ class SnowWebSocketServer:
                     str(active_net["network_id"]).strip().upper()
                     if active_net and is_valid_network_id(active_net.get("network_id"))
                     else None
+                )
+                db_path_raw = getattr(self.db_manager, "db_path", None) if self.db_manager is not None else None
+                local_key_dir = (
+                    Path(db_path_raw).parent
+                    if isinstance(db_path_raw, (str, Path))
+                    and str(db_path_raw)
+                    and str(db_path_raw) != ":memory:"
+                    and (Path(db_path_raw).parent / "device_key.json").is_file()
+                    else None
+                )
+                host_canonical_snow, _ = resolve_canonical_device_snow_id(
+                    data_dir=local_key_dir,
+                    fallback_identity=self.device_identity,
                 )
                 raw_client_net = data.get("client_network_id")
                 client_net_id: Optional[str] = (
@@ -3031,6 +3480,18 @@ class SnowWebSocketServer:
                 resp_network_id: Optional[str] = None
                 membership_proposal_id: Optional[str] = None
                 pairing_mode = str(data.get("pairing_mode") or "").strip().lower()
+                host_policy = str((active_net or {}).get("approval_policy") or "all_members").strip().lower()
+                host_head_id = str(
+                    (active_net or {}).get("head_device_id")
+                    or (active_net or {}).get("owner_device_id")
+                    or self.device_identity.device_id
+                ).strip()
+                host_head_snow = str((active_net or {}).get("head_snow_id") or "").strip().upper()
+                host_head_name = str((active_net or {}).get("head_device_name") or "").strip()
+                if not host_head_snow and host_head_id == self.device_identity.device_id:
+                    host_head_snow = host_canonical_snow
+                if not host_head_name and host_head_id == self.device_identity.device_id:
+                    host_head_name = self.device_identity.device_name
 
                 if pairing_mode == "pair_only":
                     paired_net_id = None
@@ -3038,9 +3499,39 @@ class SnowWebSocketServer:
                     net_action = "PAIR_ONLY"
                     network_conflict = False
                     resp_network_id = None
+                elif pairing_mode == "pair_device":
+                    if host_net_id is None and client_net_id is None:
+                        # Case B: Standalone + Standalone -> form 2-device canonical network with deterministic Head
+                        seed_net_id: Optional[str] = None
+                        try:
+                            from snow.security.identity import load_or_create_network_key_identity
+                            db_parent = Path(self.db_manager.db_path).parent
+                            if (db_parent / "network_key.json").is_file():
+                                seed_net_id = load_or_create_network_key_identity(data_dir=db_parent).network_id
+                        except Exception:
+                            seed_net_id = None
+                        formed = self.db_manager.ensure_active_network(
+                            network_name="My SNOW Network",
+                            owner_device_id=self.device_identity.device_id,
+                            network_id=seed_net_id,
+                            head_device_id=self.device_identity.device_id,
+                            head_snow_id=host_canonical_snow,
+                            head_device_name=self.device_identity.device_name,
+                        )
+                        paired_net_id = formed["network_id"]
+                        paired_rel = "member"
+                        net_action = "FORMED"
+                        resp_network_id = paired_net_id
+                    else:
+                        # Either or both already belong to network(s): pair cleanly as direct_peer without unsolicited merge
+                        paired_net_id = None
+                        paired_rel = "direct_peer"
+                        net_action = "PAIR_DIRECT"
+                        network_conflict = False
+                        resp_network_id = None
                 elif host_net_id is None and client_net_id is None:
-                    # Case 1: Standalone + Standalone -> form one canonical SNW-NET-XXXXXXXX shared network
-                    seed_net_id: Optional[str] = None
+                    # Case B: Standalone + Standalone -> form one canonical SNW-NET-XXXXXXXX shared network
+                    seed_net_id = None
                     try:
                         from snow.security.identity import load_or_create_network_key_identity
                         db_parent = Path(self.db_manager.db_path).parent
@@ -3052,48 +3543,72 @@ class SnowWebSocketServer:
                         network_name="My SNOW Network",
                         owner_device_id=self.device_identity.device_id,
                         network_id=seed_net_id,
+                        head_device_id=self.device_identity.device_id,
+                        head_snow_id=host_canonical_snow,
+                        head_device_name=self.device_identity.device_name,
                     )
                     paired_net_id = formed["network_id"]
                     paired_rel = "member"
                     net_action = "FORMED"
                     resp_network_id = paired_net_id
                 elif host_net_id is not None and client_net_id is None:
-                    # Case 2a: Standalone client joins existing host network
-                    existing_members = [
-                        p for p in (self.db_manager.list_paired_devices() or [])
-                        if getattr(p, "network_id", None) == host_net_id
-                        and getattr(p, "relationship", "member") == "member"
-                        and p.device_id != client_device_id
-                    ]
-                    if (
-                        pairing_mode in ("join_network", "invite_peers")
-                        and existing_members
-                        and hasattr(self.db_manager, "create_network_membership_proposal")
-                    ):
-                        prop = self.db_manager.create_network_membership_proposal(
-                            target_network_id=host_net_id,
-                            candidate_device_id=client_device_id,
-                            candidate_device_name=client_device_name,
-                            candidate_snow_id=str(data.get("snow_id") or "").strip().upper(),
-                            sponsor_device_id=self.device_identity.device_id,
-                            action_type="invite_peers" if pairing_mode == "invite_peers" else "join_network",
-                        )
-                        membership_proposal_id = prop["proposal_id"]
-                        paired_net_id = None
-                        paired_rel = "external_network"
-                        net_action = "CONSENT_PENDING"
-                        resp_network_id = None
-                    else:
+                    # Case A / C: Standalone client joins existing host network
+                    if pairing_mode == "join_network":
+                        if host_policy in ("head_only", "owner_only") and host_head_id and self.device_identity.device_id != host_head_id:
+                            head_label = host_head_name or host_head_snow or host_head_id
+                            err_head = SnowMessage.create_error(
+                                code=ErrorCode.UNAUTHORIZED,
+                                message=f"Network Head PIN required: ask {head_label} to generate the 6-digit PIN for {host_net_id}.",
+                                correlation_id=message.id,
+                            )
+                            await client.websocket.send(err_head.to_json())
+                            return
                         paired_net_id = host_net_id
                         paired_rel = "member"
                         net_action = "JOINED"
                         resp_network_id = host_net_id
+                    else:
+                        existing_members = [
+                            p for p in (self.db_manager.list_paired_devices() or [])
+                            if getattr(p, "network_id", None) == host_net_id
+                            and getattr(p, "relationship", "member") == "member"
+                            and p.device_id != client_device_id
+                        ]
+                        if (
+                            pairing_mode == "invite_peers"
+                            and existing_members
+                            and hasattr(self.db_manager, "create_network_membership_proposal")
+                        ):
+                            prop = self.db_manager.create_network_membership_proposal(
+                                target_network_id=host_net_id,
+                                candidate_device_id=client_device_id,
+                                candidate_device_name=client_device_name,
+                                candidate_snow_id=str(data.get("snow_id") or "").strip().upper(),
+                                sponsor_device_id=self.device_identity.device_id,
+                                action_type="invite_peers",
+                            )
+                            membership_proposal_id = prop["proposal_id"]
+                            paired_net_id = None
+                            paired_rel = "external_network"
+                            net_action = "CONSENT_PENDING"
+                            resp_network_id = None
+                        else:
+                            paired_net_id = host_net_id
+                            paired_rel = "member"
+                            net_action = "JOINED"
+                            resp_network_id = host_net_id
                 elif host_net_id is None and client_net_id is not None:
-                    # Case 2b: Standalone host adopts existing canonical client network
+                    # Case 2b / C: Standalone host adopts existing canonical client network (preserving Head)
+                    c_head_id = str(data.get("client_head_device_id") or client_device_id).strip()
+                    c_head_snow = str(data.get("client_head_snow_id") or data.get("snow_id") or "").strip().upper()
+                    c_head_name = str(data.get("client_head_device_name") or client_device_name or "").strip()
                     adopted = self.db_manager.ensure_active_network(
                         network_name=str(data.get("client_network_name") or "My SNOW Network"),
-                        owner_device_id=self.device_identity.device_id,
+                        owner_device_id=c_head_id or self.device_identity.device_id,
                         network_id=client_net_id,
+                        head_device_id=c_head_id or client_device_id,
+                        head_snow_id=c_head_snow,
+                        head_device_name=c_head_name,
                     )
                     paired_net_id = adopted["network_id"]
                     paired_rel = "member"
@@ -3106,51 +3621,73 @@ class SnowWebSocketServer:
                     net_action = "SAME_NETWORK"
                     resp_network_id = host_net_id
                 else:
-                    # Case 4: Different canonical networks -> explicit Merge vs Keep Separate (never silent overwrite!)
+                    # Case D (join_network): Different canonical networks -> keep BOTH IDs and link networks!
                     decision = str(data.get("network_decision") or "").strip().lower()
-                    surviving = str(data.get("surviving_network_id") or host_net_id).strip().upper()
-                    if surviving not in (host_net_id, client_net_id):
-                        surviving = host_net_id  # type: ignore[assignment]
-                    if decision == "keep_separate":
+                    if pairing_mode == "join_network" and decision != "merge":
+                        if host_policy in ("head_only", "owner_only") and host_head_id and self.device_identity.device_id != host_head_id:
+                            head_label = host_head_name or host_head_snow or host_head_id
+                            err_head = SnowMessage.create_error(
+                                code=ErrorCode.UNAUTHORIZED,
+                                message=f"Network Head PIN required: ask {head_label} to generate the 6-digit PIN to link networks.",
+                                correlation_id=message.id,
+                            )
+                            await client.websocket.send(err_head.to_json())
+                            return
+                        if hasattr(self.db_manager, "link_networks"):
+                            self.db_manager.link_networks(
+                                local_network_id=host_net_id,
+                                peer_network_id=client_net_id,
+                                peer_network_name=str(data.get("client_network_name") or client_net_id),
+                                peer_head_device_id=str(data.get("client_head_device_id") or client_device_id),
+                                peer_head_snow_id=str(data.get("client_head_snow_id") or data.get("snow_id") or ""),
+                            )
                         paired_net_id = client_net_id
                         paired_rel = "external_network"
-                        net_action = "KEEP_SEPARATE"
+                        net_action = "LINKED"
                         network_conflict = False
                         resp_network_id = host_net_id
                     else:
-                        req_tx_id = str(data.get("merge_tx_id") or "").strip() or None
-                        existing_prop = (
-                            self.db_manager.get_network_merge_proposal(req_tx_id)
-                            if req_tx_id and hasattr(self.db_manager, "get_network_merge_proposal")
-                            else None
-                        )
-                        if existing_prop is None:
-                            existing_prop = self.db_manager.propose_network_merge(
-                                tx_id=req_tx_id,
-                                source_network_id=host_net_id,  # type: ignore[arg-type]
-                                target_network_id=client_net_id,  # type: ignore[arg-type]
-                                surviving_network_id=surviving,  # type: ignore[arg-type]
-                                source_owner_device_id=self.device_identity.device_id,
-                                target_owner_device_id=client_device_id,
+                        # Legacy explicit dual-owner Merge vs Keep Separate
+                        surviving = str(data.get("surviving_network_id") or host_net_id).strip().upper()
+                        if surviving not in (host_net_id, client_net_id):
+                            surviving = host_net_id  # type: ignore[assignment]
+                        if decision == "keep_separate":
+                            paired_net_id = client_net_id
+                            paired_rel = "external_network"
+                            net_action = "KEEP_SEPARATE"
+                            network_conflict = False
+                            resp_network_id = host_net_id
+                        else:
+                            req_tx_id = str(data.get("merge_tx_id") or "").strip() or None
+                            existing_prop = (
+                                self.db_manager.get_network_merge_proposal(req_tx_id)
+                                if req_tx_id and hasattr(self.db_manager, "get_network_merge_proposal")
+                                else None
                             )
-                        merge_tx_id = existing_prop["tx_id"]
-                        # Always pair cautiously as external_network until BOTH owners explicitly confirm merge
-                        paired_net_id = client_net_id
-                        paired_rel = "external_network"
-                        network_conflict = True
-                        resp_network_id = host_net_id
-                        net_action = "DECISION_REQUIRED"
+                            if existing_prop is None:
+                                existing_prop = self.db_manager.propose_network_merge(
+                                    tx_id=req_tx_id,
+                                    source_network_id=host_net_id,  # type: ignore[arg-type]
+                                    target_network_id=client_net_id,  # type: ignore[arg-type]
+                                    surviving_network_id=surviving,  # type: ignore[arg-type]
+                                    source_owner_device_id=self.device_identity.device_id,
+                                    target_owner_device_id=client_device_id,
+                                )
+                            merge_tx_id = existing_prop["tx_id"]
+                            # Always pair cautiously as external_network until BOTH owners explicitly confirm merge
+                            paired_net_id = client_net_id
+                            paired_rel = "external_network"
+                            network_conflict = True
+                            resp_network_id = host_net_id
+                            net_action = "DECISION_REQUIRED"
 
-                        if decision == "merge" and assigned_tier == "owner" and bool(data.get("client_merge_approved")):
-                            try:
-                                # Never honor peer-supplied host_owner_approved in pair_request;
-                                # conflicting merges remain pending until local host owner approves
-                                # via authenticated local resolve_network_merge.
-                                self.db_manager.approve_network_merge(merge_tx_id, client_device_id)
-                                net_action = "MERGE_APPROVAL_REQUIRED"
-                            except Exception as merge_exc:
-                                logger.warning("Merge pre-approval skipped (%s); keeping external until resolved", merge_exc)
-                                net_action = "MERGE_APPROVAL_REQUIRED"
+                            if decision == "merge" and assigned_tier == "owner" and bool(data.get("client_merge_approved")):
+                                try:
+                                    self.db_manager.approve_network_merge(merge_tx_id, client_device_id)
+                                    net_action = "MERGE_APPROVAL_REQUIRED"
+                                except Exception as merge_exc:
+                                    logger.warning("Merge pre-approval skipped (%s); keeping external until resolved", merge_exc)
+                                    net_action = "MERGE_APPROVAL_REQUIRED"
 
                 pair_host, pair_port = parse_remote_address(getattr(client, "remote_address", None))
                 self.db_manager.insert_paired_device(
@@ -3177,17 +3714,37 @@ class SnowWebSocketServer:
                     pass
                 if resp_network_id and hasattr(self.db_manager, "add_network_membership"):
                     try:
+                        host_head_role_id = str(
+                            (self.db_manager.get_network(resp_network_id) or {}).get("head_device_id")
+                            or self.device_identity.device_id
+                        ).strip()
                         self.db_manager.add_network_membership(
                             resp_network_id,
                             self.device_identity.device_id,
-                            role="owner",
+                            role="owner" if self.device_identity.device_id == host_head_role_id else "member",
                         )
                         if paired_rel == "member":
                             self.db_manager.add_network_membership(
                                 resp_network_id,
                                 client_device_id,
-                                role="owner" if assigned_tier == "owner" else "member",
+                                role="owner" if (client_device_id == host_head_role_id or assigned_tier == "owner") else "member",
                             )
+                    except Exception:
+                        pass
+                if isinstance(data.get("client_roster"), list) and client_net_id and net_action in ("ADOPTED", "LINKED"):
+                    try:
+                        self._apply_non_credential_roster(
+                            {
+                                "network_id": client_net_id,
+                                "network_name": str(data.get("client_network_name") or client_net_id),
+                                "head_device_id": str(data.get("client_head_device_id") or client_device_id),
+                                "head_snow_id": str(data.get("client_head_snow_id") or data.get("snow_id") or ""),
+                                "head_device_name": str(data.get("client_head_device_name") or client_device_name or ""),
+                                "members": data.get("client_roster"),
+                            },
+                            adopt_as_active=False,
+                            relationship_hint="member" if net_action == "ADOPTED" else "external_network",
+                        )
                     except Exception:
                         pass
                 if resp_network_id and getattr(self, "federation_manager", None):
@@ -3232,21 +3789,8 @@ class SnowWebSocketServer:
                     timer.cancel()
 
                 from snow.network.node import build_windows_manifest
-                from snow.security.identity import resolve_canonical_device_snow_id
                 pair_profile = self._resolve_authoritative_permission_profile(client_device_id)
-                db_path_raw = getattr(self.db_manager, "db_path", None) if self.db_manager is not None else None
-                local_key_dir = (
-                    Path(db_path_raw).parent
-                    if isinstance(db_path_raw, (str, Path))
-                    and str(db_path_raw)
-                    and str(db_path_raw) != ":memory:"
-                    and (Path(db_path_raw).parent / "device_key.json").is_file()
-                    else None
-                )
-                host_canonical_snow, _ = resolve_canonical_device_snow_id(
-                    data_dir=local_key_dir,
-                    fallback_identity=self.device_identity,
-                )
+                roster_snap = self._build_non_credential_roster(resp_network_id) if resp_network_id else {}
 
                 pair_data = {
                     "device_id": self.device_identity.device_id,
@@ -3264,6 +3808,13 @@ class SnowWebSocketServer:
                 }
                 if resp_network_id:
                     pair_data["network_id"] = resp_network_id
+                    if roster_snap:
+                        pair_data["network_name"] = roster_snap.get("network_name")
+                        pair_data["head_device_id"] = roster_snap.get("head_device_id")
+                        pair_data["head_snow_id"] = roster_snap.get("head_snow_id")
+                        pair_data["head_device_name"] = roster_snap.get("head_device_name")
+                        pair_data["roster"] = roster_snap.get("members") or []
+                        pair_data["linked_networks"] = roster_snap.get("linked_networks") or []
                 if host_net_id:
                     pair_data["host_network_id"] = host_net_id
                 if client_net_id:
@@ -3282,6 +3833,14 @@ class SnowWebSocketServer:
                     },
                 )
                 await client.websocket.send(response.to_json())
+                if resp_network_id and net_action in ("FORMED", "JOINED", "ADOPTED", "LINKED"):
+                    try:
+                        await self.broadcast_network_roster_sync(
+                            resp_network_id,
+                            exclude_device_ids={client_device_id},
+                        )
+                    except Exception:
+                        pass
                 await self._trigger_core_relay_resync(
                     client_device_id=client_device_id,
                     client_cert_fp=client_cert_fp,

@@ -429,11 +429,11 @@ class TestM47BConsentEngineAndSchemaV9(unittest.IsolatedAsyncioTestCase):
             conn.close()
 
             db = DatabaseManager(db_path)
-            self.assertEqual(9, SCHEMA_VERSION)
+            self.assertEqual(11, SCHEMA_VERSION)
             v_check_conn = sqlite3.connect(str(db_path))
             v_row = v_check_conn.execute("PRAGMA user_version;").fetchone()
             v_check_conn.close()
-            self.assertEqual(9, v_row[0])
+            self.assertEqual(11, v_row[0])
             self.assertIn("SNW-NET-AAAA0001", db.get_device_network_ids("dev-a"))
             self.assertIn("SNW-NET-AAAA0001", db.get_device_network_ids("dev-b"))
 

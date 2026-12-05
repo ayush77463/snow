@@ -100,12 +100,12 @@ class Stage51ReleaseRegressionTest {
     @Test
     fun testWorkstream12VersionCodeAnd700() {
         val gradleSrc = resolveModuleFile("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("versionCode = 6"))
-        assertTrue(gradleSrc.contains("versionName = \"7.1.0\""))
+        assertTrue(gradleSrc.contains("versionCode = 9"))
+        assertTrue(gradleSrc.contains("versionName = \"7.1.3\""))
 
         val settingsScreenSrc = resolveModuleFile("src/main/java/org/snow/ui/settings/SettingsScreen.kt").readText()
-        assertTrue(settingsScreenSrc.contains("7.1.0"))
+        assertTrue(settingsScreenSrc.contains("7.1.3"))
         val snowAppSrc = resolveModuleFile("src/main/java/org/snow/ui/SnowApp.kt").readText()
-        assertTrue(snowAppSrc.contains("7.1.0"))
+        assertTrue(snowAppSrc.contains("7.1.3"))
     }
 }

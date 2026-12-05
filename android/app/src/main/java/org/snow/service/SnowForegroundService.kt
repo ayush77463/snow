@@ -400,6 +400,12 @@ class SnowForegroundService : Service() {
 
         val hubBaseForRefresh = toHttpHubBaseUrl(effectiveEndpoint)
         val stagingDir = java.io.File(applicationContext.cacheDir, "snow_relay_staging")
+        val initialFedNets = repo.getLinkedFederatedNetworkIds()
+        val initialHeadMeta = if (savedNetId.isNotBlank()) repo.getLocalNetworkHeadMeta(savedNetId) else emptyMap()
+        val initialHeadDev = (initialHeadMeta["head_device_id"] as? String)?.trim().orEmpty()
+        val initialHeadSnow = (initialHeadMeta["head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
+        val initialHeadName = (initialHeadMeta["head_device_name"] as? String)?.trim().orEmpty()
+        val initialIsHead = initialHeadDev.isNotBlank() && initialHeadDev.equals(deviceId, ignoreCase = true)
         val configured = org.snow.network.RelayClient(
             relayUrl = effectiveEndpoint,
             deviceId = deviceId,
@@ -415,7 +421,12 @@ class SnowForegroundService : Service() {
             usePublicCaForOuterRelay = usePublicCaOuter,
             snowId = localSnowId,
             networkIds = allNetworkIds,
-            peerSnowIds = peerSnowIds
+            peerSnowIds = peerSnowIds,
+            federatedNetworkIds = initialFedNets,
+            headDeviceId = initialHeadDev,
+            headSnowId = initialHeadSnow,
+            headDeviceName = initialHeadName,
+            isNetworkHead = initialIsHead
         ).apply {
             keyManagers = localKeyManagers
             cacheStagingDir = stagingDir
@@ -423,13 +434,24 @@ class SnowForegroundService : Service() {
                 val curNets = repo.getAllEffectiveNetworkIds()
                 val primNet = curNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
                 val curPeers = repo.getAllPairedPeerSnowIds()
-                val freshTok = acquireDeviceHubSessionToken(hubBaseForRefresh, primNet, curNets, curPeers)
+                val curFeds = repo.getLinkedFederatedNetworkIds()
+                val hMeta = if (primNet.isNotBlank()) repo.getLocalNetworkHeadMeta(primNet) else emptyMap()
+                val hDev = (hMeta["head_device_id"] as? String)?.trim().orEmpty()
+                val hSnow = (hMeta["head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
+                val hName = (hMeta["head_device_name"] as? String)?.trim().orEmpty()
+                val isH = hDev.isNotBlank() && hDev.equals(deviceId, ignoreCase = true)
+                val freshTok = acquireDeviceHubSessionToken(hubBaseForRefresh, primNet, curNets, curPeers, curFeds)
                 freshTok?.let {
                     org.snow.network.HubSessionAuthMaterial(
                         hubToken = it,
                         networkId = primNet,
                         networkIds = curNets,
-                        peerSnowIds = curPeers
+                        peerSnowIds = curPeers,
+                        federatedNetworkIds = curFeds,
+                        headDeviceId = hDev,
+                        headSnowId = hSnow,
+                        headDeviceName = hName,
+                        isNetworkHead = isH
                     )
                 }
             }
@@ -455,6 +477,9 @@ class SnowForegroundService : Service() {
                     "transport_mode_sync" -> {
                         val syncRes = repo.handleInboundTransportModeSync(sourceId, enriched)
                         syncRes to null
+                    }
+                    "network_roster_sync", "network_head_transfer", "network_link_revoke" -> {
+                        repo.handleInboundNetworkControlAction(sourceId, action, enriched)
                     }
                     "desktop_file_stage_download", "file_stage_download", "clipboard_buffer_list", "clipboard_buffer_get" -> {
                         peerHostManager.clipboardBufferListProvider = { limit ->
@@ -504,7 +529,8 @@ class SnowForegroundService : Service() {
         hubHttpBase: String,
         networkId: String,
         networkIds: List<String> = SnowUiRepository.getInstance(applicationContext).getAllEffectiveNetworkIds(),
-        peerSnowIds: List<String> = SnowUiRepository.getInstance(applicationContext).getAllPairedPeerSnowIds()
+        peerSnowIds: List<String> = SnowUiRepository.getInstance(applicationContext).getAllPairedPeerSnowIds(),
+        federatedNetworkIds: List<String> = SnowUiRepository.getInstance(applicationContext).getLinkedFederatedNetworkIds()
     ): String? = withContext(Dispatchers.IO) {
         val cleanBase = hubHttpBase.trim().trimEnd('/')
         if (!cleanBase.startsWith("https://") && !cleanBase.startsWith("http://")) {
@@ -516,6 +542,7 @@ class SnowForegroundService : Service() {
             val cleanNet = networkId.trim().uppercase()
             val cleanNets = org.snow.security.DeviceKeyIdentity.normalizeNetworkIds(networkIds, primaryNetworkId = cleanNet)
             val cleanPeers = org.snow.security.DeviceKeyIdentity.normalizePeerSnowIds(peerSnowIds, selfSnowId = devKey.snowId)
+            val cleanFeds = org.snow.security.DeviceKeyIdentity.normalizeFederatedNetworkIds(federatedNetworkIds)
             val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
             val chBody = org.json.JSONObject().apply {
@@ -525,6 +552,7 @@ class SnowForegroundService : Service() {
                 if (cleanNet.isNotEmpty()) put("network_id", cleanNet)
                 if (cleanNets.isNotEmpty()) put("network_ids", org.json.JSONArray(cleanNets))
                 if (cleanPeers.isNotEmpty()) put("peer_snow_ids", org.json.JSONArray(cleanPeers))
+                if (cleanFeds.isNotEmpty()) put("federated_network_ids", org.json.JSONArray(cleanFeds))
             }
             val chReq = okhttp3.Request.Builder()
                 .url("$cleanBase/v1/hub/challenge")
@@ -551,7 +579,8 @@ class SnowForegroundService : Service() {
                 networkId = cleanNet,
                 audience = audience,
                 networkIds = if (cleanNets.isNotEmpty()) cleanNets else null,
-                peerSnowIds = if (cleanPeers.isNotEmpty()) cleanPeers else null
+                peerSnowIds = if (cleanPeers.isNotEmpty()) cleanPeers else null,
+                federatedNetworkIds = if (cleanFeds.isNotEmpty()) cleanFeds else null
             )
             val sessBody = org.json.JSONObject().apply {
                 put("challenge_id", challengeId)
@@ -562,6 +591,7 @@ class SnowForegroundService : Service() {
                 if (cleanNet.isNotEmpty()) put("network_id", cleanNet)
                 if (cleanNets.isNotEmpty()) put("network_ids", org.json.JSONArray(cleanNets))
                 if (cleanPeers.isNotEmpty()) put("peer_snow_ids", org.json.JSONArray(cleanPeers))
+                if (cleanFeds.isNotEmpty()) put("federated_network_ids", org.json.JSONArray(cleanFeds))
             }
             val sessReq = okhttp3.Request.Builder()
                 .url("$cleanBase/v1/hub/session")
@@ -580,7 +610,7 @@ class SnowForegroundService : Service() {
                     relayPrefs.edit()
                         .putString(PREF_RELAY_HUB_TOKEN, tok)
                         .putLong(PREF_RELAY_HUB_TOKEN_EXPIRES_AT, clockMsProvider() + ttlSec * 1000L)
-                        .putString("relay_routing_digest", "${cleanNets.joinToString(",")}|${cleanPeers.joinToString(",")}")
+                        .putString("relay_routing_digest", "${cleanNets.joinToString(",")}|${cleanPeers.joinToString(",")}|${cleanFeds.joinToString(",")}")
                         .apply {
                             if (cleanNet.isNotEmpty()) putString(PREF_RELAY_NETWORK_ID, cleanNet)
                         }
@@ -641,7 +671,14 @@ class SnowForegroundService : Service() {
         val repo = SnowUiRepository.getInstance(applicationContext)
         val desiredNets = repo.getAllEffectiveNetworkIds()
         val desiredPeers = repo.getAllPairedPeerSnowIds()
+        val desiredFeds = repo.getLinkedFederatedNetworkIds()
         val primNet = desiredNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
+        val localDevId = DeviceIdentity.getOrCreate(applicationContext).deviceId
+        val headMeta = if (primNet.isNotBlank()) repo.getLocalNetworkHeadMeta(primNet) else emptyMap()
+        val hDev = (headMeta["head_device_id"] as? String)?.trim().orEmpty()
+        val hSnow = (headMeta["head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
+        val hName = (headMeta["head_device_name"] as? String)?.trim().orEmpty()
+        val isHead = hDev.isNotBlank() && hDev.equals(localDevId, ignoreCase = true)
 
         if (existing != null &&
             existing.bootstrapToken.isBlank() &&
@@ -651,9 +688,9 @@ class SnowForegroundService : Service() {
             relayConnectJob?.cancel()
             relayConnectJob = serviceScope.launch(Dispatchers.IO) {
                 val hubBase = toHttpHubBaseUrl(effectiveEndpoint)
-                val needsRefresh = existing.needsRoutingRefresh(desiredNets, desiredPeers)
+                val needsRefresh = existing.needsRoutingRefresh(desiredNets, desiredPeers, desiredFeds)
                 val freshTok = if (hubBase.isNotBlank()) {
-                    acquireDeviceHubSessionToken(hubBase, primNet, desiredNets, desiredPeers)
+                    acquireDeviceHubSessionToken(hubBase, primNet, desiredNets, desiredPeers, desiredFeds)
                 } else null
                 val ok = if (needsRefresh || !freshTok.isNullOrBlank()) {
                     existing.refreshRoutingOnHub(
@@ -661,7 +698,12 @@ class SnowForegroundService : Service() {
                         networkId = primNet,
                         networkIds = desiredNets,
                         peerSnowIds = desiredPeers,
-                        timeoutMs = 8_000L
+                        timeoutMs = 8_000L,
+                        federatedNetworkIds = desiredFeds,
+                        headDeviceId = hDev,
+                        headSnowId = hSnow,
+                        headDeviceName = hName,
+                        isNetworkHead = isHead
                     )
                 } else {
                     true
@@ -744,7 +786,14 @@ class SnowForegroundService : Service() {
         val repo = SnowUiRepository.getInstance(applicationContext)
         val allNets = repo.getAllEffectiveNetworkIds()
         val allPeers = repo.getAllPairedPeerSnowIds()
+        val allFeds = repo.getLinkedFederatedNetworkIds()
         val netId = allNets.firstOrNull() ?: resolveTargetNetworkIdForRelay()
+        val localDevId = DeviceIdentity.getOrCreate(applicationContext).deviceId
+        val headMeta = if (netId.isNotBlank()) repo.getLocalNetworkHeadMeta(netId) else emptyMap()
+        val hDev = (headMeta["head_device_id"] as? String)?.trim().orEmpty()
+        val hSnow = (headMeta["head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
+        val hName = (headMeta["head_device_name"] as? String)?.trim().orEmpty()
+        val isHead = hDev.isNotBlank() && hDev.equals(localDevId, ignoreCase = true)
         val desiredTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
         val hubBase = toHttpHubBaseUrl(effectiveEndpoint)
 
@@ -755,9 +804,9 @@ class SnowForegroundService : Service() {
             existing.reachabilityState.value == org.snow.network.ReachabilityState.ONLINE_RELAYED
         ) {
             val startMs = clockMsProvider()
-            val needsRefresh = existing.needsRoutingRefresh(allNets, allPeers)
+            val needsRefresh = existing.needsRoutingRefresh(allNets, allPeers, allFeds)
             val freshTok = if (hubBase.isNotBlank()) {
-                acquireDeviceHubSessionToken(hubBase, netId, allNets, allPeers)
+                acquireDeviceHubSessionToken(hubBase, netId, allNets, allPeers, allFeds)
             } else null
             val routingOk = if (needsRefresh || !freshTok.isNullOrBlank()) {
                 existing.refreshRoutingOnHub(
@@ -765,7 +814,12 @@ class SnowForegroundService : Service() {
                     networkId = netId,
                     networkIds = allNets,
                     peerSnowIds = allPeers,
-                    timeoutMs = timeoutMs.coerceAtLeast(1_500L)
+                    timeoutMs = timeoutMs.coerceAtLeast(1_500L),
+                    federatedNetworkIds = allFeds,
+                    headDeviceId = hDev,
+                    headSnowId = hSnow,
+                    headDeviceName = hName,
+                    isNetworkHead = isHead
                 )
             } else {
                 true
@@ -993,6 +1047,18 @@ class SnowForegroundService : Service() {
         peerHostManager.onInboundClipboardUpdate = { callerId, action, data ->
             repo.onInboundPeerClipboardEvent(callerId, action, data)
         }
+        peerHostManager.hostNetworkMetaProvider = {
+            repo.getLocalNetworkHeadMeta()
+        }
+        peerHostManager.federatedNetworkIdsProvider = {
+            repo.getLinkedFederatedNetworkIds()
+        }
+        peerHostManager.onNetworkNegotiationOutcomeCallback = { outcome ->
+            repo.handleHostNegotiationOutcome(outcome)
+        }
+        peerHostManager.networkControlHandler = { action, callerId, data ->
+            repo.handleInboundNetworkControlAction(callerId, action, data)
+        }
         val success = peerHostManager.enableHostMode(
             port = org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT,
             tokenStorage = tokenStorage,
@@ -1066,17 +1132,25 @@ class SnowForegroundService : Service() {
         org.snow.ui.SnowUiRepository.getInstance(applicationContext).bindService(this)
         client.requestDispatcher = { action, data ->
             val targetId = client.activeTargetDeviceId()
-            if (action.trim().equals("transport_mode_sync", ignoreCase = true)) {
-                val repoRef = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
-                val syncRes = repoRef.handleInboundTransportModeSync(targetId ?: client.currentTargetHost, data ?: emptyMap())
-                syncRes to null
-            } else {
-                capabilityDispatcher.dispatch(
-                    action = action,
-                    data = data,
-                    serverHost = client.currentTargetHost,
-                    defaultTransferPort = org.snow.ui.SnowUiRepository.getInstance(applicationContext).resolveActiveTransferPort(targetId)
-                )
+            val normAct = action.trim().lowercase(java.util.Locale.ROOT)
+            when (normAct) {
+                "transport_mode_sync" -> {
+                    val repoRef = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                    val syncRes = repoRef.handleInboundTransportModeSync(targetId ?: client.currentTargetHost, data ?: emptyMap())
+                    syncRes to null
+                }
+                "network_roster_sync", "network_head_transfer", "network_link_revoke" -> {
+                    val repoRef = org.snow.ui.SnowUiRepository.getInstance(applicationContext)
+                    repoRef.handleInboundNetworkControlAction(targetId ?: client.currentTargetHost, normAct, data ?: emptyMap())
+                }
+                else -> {
+                    capabilityDispatcher.dispatch(
+                        action = action,
+                        data = data,
+                        serverHost = client.currentTargetHost,
+                        defaultTransferPort = org.snow.ui.SnowUiRepository.getInstance(applicationContext).resolveActiveTransferPort(targetId)
+                    )
+                }
             }
         }
         androidRemoteMcpController.startIfEnabled()

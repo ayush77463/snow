@@ -693,6 +693,7 @@ fun SnowApp(
                                 }
                             },
                             networks = networksList,
+                            localDeviceId = repository.identity.deviceId,
                             onUpdateNetworkPolicy = { netId, policy ->
                                 repository.setNetworkApprovalPolicy(netId, policy) { _, msg ->
                                     if (!msg.isNullOrBlank()) {
@@ -702,6 +703,20 @@ fun SnowApp(
                             },
                             onProposeNetworkMember = { netId, devId ->
                                 repository.createMembershipProposal(netId, devId) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onTransferNetworkHead = { netId, targetDevId ->
+                                repository.transferNetworkHead(netId, targetDevId) { _, msg ->
+                                    if (!msg.isNullOrBlank()) {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onUnlinkNetwork = { localNetId, peerNetId ->
+                                repository.unlinkNetwork(localNetId, peerNetId) { _, msg ->
                                     if (!msg.isNullOrBlank()) {
                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     }
@@ -1013,7 +1028,7 @@ fun SnowApp(
                                 repository.checkAppUpdate { info ->
                                     isCheckingUpdate = false
                                     updateInfo = info
-                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.0 • Up to date"
+                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.3 • Up to date"
                                 }
                             },
                             updateStatusText = appUpdateStatusText,

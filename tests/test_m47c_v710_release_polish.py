@@ -488,16 +488,16 @@ class TestM47CMcp68ToolsMutexAndVersion(unittest.TestCase):
         import snow
         from snow.core.config import CoreConfig
 
-        self.assertEqual(snow.__version__, "7.1.0")
-        self.assertEqual(CoreConfig().version, "7.1.0")
+        self.assertEqual(snow.__version__, "7.1.3")
+        self.assertEqual(CoreConfig().version, "7.1.3")
 
         iss = (REPO_ROOT / "packaging" / "windows" / "snow_setup.iss").read_text(encoding="utf-8")
-        self.assertIn("7.1.0", iss)
+        self.assertIn("7.1.3", iss)
         self.assertIn("PrepareToInstall", iss)
 
         gradle = (REPO_ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn("versionCode = 6", gradle)
-        self.assertIn('versionName = "7.1.0"', gradle)
+        self.assertIn("versionCode = 9", gradle)
+        self.assertIn('versionName = "7.1.3"', gradle)
 
 
 class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):
@@ -588,7 +588,7 @@ class TestV710ClosureAuditFixesAndCompositeTools(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             db = DatabaseManager(Path(tmp) / "wf.db")
-            self.assertEqual(SCHEMA_VERSION, 9)
+            self.assertEqual(SCHEMA_VERSION, 11)
             conn = sqlite3.connect(db.db_path)
             try:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -1412,7 +1412,7 @@ class TestTrack1OptimizationAndHardening(unittest.TestCase):
             sm = TransferStorageManager(root_dir=tmp / "transfers")
             srv = SnowHttpTransferServer(CoreConfig(auth_required=True), db, TransferManager(), sm)
 
-            apk_path = tmp / "SNOW-Mobile-7.1.0.apk"
+            apk_path = tmp / "SNOW-Mobile-7.1.3.apk"
             apk_path.write_bytes(b"PK\x03\x04apk-v1")
             srv._get_staged_apk_path = lambda: apk_path  # type: ignore[method-assign]
 

@@ -123,6 +123,9 @@ fun DevicesScreen(
     networks: List<org.snow.ui.SnowNetworkSummary> = emptyList(),
     onUpdateNetworkPolicy: (networkId: String, policy: String) -> Unit = { _, _ -> },
     onProposeNetworkMember: (networkId: String, deviceId: String) -> Unit = { _, _ -> },
+    localDeviceId: String = "",
+    onTransferNetworkHead: (networkId: String, targetDeviceId: String) -> Unit = { _, _ -> },
+    onUnlinkNetwork: (localNetworkId: String, peerNetworkId: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSnowColors.current
@@ -178,6 +181,21 @@ fun DevicesScreen(
                             color = colors.textMuted
                         )
                         displayNetworks.forEach { net ->
+                            val isLocalHead = net.headDeviceId.isNotBlank() &&
+                                localDeviceId.isNotBlank() &&
+                                net.headDeviceId.equals(localDeviceId, ignoreCase = true)
+                            val headDisplay = when {
+                                isLocalHead -> "You (${net.headDeviceName.ifBlank { "This Device" }})"
+                                net.headDeviceName.isNotBlank() -> net.headDeviceName
+                                net.headSnowId.isNotBlank() -> net.headSnowId
+                                net.headDeviceId.isNotBlank() -> net.headDeviceId
+                                else -> "Unassigned"
+                            }
+                            val policyLabel = when (net.approvalPolicy) {
+                                "head_only" -> "Head Only"
+                                "owner_only" -> "Owner Only"
+                                else -> "All Members Vote"
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -185,12 +203,12 @@ fun DevicesScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = net.networkId,
+                                        text = if (net.networkName.isNotBlank()) "${net.networkId} • ${net.networkName}" else net.networkId,
                                         style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                         color = colors.accentCyan
                                     )
                                     Text(
-                                        text = "${net.memberDeviceIds.size} peer(s) • Policy: ${if (net.approvalPolicy == "owner_only") "Owner Only" else "All Members Vote"}",
+                                        text = "${net.memberDeviceIds.size} peer(s) • Head: $headDisplay • $policyLabel",
                                         style = SnowTypography.bodySmall,
                                         color = colors.textSecondary
                                     )
@@ -198,14 +216,59 @@ fun DevicesScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TrustTierPill(
                                         label = "All Vote",
-                                        selected = net.approvalPolicy != "owner_only",
+                                        selected = net.approvalPolicy == "all_members",
                                         onClick = { onUpdateNetworkPolicy(net.networkId, "all_members") }
+                                    )
+                                    TrustTierPill(
+                                        label = "Head",
+                                        selected = net.approvalPolicy == "head_only",
+                                        onClick = { onUpdateNetworkPolicy(net.networkId, "head_only") }
                                     )
                                     TrustTierPill(
                                         label = "Owner",
                                         selected = net.approvalPolicy == "owner_only",
                                         onClick = { onUpdateNetworkPolicy(net.networkId, "owner_only") }
                                     )
+                                }
+                            }
+                            if (isLocalHead && net.memberDeviceIds.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    net.memberDeviceIds.filterNot {
+                                        it.equals(localDeviceId, ignoreCase = true)
+                                    }.take(3).forEach { memId ->
+                                        val memName = savedDevices.firstOrNull {
+                                            it.deviceId.equals(memId, ignoreCase = true)
+                                        }?.deviceName ?: memId.take(10)
+                                        TrustTierPill(
+                                            label = "Transfer Head → ${memName.take(12)}",
+                                            selected = false,
+                                            onClick = { onTransferNetworkHead(net.networkId, memId) }
+                                        )
+                                    }
+                                }
+                            }
+                            if (net.linkedNetworks.isNotEmpty()) {
+                                net.linkedNetworks.forEach { lnk ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Linked: ${lnk.peerNetworkId}${if (lnk.peerNetworkName.isNotBlank()) " (${lnk.peerNetworkName})" else ""}",
+                                            style = SnowTypography.bodySmall,
+                                            color = colors.textSecondary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TrustTierPill(
+                                            label = "Unlink",
+                                            selected = false,
+                                            onClick = { onUnlinkNetwork(net.networkId, lnk.peerNetworkId) }
+                                        )
+                                    }
                                 }
                             }
                             val inviteCandidates = savedDevices.filter { dev ->

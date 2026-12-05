@@ -58,6 +58,7 @@ class DeviceKeyIdentity private constructor(
     fun verifyOwnSignature(message: ByteArray, signatureB64: String): Boolean =
         verifyEd25519Signature(publicKeyB64, message, signatureB64)
 
+    @JvmOverloads
     fun signDeviceHubChallenge(
         challengeId: String,
         nonce: String,
@@ -66,7 +67,8 @@ class DeviceKeyIdentity private constructor(
         networkId: String = "",
         audience: String = "render-hub-tunnel",
         networkIds: List<String>? = null,
-        peerSnowIds: List<String>? = null
+        peerSnowIds: List<String>? = null,
+        federatedNetworkIds: List<String>? = null
     ): String {
         val canonicalMsg = canonicalDeviceHubChallengeMessage(
             challengeId = challengeId,
@@ -78,7 +80,8 @@ class DeviceKeyIdentity private constructor(
             networkId = networkId,
             audience = audience,
             networkIds = networkIds,
-            peerSnowIds = peerSnowIds
+            peerSnowIds = peerSnowIds,
+            federatedNetworkIds = federatedNetworkIds
         )
         return signMessage(canonicalMsg)
     }
@@ -133,6 +136,15 @@ class DeviceKeyIdentity private constructor(
             peerSnowIds?.forEach { raw ->
                 val cand = raw.trim().uppercase(Locale.ROOT)
                 if (cand.isNotEmpty() && cand != cleanSelf && SNOW_ID_REGEX.matches(cand)) out.add(cand)
+            }
+            return out.toList()
+        }
+
+        fun normalizeFederatedNetworkIds(federatedNetworkIds: List<String>? = null): List<String> {
+            val out = sortedSetOf<String>()
+            federatedNetworkIds?.forEach { raw ->
+                val cand = raw.trim().uppercase(Locale.ROOT)
+                if (NETWORK_ID_REGEX.matches(cand)) out.add(cand)
             }
             return out.toList()
         }
@@ -193,6 +205,7 @@ class DeviceKeyIdentity private constructor(
         fun deriveSnowIdFromPublicKeyB64(pubkeyB64: String): String =
             deriveSnowIdFromPublicKey(decodeEd25519Pubkey(pubkeyB64))
 
+        @JvmOverloads
         fun canonicalDeviceHubChallengeMessage(
             challengeId: String,
             nonce: String,
@@ -203,13 +216,15 @@ class DeviceKeyIdentity private constructor(
             networkId: String = "",
             audience: String = "render-hub-tunnel",
             networkIds: List<String>? = null,
-            peerSnowIds: List<String>? = null
+            peerSnowIds: List<String>? = null,
+            federatedNetworkIds: List<String>? = null
         ): ByteArray {
             val canonicalPub = encodeEd25519Pubkey(decodeEd25519Pubkey(publicKeyB64))
             val cleanSnow = snowId.trim().uppercase(Locale.ROOT)
             val cleanNet = networkId.trim().uppercase(Locale.ROOT)
             val normalizedNets = normalizeNetworkIds(networkIds, primaryNetworkId = cleanNet)
             val normalizedPeers = normalizePeerSnowIds(peerSnowIds, selfSnowId = cleanSnow)
+            val normalizedFeds = normalizeFederatedNetworkIds(federatedNetworkIds)
             val fields = mutableListOf(
                 "snow-device-hub-v1",
                 challengeId.trim(),
@@ -222,11 +237,15 @@ class DeviceKeyIdentity private constructor(
                 audience.trim().ifBlank { "render-hub-tunnel" }
             )
             val includeNets = normalizedNets.size > 1 ||
-                (normalizedNets.size == 1 && normalizedNets[0] != cleanNet && networkIds != null)
+                (normalizedNets.size == 1 && normalizedNets[0] != cleanNet && networkIds != null) ||
+                normalizedFeds.isNotEmpty()
             if (includeNets || normalizedPeers.isNotEmpty()) {
                 fields.add(normalizedNets.joinToString(","))
-                if (normalizedPeers.isNotEmpty()) {
+                if (normalizedPeers.isNotEmpty() || normalizedFeds.isNotEmpty()) {
                     fields.add(normalizedPeers.joinToString(","))
+                    if (normalizedFeds.isNotEmpty()) {
+                        fields.add(normalizedFeds.joinToString(","))
+                    }
                 }
             }
             for (f in fields) {

@@ -49,7 +49,17 @@ data class NetworkNegotiationOutcome(
     val effectiveHostNetworkId: String?,
     val peerNetworkId: String?,
     val mergeTxId: String? = null,
-    val survivingNetworkId: String? = null
+    val survivingNetworkId: String? = null,
+    val networkName: String? = null,
+    val headDeviceId: String? = null,
+    val headSnowId: String? = null,
+    val headDeviceName: String? = null,
+    val peerNetworkName: String? = null,
+    val peerHeadDeviceId: String? = null,
+    val peerHeadSnowId: String? = null,
+    val peerHeadDeviceName: String? = null,
+    val roster: List<Map<String, Any?>> = emptyList(),
+    val linkedNetworks: List<Map<String, Any?>> = emptyList()
 )
 
 data class NetworkMergeCommandResult(
@@ -88,7 +98,7 @@ data class PeerAuthEvent(
  * 5. Bounded memory and frame sizes (max 64KB per frame).
  * 6. Supports TLS 1.2+ via [DefaultSSLWebSocketServerFactory].
  */
-class AndroidPeerHostServer(
+class AndroidPeerHostServer @JvmOverloads constructor(
     val requestedPort: Int = 8767,
     private val tokenStorage: TokenStorage,
     private val dispatcher: AndroidCapabilityDispatcher,
@@ -107,7 +117,9 @@ class AndroidPeerHostServer(
     private val onNetworkNegotiated: ((NetworkNegotiationOutcome) -> Unit)? = null,
     private val mergeDecisionHandler: ((txId: String, decision: String, actingDeviceId: String) -> NetworkMergeCommandResult)? = null,
     private val perDeviceProfileProvider: ((String) -> String?)? = null,
-    private val secondaryTokenStorage: TokenStorage? = null
+    private val secondaryTokenStorage: TokenStorage? = null,
+    private val hostNetworkMetaProvider: (() -> Map<String, Any?>)? = null,
+    private val networkControlHandler: ((action: String, callerDeviceId: String, data: Map<String, Any?>) -> Pair<Map<String, Any?>?, SnowError?>)? = null
 ) {
     companion object {
         private const val TAG = "AndroidPeerHostServer"
@@ -378,6 +390,36 @@ class AndroidPeerHostServer(
         return if (clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) clean else null
     }
 
+    private fun sanitizeNonCredentialRoster(raw: Any?): List<Map<String, Any?>> {
+        val list = raw as? List<*> ?: return emptyList()
+        val allowedKeys = setOf("device_id", "snow_id", "device_name", "device_type", "platform", "is_online", "is_head", "network_id")
+        return list.mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            val devId = (m["device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            linkedMapOf<String, Any?>("device_id" to devId).apply {
+                for ((kRaw, v) in m) {
+                    val k = kRaw?.toString() ?: continue
+                    if (k in allowedKeys && k != "device_id" && v != null) {
+                        put(k, v)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildSelfRosterMember(netId: String, headDevId: String): Map<String, Any?> {
+        val modelName = (android.os.Build.MODEL ?: "Android Peer").takeIf { it.isNotBlank() } ?: localDeviceId
+        return linkedMapOf<String, Any?>(
+            "device_id" to localDeviceId,
+            "snow_id" to (hostSnowId ?: ""),
+            "device_name" to modelName,
+            "device_type" to "android",
+            "is_online" to true,
+            "is_head" to headDevId.equals(localDeviceId, ignoreCase = true),
+            "network_id" to netId
+        )
+    }
+
     /**
      * Execute a `pair_request` map directly (used for both WebSocket peers and standby Render Hub relay).
      * Never honors client-supplied `host_owner_approved` or `trust_tier`.
@@ -400,6 +442,19 @@ class AndroidPeerHostServer(
         val pin = (data["pin"] as? String) ?: (data["pairing_pin"] as? String)
         val peerId = (data["device_id"] as? String)?.trim()
         val peerName = (data["device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerId ?: "Android Peer"
+        val earlyPairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase().orEmpty()
+        val earlyTargetNet = (data["target_network_id"] as? String)?.trim()?.uppercase().orEmpty()
+
+        if ((earlyPairingMode == "pair_device" || earlyPairingMode == "pair_only") &&
+            earlyTargetNet.startsWith("SNW-NET-")
+        ) {
+            return PairExecutionResult(
+                error = SnowError(
+                    code = ErrorCode.INVALID_PAYLOAD,
+                    message = "INVALID_PAIRING_MODE: Network IDs (SNW-NET-*) require Join Network mode."
+                )
+            )
+        }
 
         if (peerId.isNullOrBlank()) {
             return PairExecutionResult(
@@ -465,10 +520,40 @@ class AndroidPeerHostServer(
         val rawClientNet = (data["client_network_id"] as? String)?.trim()?.uppercase()
         val clientNetId = rawClientNet?.takeIf { AndroidPeerHostManager.isValidCanonicalNetworkId(it) }
         val decision = (data["network_decision"] as? String)?.trim()?.lowercase()
-        val pairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase() ?: "join_network"
+        val pairingMode = (data["pairing_mode"] as? String)?.trim()?.lowercase().orEmpty()
         val reqTxId = (data["merge_tx_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
         // Never honor client-supplied host_owner_approved or trust_tier in incoming pair_request.
         val assignedTier = "peer"
+
+        val localHostName = (android.os.Build.MODEL ?: "Android Peer").takeIf { it.isNotBlank() } ?: localDeviceId
+        val hostMeta = hostNetworkMetaProvider?.invoke().orEmpty()
+        val hostApprovalPolicy = (hostMeta["approval_policy"] as? String)?.trim()?.lowercase() ?: "all_members"
+        val hostNetName = (hostMeta["network_name"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        val existingHeadDev = (hostMeta["head_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: localDeviceId
+        val existingHeadSnow = (hostMeta["head_snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: hostSnowId
+        val existingHeadName = (hostMeta["head_device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: localHostName
+
+        if (pairingMode == "join_network" && hostNetId != null &&
+            (hostApprovalPolicy == "head_only" || hostApprovalPolicy == "owner_only") &&
+            !existingHeadDev.equals(localDeviceId, ignoreCase = true)
+        ) {
+            return PairExecutionResult(
+                error = SnowError(
+                    code = ErrorCode.UNAUTHORIZED,
+                    message = "HEAD_APPROVAL_REQUIRED: Ask Network Head ($existingHeadName) to approve or share a Join PIN/QR."
+                ),
+                peerId = peerId
+            )
+        }
+
+        val clientNetName = (data["client_network_name"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        val clientHeadDev = (data["client_head_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerId
+        val clientHeadSnow = (data["client_head_snow_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: peerSnowId
+        val clientHeadName = (data["client_head_device_name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: peerName
+        val sanitizedClientRoster = sanitizeNonCredentialRoster(data["client_roster"])
+        val existingHostRoster = sanitizeNonCredentialRoster(hostMeta["members"])
+        @Suppress("UNCHECKED_CAST")
+        val existingLinkedNets = (hostMeta["linked_networks"] as? List<Map<String, Any?>>)?.toMutableList() ?: mutableListOf()
 
         var relationship = "member"
         var netAction = "FORMED"
@@ -477,6 +562,16 @@ class AndroidPeerHostServer(
         var respNetworkId: String?
         var effectiveHostNetworkId = hostNetId
         var pairedNetId: String?
+        var respNetName: String? = hostNetName
+        var respHeadDev: String? = existingHeadDev
+        var respHeadSnow: String? = existingHeadSnow
+        var respHeadName: String? = existingHeadName
+        var outRoster: MutableList<Map<String, Any?>> = existingHostRoster.toMutableList()
+        var outLinkedNets: MutableList<Map<String, Any?>> = existingLinkedNets
+        var outPeerNetName: String? = null
+        var outPeerHeadDev: String? = null
+        var outPeerHeadSnow: String? = null
+        var outPeerHeadName: String? = null
 
         if (pairingMode == "pair_only") {
             relationship = "direct_peer"
@@ -484,6 +579,30 @@ class AndroidPeerHostServer(
             networkConflict = false
             respNetworkId = null
             pairedNetId = null
+            respNetName = null
+            respHeadDev = null
+            respHeadSnow = null
+            respHeadName = null
+        } else if (pairingMode == "pair_device") {
+            if (hostNetId == null && clientNetId == null) {
+                val formedId = AndroidPeerHostManager.generateCanonicalNetworkId()
+                effectiveHostNetworkId = formedId
+                dynamicHostNetworkId = formedId
+                respNetworkId = formedId
+                pairedNetId = formedId
+                netAction = "FORMED"
+                respNetName = "SNOW Network ($localHostName)"
+                respHeadDev = localDeviceId
+                respHeadSnow = hostSnowId
+                respHeadName = localHostName
+            } else {
+                // Case A: either device already belongs to an active network -> direct P2P pair, zero modal/overwrite
+                relationship = "direct_peer"
+                netAction = "PAIR_DIRECT"
+                networkConflict = false
+                respNetworkId = hostNetId
+                pairedNetId = null
+            }
         } else if (hostNetId == null && clientNetId == null) {
             val formedId = AndroidPeerHostManager.generateCanonicalNetworkId()
             effectiveHostNetworkId = formedId
@@ -491,20 +610,33 @@ class AndroidPeerHostServer(
             respNetworkId = formedId
             pairedNetId = formedId
             netAction = "FORMED"
+            respNetName = "SNOW Network ($localHostName)"
+            respHeadDev = localDeviceId
+            respHeadSnow = hostSnowId
+            respHeadName = localHostName
         } else if (hostNetId != null && clientNetId == null) {
             respNetworkId = hostNetId
             pairedNetId = hostNetId
             netAction = "JOINED"
+            respNetName = hostNetName ?: "SNOW Network ($existingHeadName)"
         } else if (hostNetId == null && clientNetId != null) {
             effectiveHostNetworkId = clientNetId
             dynamicHostNetworkId = clientNetId
             respNetworkId = clientNetId
             pairedNetId = clientNetId
             netAction = "ADOPTED"
+            respNetName = clientNetName ?: "SNOW Network ($clientHeadName)"
+            respHeadDev = clientHeadDev
+            respHeadSnow = clientHeadSnow
+            respHeadName = clientHeadName
+            if (sanitizedClientRoster.isNotEmpty()) {
+                outRoster = sanitizedClientRoster.toMutableList()
+            }
         } else if (hostNetId == clientNetId) {
             respNetworkId = hostNetId
             pairedNetId = hostNetId
             netAction = "SAME_NETWORK"
+            respNetName = hostNetName ?: "SNOW Network ($existingHeadName)"
         } else {
             val safeHostNet = hostNetId!!
             val safeClientNet = clientNetId!!
@@ -514,7 +646,29 @@ class AndroidPeerHostServer(
             } else {
                 safeHostNet
             }
-            if (decision == "keep_separate") {
+            if (pairingMode == "join_network" && decision == null) {
+                // Case D: two distinct existing networks under Join Network -> preserve BOTH IDs and link cleanly
+                relationship = "external_network"
+                netAction = "LINKED"
+                networkConflict = false
+                respNetworkId = safeHostNet
+                pairedNetId = safeClientNet
+                outPeerNetName = clientNetName ?: "SNOW Network ($clientHeadName)"
+                outPeerHeadDev = clientHeadDev
+                outPeerHeadSnow = clientHeadSnow
+                outPeerHeadName = clientHeadName
+                val linkEntry = linkedMapOf<String, Any?>(
+                    "peer_network_id" to safeClientNet,
+                    "peer_network_name" to outPeerNetName,
+                    "peer_head_device_id" to clientHeadDev,
+                    "peer_head_snow_id" to (clientHeadSnow ?: ""),
+                    "status" to "ACTIVE"
+                )
+                outLinkedNets.removeAll {
+                    (it["peer_network_id"] as? String)?.equals(safeClientNet, ignoreCase = true) == true
+                }
+                outLinkedNets.add(linkEntry)
+            } else if (decision == "keep_separate") {
                 relationship = "external_network"
                 netAction = "KEEP_SEPARATE"
                 networkConflict = false
@@ -540,6 +694,27 @@ class AndroidPeerHostServer(
             }
         }
 
+        if (relationship == "member" && !respNetworkId.isNullOrBlank()) {
+            val netForRoster = respNetworkId!!
+            val effHead = respHeadDev ?: localDeviceId
+            if (outRoster.none { (it["device_id"] as? String)?.equals(localDeviceId, ignoreCase = true) == true }) {
+                outRoster.add(0, buildSelfRosterMember(netForRoster, effHead))
+            }
+            if (outRoster.none { (it["device_id"] as? String)?.equals(peerId, ignoreCase = true) == true }) {
+                outRoster.add(
+                    linkedMapOf<String, Any?>(
+                        "device_id" to peerId,
+                        "snow_id" to (peerSnowId ?: ""),
+                        "device_name" to peerName,
+                        "device_type" to peerType,
+                        "is_online" to true,
+                        "is_head" to effHead.equals(peerId, ignoreCase = true),
+                        "network_id" to netForRoster
+                    )
+                )
+            }
+        }
+
         onNetworkNegotiated?.invoke(
             NetworkNegotiationOutcome(
                 peerDeviceId = peerId,
@@ -550,7 +725,17 @@ class AndroidPeerHostServer(
                 effectiveHostNetworkId = effectiveHostNetworkId,
                 peerNetworkId = pairedNetId,
                 mergeTxId = outMergeTxId,
-                survivingNetworkId = respNetworkId
+                survivingNetworkId = respNetworkId,
+                networkName = respNetName,
+                headDeviceId = respHeadDev,
+                headSnowId = respHeadSnow,
+                headDeviceName = respHeadName,
+                peerNetworkName = outPeerNetName,
+                peerHeadDeviceId = outPeerHeadDev,
+                peerHeadSnowId = outPeerHeadSnow,
+                peerHeadDeviceName = outPeerHeadName,
+                roster = outRoster,
+                linkedNetworks = outLinkedNets
             )
         )
 
@@ -561,7 +746,7 @@ class AndroidPeerHostServer(
             "device_id" to localDeviceId,
             "server_device_id" to localDeviceId,
             "device_type" to "android",
-            "device_name" to (android.os.Build.MODEL ?: "Android Peer"),
+            "device_name" to localHostName,
             "auth_token" to newToken,
             "trust_tier" to assignedTier,
             "permission_profile" to dispatcher.activePermissionProfile,
@@ -575,6 +760,12 @@ class AndroidPeerHostServer(
         if (!hostNetId.isNullOrBlank()) respPayload["host_network_id"] = hostNetId
         if (!clientNetId.isNullOrBlank()) respPayload["client_network_id"] = clientNetId
         if (!outMergeTxId.isNullOrBlank()) respPayload["merge_tx_id"] = outMergeTxId
+        if (!respNetName.isNullOrBlank()) respPayload["network_name"] = respNetName
+        if (!respHeadDev.isNullOrBlank()) respPayload["head_device_id"] = respHeadDev
+        if (!respHeadSnow.isNullOrBlank()) respPayload["head_snow_id"] = respHeadSnow
+        if (!respHeadName.isNullOrBlank()) respPayload["head_device_name"] = respHeadName
+        if (outRoster.isNotEmpty()) respPayload["roster"] = outRoster
+        if (outLinkedNets.isNotEmpty()) respPayload["linked_networks"] = outLinkedNets
 
         val resolvedNetId = respNetworkId ?: pairedNetId ?: effectiveHostNetworkId ?: hostNetId
         val result = PairExecutionResult(
@@ -768,6 +959,33 @@ class AndroidPeerHostServer(
                 )
                 if (!hostSnowId.isNullOrBlank()) respPayload["snow_id"] = hostSnowId
                 if (!liveNetId.isNullOrBlank()) respPayload["network_id"] = liveNetId
+                val liveMeta = hostNetworkMetaProvider?.invoke()
+                if (liveMeta != null && liveMeta.isNotEmpty() && !liveNetId.isNullOrBlank()) {
+                    val netRosterMap = LinkedHashMap<String, Any?>()
+                    netRosterMap["network_id"] = liveNetId
+                    (liveMeta["network_name"] as? String)?.takeIf { it.isNotBlank() }?.let {
+                        netRosterMap["network_name"] = it
+                        respPayload["network_name"] = it
+                    }
+                    (liveMeta["head_device_id"] as? String)?.takeIf { it.isNotBlank() }?.let {
+                        netRosterMap["head_device_id"] = it
+                        respPayload["head_device_id"] = it
+                    }
+                    (liveMeta["head_snow_id"] as? String)?.takeIf { it.isNotBlank() }?.let {
+                        netRosterMap["head_snow_id"] = it
+                        respPayload["head_snow_id"] = it
+                    }
+                    (liveMeta["head_device_name"] as? String)?.takeIf { it.isNotBlank() }?.let {
+                        netRosterMap["head_device_name"] = it
+                        respPayload["head_device_name"] = it
+                    }
+                    (liveMeta["approval_policy"] as? String)?.takeIf { it.isNotBlank() }?.let {
+                        netRosterMap["approval_policy"] = it
+                    }
+                    netRosterMap["members"] = sanitizeNonCredentialRoster(liveMeta["members"])
+                    (liveMeta["linked_networks"] as? List<*>)?.let { netRosterMap["linked_networks"] = it }
+                    respPayload["network_roster"] = netRosterMap
+                }
 
                 val resp = SnowMessage.createResponse(
                     correlationId = message.id,
@@ -959,6 +1177,18 @@ class AndroidPeerHostServer(
                 return
             }
 
+            if (action == "network_roster_sync" || action == "network_head_transfer" || action == "network_link_revoke") {
+                val callerId = session.peerDeviceId ?: localDeviceId
+                val (ctrlPayload, ctrlErr) = networkControlHandler?.invoke(action, callerId, data)
+                    ?: (mapOf("status" to "success", "action" to action) to null)
+                if (ctrlErr != null) {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createError(ctrlErr.code, ctrlErr.message, message.id)))
+                } else {
+                    conn.send(JsonSerialization.toJson(SnowMessage.createResponse(correlationId = message.id, payload = ctrlPayload ?: mapOf("status" to "success"))))
+                }
+                return
+            }
+
             if (action == "peer_relay_request") {
                 val targetId = (data["target_device_id"] as? String)?.trim().orEmpty()
                 val relayAction = (data["action"] as? String)?.trim().orEmpty()
@@ -981,7 +1211,14 @@ class AndroidPeerHostServer(
                 rawRelayData["origin_device_id"] = session.peerDeviceId ?: "unknown"
                 val reqNetId = (data["network_id"] as? String)?.trim()?.uppercase()
                 val hostNet = currentHostNetworkId()
-                if (!reqNetId.isNullOrBlank() && reqNetId != hostNet) {
+                val linkedPeerNets = (hostNetworkMetaProvider?.invoke()?.get("linked_networks") as? List<*>)
+                    ?.mapNotNull { entry ->
+                        val m = entry as? Map<*, *> ?: return@mapNotNull null
+                        val st = (m["status"] as? String)?.trim()?.uppercase() ?: "ACTIVE"
+                        if (st != "ACTIVE") return@mapNotNull null
+                        (m["peer_network_id"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+                    }.orEmpty()
+                if (!reqNetId.isNullOrBlank() && reqNetId != hostNet && reqNetId !in linkedPeerNets) {
                     conn.send(JsonSerialization.toJson(SnowMessage.createError(ErrorCode.UNAUTHORIZED, "Cross-network peer routing denied.", message.id)))
                     return
                 }

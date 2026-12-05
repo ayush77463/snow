@@ -600,10 +600,12 @@ class DeviceKeyIdentity:
         audience: str = "render-hub-tunnel",
         network_ids: Optional[List[str]] = None,
         peer_snow_ids: Optional[List[str]] = None,
+        federated_network_ids: Optional[List[str]] = None,
     ) -> str:
         """Sign a per-device Render Hub challenge using the canonical domain-separated format."""
         ch_nets = challenge.get("network_ids") if network_ids is None else network_ids
         ch_peers = challenge.get("peer_snow_ids") if peer_snow_ids is None else peer_snow_ids
+        ch_feds = challenge.get("federated_network_ids") if federated_network_ids is None else federated_network_ids
         msg = canonical_device_hub_challenge_message(
             challenge_id=str(challenge.get("challenge_id") or ""),
             nonce=str(challenge.get("nonce") or ""),
@@ -615,6 +617,7 @@ class DeviceKeyIdentity:
             audience=audience,
             network_ids=ch_nets,
             peer_snow_ids=ch_peers,
+            federated_network_ids=ch_feds,
         )
         return self.sign_message(msg)
 

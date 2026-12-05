@@ -496,6 +496,10 @@
                                         <span>USB / Core Link</span>
                                         <strong id="devices-net-status" class="text-primary">Checking...</strong>
                                     </div>
+                                    <div class="flex items-center justify-between gap-2">
+                                        <span>Network Head</span>
+                                        <strong id="devices-net-head" class="text-cyan mono truncate">Standalone</strong>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -549,8 +553,15 @@
                                         <button id="btn-pairing-cancel-pin" class="btn btn-xs btn-danger btn-radius-md d-none" style="flex-shrink: 0;">Cancel PIN</button>
                                         <button id="btn-pairing-refresh-live-qr" class="btn btn-xs btn-ghost btn-radius-md" type="button" title="Refresh live QR">Refresh QR</button>
                                     </div>
+                                    <div class="flex items-center justify-between gap-2">
+                                        <span class="text-xs text-muted">Pairing Mode</span>
+                                        <div class="segmented-nav">
+                                            <button id="btn-pairing-mode-device" class="segmented-tab active" type="button" data-mode="pair_device">Pair Device</button>
+                                            <button id="btn-pairing-mode-join" class="segmented-tab" type="button" data-mode="join_network">Join Network</button>
+                                        </div>
+                                    </div>
                                     <div id="pairing-step1-container" class="flex flex-col gap-2">
-                                        <label class="form-label" for="pairing-input">Enter Peer SNOW ID</label>
+                                        <label id="pairing-step1-label" class="form-label" for="pairing-input">Enter Peer SNOW ID</label>
                                         <div class="flex gap-2 flex-wrap">
                                             <input type="text" id="pairing-input" class="form-input mono flex-1" style="min-width: 170px;" placeholder="Enter Peer SNOW ID (e.g. SNW-A1B2-C3D4)">
                                             <button id="btn-pairing-connect" class="btn btn-primary btn-sm btn-radius-md" type="button">Connect</button>
@@ -862,7 +873,7 @@
                                     <summary id="advanced-settings-accordion-summary">
                                         <div class="flex items-center gap-2">
                                             <span class="font-semibold text-primary">Advanced Settings</span>
-                                            <span id="diag-version" class="chip chip-sm chip-cyan mono">SNOW v7.1.0</span>
+                                            <span id="diag-version" class="chip chip-sm chip-cyan mono">SNOW v7.1.3</span>
                                         </div>
                                         <span class="text-xs text-cyan">Show / Hide</span>
                                     </summary>
@@ -1053,8 +1064,16 @@
                 </div>
             </div>
 
+            <div class="flex items-center justify-between gap-2">
+                <span class="text-xs text-muted">Pairing Mode</span>
+                <div class="segmented-nav">
+                    <button id="btn-modal-mode-device" class="segmented-tab active" type="button" data-mode="pair_device">Pair Device</button>
+                    <button id="btn-modal-mode-join" class="segmented-tab" type="button" data-mode="join_network">Join Network</button>
+                </div>
+            </div>
+
             <div id="modal-step1-container" class="form-group">
-                <label class="form-label" for="modal-connect-input">Enter Peer SNOW ID</label>
+                <label id="modal-step1-label" class="form-label" for="modal-connect-input">Enter Peer SNOW ID</label>
                 <div class="flex gap-2 flex-wrap">
                     <input type="text" id="modal-connect-input" class="form-input mono flex-1" style="min-width: 170px;" placeholder="Enter Peer SNOW ID (e.g. SNW-A1B2-C3D4)">
                     <button id="btn-modal-connect-submit" class="btn btn-primary btn-sm btn-radius-md" type="button">Connect</button>

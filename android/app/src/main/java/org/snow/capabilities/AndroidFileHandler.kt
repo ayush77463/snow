@@ -35,8 +35,8 @@ import java.util.concurrent.ConcurrentHashMap
 class AndroidFileHandler @JvmOverloads constructor(
     private val context: Context,
     private val transferClientProvider: () -> FileTransferClient?,
-    private val storageRootDirProvider: (() -> File?)? = null,
-    private val allFilesAccessProvider: (() -> Boolean)? = null,
+    internal var storageRootDirProvider: (() -> File?)? = null,
+    internal var allFilesAccessProvider: (() -> Boolean)? = null,
     internal val safNodeProviderOverride: (() -> SafNode?)? = null
 ) {
     var relayClientProvider: () -> RelayClient? = { null }
@@ -844,9 +844,7 @@ class AndroidFileHandler @JvmOverloads constructor(
      * Check whether MANAGE_EXTERNAL_STORAGE (All Files Access) is granted on Android 11+.
      */
     fun isAllFilesAccessGranted(): Boolean {
-        if (allFilesAccessProvider != null) {
-            return allFilesAccessProvider.invoke()
-        }
+        allFilesAccessProvider?.let { return it.invoke() }
         return Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()
     }
 

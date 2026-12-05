@@ -102,6 +102,7 @@ fun SnowConnectSheet(
     var inputQuery by remember { mutableStateOf("") }
     var pendingStep2SnowId by remember { mutableStateOf<String?>(null) }
     var pendingStep2DisplayName by remember { mutableStateOf<String?>(null) }
+    var pendingStep2HeadLabel by remember { mutableStateOf<String?>(null) }
     var step2Pin by remember { mutableStateOf("") }
     var stepBusy by remember { mutableStateOf(false) }
     var localStepError by remember { mutableStateOf<String?>(null) }
@@ -111,6 +112,7 @@ fun SnowConnectSheet(
     val resetStepFlow = {
         pendingStep2SnowId = null
         pendingStep2DisplayName = null
+        pendingStep2HeadLabel = null
         step2Pin = ""
         stepBusy = false
         localStepError = null
@@ -178,35 +180,49 @@ fun SnowConnectSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Pairing Mode Selector (Pair Only vs Join Network vs Invite Peers)
+            // 2-Way Pairing Mode Toggle (Pair Device vs Join Network)
+            val isNetworkCodeInput = inputQuery.trim().startsWith("SNW-NET-", ignoreCase = true)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
-                    "join_network" to "Join Network",
-                    "pair_only" to "Pair Only",
-                    "invite_peers" to "Invite Peers"
+                    "pair_device" to "Pair Device",
+                    "join_network" to "Join Network"
                 ).forEach { (modeKey, modeLabel) ->
-                    val isSel = selectedPairingMode.equals(modeKey, ignoreCase = true)
+                    val isSel = if (isNetworkCodeInput) {
+                        modeKey == "join_network"
+                    } else {
+                        selectedPairingMode.equals(modeKey, ignoreCase = true) ||
+                            (modeKey == "pair_device" && selectedPairingMode.equals("pair_only", ignoreCase = true))
+                    }
+                    val pillEnabled = !(isNetworkCodeInput && modeKey == "pair_device")
                     Surface(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .border(
                                 1.dp,
-                                if (isSel) colors.accentCyan else colors.borderSubtle,
+                                when {
+                                    isSel -> colors.accentCyan
+                                    !pillEnabled -> colors.borderSubtle.copy(alpha = 0.5f)
+                                    else -> colors.borderSubtle
+                                },
                                 RoundedCornerShape(10.dp)
                             )
-                            .clickable { onPairingModeChanged(modeKey) },
+                            .clickable(enabled = pillEnabled) { onPairingModeChanged(modeKey) },
                         shape = RoundedCornerShape(10.dp),
                         color = if (isSel) colors.accentCyan.copy(alpha = 0.14f) else colors.surfaceElevated
                     ) {
                         Text(
                             text = modeLabel,
                             style = SnowTypography.labelSmall.copy(fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium),
-                            color = if (isSel) colors.accentCyan else colors.textSecondary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                            color = when {
+                                isSel -> colors.accentCyan
+                                !pillEnabled -> colors.textMuted
+                                else -> colors.textSecondary
+                            },
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                         )
                     }
                 }
@@ -271,6 +287,11 @@ fun SnowConnectSheet(
                                 onValueChange = {
                                     inputQuery = it
                                     localStepError = null
+                                    if (it.trim().startsWith("SNW-NET-", ignoreCase = true) &&
+                                        !selectedPairingMode.equals("join_network", ignoreCase = true)
+                                    ) {
+                                        onPairingModeChanged("join_network")
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 label = { Text("Enter Peer SNOW ID") },
@@ -330,6 +351,13 @@ fun SnowConnectSheet(
                                                     is SnowIdStep1Result.NeedsPin -> {
                                                         pendingStep2SnowId = result.snowId
                                                         pendingStep2DisplayName = result.displayName
+                                                        pendingStep2HeadLabel = when {
+                                                            !result.headDeviceName.isNullOrBlank() && !result.headSnowId.isNullOrBlank() ->
+                                                                "${result.headDeviceName} (${result.headSnowId})"
+                                                            !result.headDeviceName.isNullOrBlank() -> result.headDeviceName
+                                                            !result.headSnowId.isNullOrBlank() -> result.headSnowId
+                                                            else -> null
+                                                        }
                                                         step2Pin = ""
                                                         localStepError = null
                                                     }
@@ -361,6 +389,15 @@ fun SnowConnectSheet(
                                     text = peerDisplay,
                                     style = SnowTypography.labelSmall,
                                     color = colors.textSecondary
+                                )
+                            }
+                            val headLabel = pendingStep2HeadLabel
+                            if (!headLabel.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Network Head PIN required from: $headLabel",
+                                    style = SnowTypography.labelSmall,
+                                    color = colors.accentCyan
                                 )
                             }
                             Spacer(modifier = Modifier.height(12.dp))

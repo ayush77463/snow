@@ -149,6 +149,33 @@ def normalize_peer_snow_ids(
     return sorted(seen)
 
 
+def normalize_federated_network_ids(
+    federated_network_ids: Optional[Sequence[str]] = None,
+    exclude_network_ids: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Normalize, validate, deduplicate, and sort explicitly linked remote SNW-NET-XXXXXXXX IDs."""
+    excluded = {
+        str(x or "").strip().upper()
+        for x in (exclude_network_ids or [])
+        if str(x or "").strip()
+    }
+    seen: set[str] = set()
+    if federated_network_ids:
+        for item in federated_network_ids:
+            cand = str(item or "").strip().upper()
+            if cand and cand not in excluded and is_valid_network_id(cand):
+                seen.add(cand)
+    return sorted(seen)
+
+
+def federated_bridge_group_id(net_a: str, net_b: str) -> str:
+    """Compute canonical symmetric non-transitive bridge group ID for two linked networks."""
+    a = str(net_a or "").strip().upper()
+    b = str(net_b or "").strip().upper()
+    lo, hi = (a, b) if a <= b else (b, a)
+    return f"fed_{lo}_{hi}"
+
+
 def pair_group_id_for_snow_ids(snow_id_a: str, snow_id_b: str) -> str:
     """Compute canonical symmetric pairwise relay group ID for two verified SNOW IDs."""
     a = str(snow_id_a or "").strip().upper()
@@ -169,6 +196,7 @@ def canonical_device_hub_challenge_message(
     audience: str = "render-hub-tunnel",
     network_ids: Optional[Sequence[str]] = None,
     peer_snow_ids: Optional[Sequence[str]] = None,
+    federated_network_ids: Optional[Sequence[str]] = None,
 ) -> bytes:
     """Canonical domain-separated challenge payload signed by a device's permanent Ed25519 key."""
     canonical_pub = encode_ed25519_pubkey(decode_ed25519_pubkey(public_key_b64))
@@ -176,6 +204,10 @@ def canonical_device_hub_challenge_message(
     clean_net_id = str(network_id or "").strip().upper()
     normalized_nets = normalize_network_ids(network_ids, primary_network_id=clean_net_id)
     normalized_peers = normalize_peer_snow_ids(peer_snow_ids, self_snow_id=clean_snow_id)
+    normalized_feds = normalize_federated_network_ids(
+        federated_network_ids,
+        exclude_network_ids=normalized_nets,
+    )
     fields = [
         "snow-device-hub-v1",
         str(challenge_id or "").strip(),
@@ -190,10 +222,12 @@ def canonical_device_hub_challenge_message(
     include_nets = len(normalized_nets) > 1 or (
         len(normalized_nets) == 1 and normalized_nets[0] != clean_net_id and network_ids is not None
     )
-    if include_nets or normalized_peers:
+    if include_nets or normalized_peers or normalized_feds:
         fields.append(",".join(normalized_nets))
-        if normalized_peers:
+        if normalized_peers or normalized_feds:
             fields.append(",".join(normalized_peers))
+        if normalized_feds:
+            fields.append(",".join(normalized_feds))
     for f in fields:
         if "|" in f or "\n" in f or "\r" in f or "\x00" in f:
             raise ValueError("Challenge message field contains prohibited control or delimiter characters.")

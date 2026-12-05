@@ -1595,7 +1595,18 @@ class SnowWebServer:
         if step == "resolve":
             from snow.relay.auth import is_valid_network_id, is_valid_snow_id
 
-            if not (is_valid_snow_id(snow_id_query) or is_valid_network_id(snow_id_query)):
+            is_net_id_query = is_valid_network_id(snow_id_query)
+            if pairing_mode in ("pair_device", "pair_only") and is_net_id_query:
+                return web.json_response(
+                    {
+                        "success": False,
+                        "status": "INVALID_PAIRING_MODE",
+                        "error": "Entered ID is a SNOW Network ID (SNW-NET-*). Switch to 'Join Network' mode to join or link networks.",
+                    },
+                    status=400,
+                )
+
+            if not (is_valid_snow_id(snow_id_query) or is_net_id_query):
                 return web.json_response(
                     {"success": False, "status": "INVALID_SNOW_ID", "error": "Invalid SNOW ID format."},
                     status=400,
@@ -1617,6 +1628,9 @@ class SnowWebServer:
                     "is_network": bool(resolved_entry.get("is_network")),
                     "network_id": resolved_entry.get("network_id"),
                     "network_name": resolved_entry.get("network_name"),
+                    "head_device_id": resolved_entry.get("head_device_id"),
+                    "head_snow_id": resolved_entry.get("head_snow_id"),
+                    "head_device_name": resolved_entry.get("head_device_name"),
                     "members": members,
                     "snow_id": str(resolved_entry.get("snow_id") or snow_id_query),
                     "source": str(resolved_entry.get("source") or "lan_discovery"),
@@ -1628,8 +1642,11 @@ class SnowWebServer:
                 return web.json_response({
                     "success": True,
                     "requires_pin": True,
-                    "is_network": bool(resolved_entry.get("is_network") or is_valid_network_id(snow_id_query)),
-                    "network_id": snow_id_query if is_valid_network_id(snow_id_query) else resolved_entry.get("network_id"),
+                    "is_network": bool(resolved_entry.get("is_network") or is_net_id_query),
+                    "network_id": snow_id_query if is_net_id_query else resolved_entry.get("network_id"),
+                    "head_device_id": resolved_entry.get("head_device_id"),
+                    "head_snow_id": resolved_entry.get("head_snow_id"),
+                    "head_device_name": resolved_entry.get("head_device_name"),
                     "snow_id": snow_id_query,
                     "source": "render_hub",
                     "host": "",
@@ -1671,6 +1688,17 @@ class SnowWebServer:
                 handshake_token = str(validated_qr["handshake_token"])
             if network_id is None and validated_qr.get("network_id"):
                 network_id = str(validated_qr["network_id"]).strip().upper()
+
+        from snow.relay.auth import is_valid_network_id
+        if pairing_mode in ("pair_device", "pair_only") and is_valid_network_id(snow_id_query):
+            return web.json_response(
+                {
+                    "success": False,
+                    "status": "INVALID_PAIRING_MODE",
+                    "error": "Entered ID is a SNOW Network ID (SNW-NET-*). Switch to 'Join Network' mode to join or link networks.",
+                },
+                status=400,
+            )
 
         use_rendezvous = False
         if not host and snow_id_query:
@@ -2574,7 +2602,7 @@ class SnowWebServer:
             return web.json_response({"success": False, "error": str(exc)}, status=500)
 
     async def handle_api_network_policy_update(self, request: web.Request) -> web.Response:
-        """Update admission consent policy ('all_members' vs 'owner_only') for a network."""
+        """Update admission consent policy ('all_members', 'owner_only', or 'head_only') for a network."""
         try:
             body = await request.json()
         except Exception:
@@ -2597,6 +2625,80 @@ class SnowWebServer:
             db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
             updated = db_mgr.set_network_approval_policy(net_id, policy)
             return web.json_response({"success": True, "network": updated})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+
+    async def handle_api_network_transfer_head(self, request: web.Request) -> web.Response:
+        """Transfer Network Head role (strictly restricted to current Head -> active member)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        net_id = str(body.get("network_id") or "").strip().upper()
+        new_head = str(body.get("new_head_device_id") or "").strip()
+        if not net_id or not new_head:
+            return web.json_response({"success": False, "error": "network_id and new_head_device_id are required."}, status=400)
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call(
+                    "network_transfer_head",
+                    payload={
+                        "network_id": net_id,
+                        "new_head_device_id": new_head,
+                        "new_head_snow_id": str(body.get("new_head_snow_id") or ""),
+                        "new_head_device_name": str(body.get("new_head_device_name") or ""),
+                    },
+                    timeout=5.0,
+                )
+                if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                    if not ipc_res.get("success"):
+                        err_st = 403 if ipc_res.get("status") == "POLICY_DENIED" or "Head" in str(ipc_res.get("error") or "") else 400
+                        return web.json_response({"success": False, "error": ipc_res.get("error", "Transfer Head failed.")}, status=err_st)
+                    data_obj = ipc_res.get("data") or {}
+                    return web.json_response({"success": True, "network": data_obj.get("network")})
+            from snow.security.identity import load_or_create_device_identity
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            local_id = load_or_create_device_identity().device_id
+            updated = db_mgr.transfer_network_head(
+                net_id,
+                local_id,
+                new_head,
+                new_head_snow_id=str(body.get("new_head_snow_id") or ""),
+                new_head_device_name=str(body.get("new_head_device_name") or ""),
+            )
+            return web.json_response({"success": True, "network": updated})
+        except PermissionError as pex:
+            return web.json_response({"success": False, "error": str(pex)}, status=403)
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+
+    async def handle_api_network_unlink(self, request: web.Request) -> web.Response:
+        """Revoke an authorized cross-network link cleanly."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
+        peer_net = str(body.get("peer_network_id") or body.get("network_id") or "").strip().upper()
+        local_net = str(body.get("local_network_id") or "").strip().upper() or None
+        if not peer_net:
+            return web.json_response({"success": False, "error": "peer_network_id is required."}, status=400)
+        try:
+            if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1):
+                ipc_res = await self.bridge.call(
+                    "network_unlink",
+                    payload={"peer_network_id": peer_net, **({"local_network_id": local_net} if local_net else {})},
+                    timeout=5.0,
+                )
+                if ipc_res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                    if not ipc_res.get("success"):
+                        return web.json_response({"success": False, "error": ipc_res.get("error", "Unlink failed.")}, status=400)
+                    return web.json_response({"success": True, **(ipc_res.get("data") or {})})
+            db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
+            if not local_net:
+                act = db_mgr.get_active_network() if hasattr(db_mgr, "get_active_network") else None
+                local_net = str((act or {}).get("network_id") or "").strip().upper()
+            revoked = db_mgr.unlink_network(local_net or "", peer_net)
+            return web.json_response({"success": True, "revoked": revoked, "local_network_id": local_net, "peer_network_id": peer_net})
         except Exception as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)
 
@@ -4718,6 +4820,7 @@ class SnowWebServer:
         )
 
         shared_net_id = ""
+        federated_net_ids: list[str] = []
         try:
             cap_engine = getattr(getattr(self, "bridge", None), "capability_engine", None)
             db_mgr = getattr(self, "db_manager", None) or getattr(cap_engine, "db_manager", None)
@@ -4727,8 +4830,14 @@ class SnowWebServer:
                     cand = str(active_net.get("network_id") or "").strip().upper()
                     if is_valid_network_id(cand):
                         shared_net_id = cand
+            if db_mgr is not None and shared_net_id and hasattr(db_mgr, "get_linked_federated_network_ids"):
+                federated_net_ids = [
+                    fn for fn in db_mgr.get_linked_federated_network_ids([shared_net_id])
+                    if fn != shared_net_id
+                ]
         except Exception:
             shared_net_id = ""
+            federated_net_ids = []
 
         try:
             dev_ident = load_or_create_device_identity()
@@ -4742,6 +4851,7 @@ class SnowWebServer:
                     "device_id": dev_ident.device_id,
                     "snow_id": canonical_snow,
                     "audience": "render-hub-tunnel",
+                    **({"federated_network_ids": federated_net_ids} if federated_net_ids else {}),
                 }
             else:
                 net_ident = load_or_create_network_key_identity()
@@ -4781,6 +4891,7 @@ class SnowWebServer:
                     device_id=dev_ident.device_id,
                     network_id=shared_net_id,
                     audience="render-hub-tunnel",
+                    federated_network_ids=federated_net_ids if federated_net_ids else None,
                 )
                 session_body = {
                     "challenge_id": ch_data["challenge_id"],
@@ -4790,6 +4901,7 @@ class SnowWebServer:
                     "device_id": dev_ident.device_id,
                     "snow_id": canonical_snow,
                     "audience": "render-hub-tunnel",
+                    **({"federated_network_ids": federated_net_ids} if federated_net_ids else {}),
                 }
             else:
                 sig_b64 = net_ident.sign_hub_challenge(ch_data, device_id=dev_ident.device_id)
@@ -5123,13 +5235,20 @@ class SnowWebServer:
                     if resp.status == 403:
                         if paired_entry is not None:
                             return paired_entry
+                        h_dict = hub_data if isinstance(hub_data, dict) else {}
                         return {
                             "success": False,
                             "found": False,
                             "status": "FORBIDDEN",
-                            "error": str((hub_data or {}).get("error") or "Cross-network directory lookup denied."),
+                            "error": str(h_dict.get("error") or "Cross-network directory lookup denied."),
                             "snow_id": clean_id,
                             "source": "hub_directory",
+                            "requires_pin": bool(h_dict.get("requires_pin", False)),
+                            "is_network": bool(h_dict.get("is_network", is_valid_network_id(clean_id))),
+                            "network_id": h_dict.get("network_id") or (clean_id if is_valid_network_id(clean_id) else None),
+                            "head_device_id": h_dict.get("head_device_id") or "",
+                            "head_snow_id": h_dict.get("head_snow_id") or "",
+                            "head_device_name": h_dict.get("head_device_name") or "",
                         }
                     if resp.status == 404:
                         if paired_entry is not None:
@@ -5603,7 +5722,7 @@ class SnowWebServer:
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.0"},
+                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.3"},
                 },
             }
             if proc.stdin is None or proc.stdout is None:
@@ -6837,6 +6956,8 @@ class SnowWebServer:
         app.router.add_get("/api/network/topology", self.handle_api_network_topology)
         app.router.add_get("/api/networks", self.handle_api_networks_list)
         app.router.add_post("/api/networks/policy", self.handle_api_network_policy_update)
+        app.router.add_post("/api/networks/transfer-head", self.handle_api_network_transfer_head)
+        app.router.add_post("/api/networks/unlink", self.handle_api_network_unlink)
         app.router.add_get("/api/network/proposals", self.handle_api_network_proposals_list)
         app.router.add_post("/api/network/proposals", self.handle_api_network_proposals_create)
         app.router.add_post("/api/network/proposals/vote", self.handle_api_network_proposals_vote)

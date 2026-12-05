@@ -915,17 +915,25 @@ from pathlib import Path
 state_p = Path({repr(str(state_file))})
 if len(sys.argv) > 1 and sys.argv[1] == "track-devices":
     last = None
-    while True:
-        cur = state_p.read_text(encoding="utf-8").strip()
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        try:
+            cur = state_p.read_text(encoding="utf-8").strip()
+        except OSError:
+            time.sleep(0.03)
+            continue
         if cur == "__EXIT__":
             break
         if cur != last:
             last = cur
             payload = (cur + "\\n").encode("utf-8") if cur else b""
-            sys.stdout.buffer.write(f"{{len(payload):04x}}".encode("ascii"))
-            if payload:
-                sys.stdout.buffer.write(payload)
-            sys.stdout.buffer.flush()
+            try:
+                sys.stdout.buffer.write(f"{{len(payload):04x}}".encode("ascii"))
+                if payload:
+                    sys.stdout.buffer.write(payload)
+                sys.stdout.buffer.flush()
+            except OSError:
+                break
         time.sleep(0.03)
 """,
             encoding="utf-8",
@@ -985,9 +993,12 @@ if len(sys.argv) > 1 and sys.argv[1] == "track-devices":
                 self.assertIn("SER-SUBSEC-1", detached)
                 self.assertLess(detach_elapsed, 1.5)
             finally:
-                state_file.write_text("__EXIT__", encoding="utf-8")
-                await asyncio.sleep(0.08)
+                try:
+                    state_file.write_text("__EXIT__", encoding="utf-8")
+                except OSError:
+                    pass
                 await watcher.stop()
+                await asyncio.sleep(0.08)
 
     async def test_256kib_loopback_transfer_throughput_and_range_resume(self) -> None:
         self.assertEqual(CHUNK_SIZE, 256 * 1024)

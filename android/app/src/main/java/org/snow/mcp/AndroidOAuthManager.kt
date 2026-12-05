@@ -1673,6 +1673,9 @@ class AndroidOAuthManager(
                 else -> return null
             }
         }
+        if (tokens.isNotEmpty() && granted.isEmpty() && !requestedGenericAll) {
+            return linkedSetOf("snow:read")
+        }
         if (requestedGenericAll || granted.isEmpty()) {
             return linkedSetOf("snow:read", "snow:write", "snow:execute", "snow:mesh")
         }

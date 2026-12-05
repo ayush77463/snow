@@ -2447,6 +2447,9 @@
     const TWO_STEP_PAIRING_CFG = {
         pairing: {
             isModal: false,
+            modeDeviceBtnId: "btn-pairing-mode-device",
+            modeJoinBtnId: "btn-pairing-mode-join",
+            step1LabelId: "pairing-step1-label",
             step1Box: "pairing-step1-container",
             inputId: "pairing-input",
             connectBtnId: "btn-pairing-connect",
@@ -2460,6 +2463,9 @@
         },
         modal: {
             isModal: true,
+            modeDeviceBtnId: "btn-modal-mode-device",
+            modeJoinBtnId: "btn-modal-mode-join",
+            step1LabelId: "modal-step1-label",
             step1Box: "modal-step1-container",
             inputId: "modal-connect-input",
             connectBtnId: "btn-modal-connect-submit",
@@ -2472,6 +2478,31 @@
             step2ErrId: "modal-step2-error",
         },
     };
+    const twoStepPairingMode = { pairing: "pair_device", modal: "pair_device" };
+
+    function setTwoStepPairingMode(ctxKey, mode) {
+        const cfg = TWO_STEP_PAIRING_CFG[ctxKey];
+        if (!cfg) return;
+        const nextMode = mode === "join_network" ? "join_network" : "pair_device";
+        twoStepPairingMode[ctxKey] = nextMode;
+        const devBtn = document.getElementById(cfg.modeDeviceBtnId);
+        const joinBtn = document.getElementById(cfg.modeJoinBtnId);
+        devBtn?.classList.toggle("active", nextMode === "pair_device");
+        joinBtn?.classList.toggle("active", nextMode === "join_network");
+        const step1Lbl = document.getElementById(cfg.step1LabelId);
+        const inp = document.getElementById(cfg.inputId);
+        if (step1Lbl) {
+            step1Lbl.textContent = nextMode === "join_network"
+                ? "Enter SNOW Device ID or Network ID"
+                : "Enter Peer SNOW ID";
+        }
+        if (inp) {
+            inp.placeholder = nextMode === "join_network"
+                ? "SNW-XXXX-XXXX or SNW-NET-..."
+                : "Enter Peer SNOW ID (e.g. SNW-A1B2-C3D4)";
+        }
+        setTwoStepError(cfg.step1ErrId, "");
+    }
 
     function setTwoStepError(errId, msg) {
         const el = document.getElementById(errId);
@@ -2504,7 +2535,7 @@
         };
     }
 
-    function enterTwoStepPin(ctxKey, snowId) {
+    function enterTwoStepPin(ctxKey, snowId, headMeta = null) {
         const cfg = TWO_STEP_PAIRING_CFG[ctxKey];
         if (!cfg) return;
         const cleanId = String(snowId || "").trim().toUpperCase();
@@ -2517,7 +2548,16 @@
         twoStepPairingState[ctxKey] = { snowId: cleanId, step: 2 };
         setTwoStepError(cfg.step1ErrId, "");
         setTwoStepError(cfg.step2ErrId, "");
-        if (labelEl) labelEl.textContent = `Enter the 6-digit PIN shown on ${cleanId}`;
+        if (labelEl) {
+            const headName = String(headMeta?.head_device_name || "").trim();
+            const headSnow = String(headMeta?.head_snow_id || "").trim().toUpperCase();
+            if (headName || headSnow) {
+                const who = headName && headSnow ? `${headName} (${headSnow})` : (headName || headSnow);
+                labelEl.textContent = `Enter 6-digit PIN from Network Head: ${who}`;
+            } else {
+                labelEl.textContent = `Enter the 6-digit PIN shown on ${cleanId}`;
+            }
+        }
         if (pinInp) pinInp.value = "";
         step1Box?.classList.add("d-none");
         step2Box?.classList.remove("d-none");
@@ -2529,10 +2569,24 @@
         if (!cfg) return;
         const inp = document.getElementById(cfg.inputId);
         const rawId = (inp?.value || "").trim().toUpperCase();
+        const mode = twoStepPairingMode[ctxKey] || "pair_device";
         if (inp) inp.value = rawId;
         setTwoStepError(cfg.step1ErrId, "");
         if (!rawId) {
-            setTwoStepError(cfg.step1ErrId, "Enter a peer SNOW ID (e.g. SNW-A1B2-C3D4).");
+            setTwoStepError(
+                cfg.step1ErrId,
+                mode === "join_network"
+                    ? "Enter a SNOW Device ID or Network ID (e.g. SNW-NET-7F3C6A16)."
+                    : "Enter a peer SNOW ID (e.g. SNW-A1B2-C3D4)."
+            );
+            inp?.focus();
+            return;
+        }
+        if (mode === "pair_device" && /^SNW-NET-/i.test(rawId)) {
+            setTwoStepError(
+                cfg.step1ErrId,
+                "Entered ID is a Network ID (SNW-NET-*). Switch to 'Join Network' mode."
+            );
             inp?.focus();
             return;
         }
@@ -2540,7 +2594,7 @@
         const res = await apiRequest(
             "/api/devices/connect-peer",
             "POST",
-            { snow_id: rawId, step: "resolve" },
+            { snow_id: rawId, step: "resolve", pairing_mode: mode },
             { timeoutMs: 12000 }
         );
 
@@ -2558,13 +2612,23 @@
             )
         );
         if (requiresPin) {
-            if (res?.is_network && resolvedMembers.length > 0) {
+            const headMeta = {
+                head_device_id: res?.head_device_id || res?.data?.head_device_id || "",
+                head_snow_id: res?.head_snow_id || res?.data?.head_snow_id || "",
+                head_device_name: res?.head_device_name || res?.data?.head_device_name || "",
+            };
+            if (res?.is_network && (headMeta.head_device_name || headMeta.head_snow_id)) {
+                showNotificationToast(
+                    `Network ${rawId} Head: ${headMeta.head_device_name || headMeta.head_snow_id}`,
+                    "info"
+                );
+            } else if (res?.is_network && resolvedMembers.length > 0) {
                 const names = resolvedMembers.map(m => m.device_name || m.snow_id || m.device_id).filter(Boolean).slice(0, 3);
                 if (names.length > 0) {
                     showNotificationToast(`Network ${rawId}: ${names.join(", ")} available.`, "info");
                 }
             }
-            enterTwoStepPin(ctxKey, targetSnowId);
+            enterTwoStepPin(ctxKey, rawId.startsWith("SNW-NET-") ? rawId : targetSnowId, headMeta);
             return;
         }
 
@@ -2609,7 +2673,7 @@
         const res = await apiRequest(
             "/api/devices/connect-peer",
             "POST",
-            { snow_id: snowId, pin },
+            { snow_id: snowId, pin, pairing_mode: twoStepPairingMode[ctxKey] || "pair_device" },
             { timeoutMs: 12000 }
         );
 
@@ -2652,6 +2716,12 @@
         const verifyBtn = document.getElementById(cfg.verifyBtnId);
         const pinInp = document.getElementById(cfg.pinInputId);
         const changeBtn = document.getElementById(cfg.changeIdBtnId);
+        const modeDevBtn = document.getElementById(cfg.modeDeviceBtnId);
+        const modeJoinBtn = document.getElementById(cfg.modeJoinBtnId);
+
+        modeDevBtn?.addEventListener("click", () => setTwoStepPairingMode(ctxKey, "pair_device"));
+        modeJoinBtn?.addEventListener("click", () => setTwoStepPairingMode(ctxKey, "join_network"));
+        setTwoStepPairingMode(ctxKey, twoStepPairingMode[ctxKey] || "pair_device");
 
         if (connectBtn) {
             connectBtn.addEventListener("click", async () => {
@@ -3137,7 +3207,7 @@
                 if (apkUrlEl) apkUrlEl.textContent = res.download_url || "Ready for LAN download";
                 if (dlBtn) {
                     dlBtn.href = res.local_download_url || res.download_url || "#";
-                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.0"})`;
+                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.3"})`;
                     dlBtn.classList.remove("d-none");
                 }
             } else {
@@ -4647,7 +4717,7 @@
                     applyBtn?.classList.add("d-none");
                     if (banner) {
                         banner.textContent = res && res.success
-                            ? `Current version ${res?.current_version || "7.1.0"} is up to date.`
+                            ? `Current version ${res?.current_version || "7.1.3"} is up to date.`
                             : (res?.error || "Update check failed.");
                         banner.classList.remove("d-none");
                     }
@@ -5489,6 +5559,7 @@
         const netChipEl = document.getElementById("pairing-network-status");
         const modalNetEl = document.getElementById("modal-network-id");
         const diagNetEl = document.getElementById("diag-my-network-id");
+        const netHeadInfoEl = document.getElementById("devices-net-head");
         const netDisplay = activeMeshNetworkId || "Standalone (not in a shared network yet)";
         if (netChipEl) {
             netChipEl.textContent = activeMeshNetworkId || "Standalone";
@@ -5503,9 +5574,21 @@
 
         const mergeCard = document.getElementById("network-merge-card");
         const mergeListEl = document.getElementById("network-merge-proposals-container");
+        const networksList = Array.isArray(window.__snowActiveNetworks) ? window.__snowActiveNetworks : [];
+        if (netHeadInfoEl) {
+            const primNet = networksList.find(n => n.network_id === activeMeshNetworkId) || networksList[0] || null;
+            if (primNet) {
+                const hId = String(primNet.head_device_id || primNet.owner_device_id || "");
+                const hName = String(primNet.head_device_name || "").trim();
+                const hSnow = String(primNet.head_snow_id || "").trim().toUpperCase();
+                const isSelfHead = Boolean(hId && localHostDeviceId && hId === localHostDeviceId);
+                netHeadInfoEl.textContent = hName || hSnow || (isSelfHead ? "This Device" : (hId || "Unknown"));
+            } else {
+                netHeadInfoEl.textContent = "Standalone";
+            }
+        }
         if (!mergeCard || !mergeListEl) return;
         const pending = Array.isArray(pendingNetworkMergeProposals) ? pendingNetworkMergeProposals : [];
-        const networksList = Array.isArray(window.__snowActiveNetworks) ? window.__snowActiveNetworks : [];
         const memberProps = Array.isArray(window.__snowMembershipProposals) ? window.__snowMembershipProposals : [];
         if (pending.length === 0 && networksList.length === 0 && memberProps.length === 0) {
             mergeCard.classList.add("d-none");
@@ -5519,7 +5602,16 @@
             const nid = String(net.network_id || "");
             const nname = String(net.network_name || nid || "SNOW Network");
             const policy = String(net.approval_policy || "all_members");
-            const memberCount = Array.isArray(net.member_ids) ? net.member_ids.length : 1;
+            const members = Array.isArray(net.members) ? net.members : [];
+            const memberCount = Array.isArray(net.member_ids) ? net.member_ids.length : members.length || 1;
+            const headDevId = String(net.head_device_id || net.owner_device_id || "");
+            const headSnow = String(net.head_snow_id || "").trim().toUpperCase();
+            const headName = String(net.head_device_name || "").trim() || (headDevId === localHostDeviceId ? (localHostIdentity || "This Device") : (headSnow || headDevId || "Head"));
+            const isLocalHead = Boolean(headDevId && localHostDeviceId && headDevId === localHostDeviceId);
+            const otherMembers = (Array.isArray(net.member_ids) ? net.member_ids : members.map(m => m.device_id))
+                .filter(mid => mid && mid !== headDevId);
+            const linkedNets = Array.isArray(net.linked_networks) ? net.linked_networks : [];
+
             const nCard = document.createElement("div");
             nCard.className = "p-2 flex flex-col gap-2";
             nCard.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
@@ -5528,9 +5620,13 @@
                     <div class="min-w-0">
                         <div class="text-xs font-bold text-primary truncate">${escapeHtml(nname)}</div>
                         <div class="text-xs mono text-cyan">${escapeHtml(nid)} • ${memberCount} member${memberCount === 1 ? "" : "s"}</div>
+                        <div class="text-xs text-muted mt-1">
+                            Network Head: <span class="chip chip-sm chip-cyan mono">${escapeHtml(headName)}${headSnow ? ` (${escapeHtml(headSnow)})` : ""}${isLocalHead ? " • You" : ""}</span>
+                        </div>
                     </div>
                     <select class="form-select text-xs net-policy-select" style="width: auto; min-width: 140px;">
-                        <option value="all_members" ${policy === "all_members" ? "selected" : ""}>All Members Vote</option>
+                        <option value="all_members" ${policy === "all_members" ? "selected" : ""}>All Members</option>
+                        <option value="head_only" ${policy === "head_only" ? "selected" : ""}>Head Only</option>
                         <option value="owner_only" ${policy === "owner_only" ? "selected" : ""}>Owner Only</option>
                     </select>
                 </div>
@@ -5545,6 +5641,62 @@
                     showNotificationToast(pRes?.error || "Failed updating network policy", "error");
                 }
             };
+
+            if (isLocalHead && otherMembers.length > 0) {
+                const xferRow = document.createElement("div");
+                xferRow.className = "flex items-center justify-between gap-2 pt-2";
+                xferRow.style = "border-top: 1px solid var(--snow-border-subtle);";
+                const selOpts = otherMembers.map(mid => `<option value="${escapeHtml(mid)}">${escapeHtml(mid)}</option>`).join("");
+                xferRow.innerHTML = `
+                    <select class="form-select text-xs flex-1 net-transfer-head-select">${selOpts}</select>
+                    <button class="btn btn-xs btn-tonal net-transfer-head-btn" type="button">Transfer Head</button>
+                `;
+                xferRow.querySelector(".net-transfer-head-btn").onclick = async () => {
+                    const targetId = xferRow.querySelector(".net-transfer-head-select").value;
+                    if (!targetId) return;
+                    const tRes = await apiRequest("/api/networks/transfer-head", "POST", {
+                        network_id: nid,
+                        new_head_device_id: targetId,
+                    });
+                    if (tRes && tRes.success) {
+                        showNotificationToast(`Transferred Network Head to ${targetId}.`, "success");
+                        refreshAllData();
+                    } else {
+                        showNotificationToast(tRes?.error || "Failed transferring Network Head", "error");
+                    }
+                };
+                nCard.appendChild(xferRow);
+            }
+
+            if (linkedNets.length > 0) {
+                const linksBox = document.createElement("div");
+                linksBox.className = "flex flex-col gap-1 pt-2";
+                linksBox.style = "border-top: 1px solid var(--snow-border-subtle);";
+                linkedNets.forEach(lnk => {
+                    const pNetId = String(lnk.peer_network_id || "");
+                    const pNetName = String(lnk.peer_network_name || pNetId);
+                    const row = document.createElement("div");
+                    row.className = "flex items-center justify-between gap-2 text-xs";
+                    row.innerHTML = `
+                        <span class="truncate text-muted">Linked: <strong class="mono text-primary">${escapeHtml(pNetName)}</strong> (${escapeHtml(pNetId)})</span>
+                        <button class="btn btn-xs btn-ghost text-rose net-unlink-btn" type="button">Unlink</button>
+                    `;
+                    row.querySelector(".net-unlink-btn").onclick = async () => {
+                        const uRes = await apiRequest("/api/networks/unlink", "POST", {
+                            local_network_id: nid,
+                            peer_network_id: pNetId,
+                        });
+                        if (uRes && uRes.success) {
+                            showNotificationToast(`Unlinked network ${pNetName}.`, "info");
+                            refreshAllData();
+                        } else {
+                            showNotificationToast(uRes?.error || "Failed unlinking network", "error");
+                        }
+                    };
+                    linksBox.appendChild(row);
+                });
+                nCard.appendChild(linksBox);
+            }
             mergeListEl.appendChild(nCard);
         });
 

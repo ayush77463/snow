@@ -53,7 +53,12 @@ data class HubSessionAuthMaterial(
     val hubToken: String,
     val networkId: String = "",
     val networkIds: List<String> = emptyList(),
-    val peerSnowIds: List<String> = emptyList()
+    val peerSnowIds: List<String> = emptyList(),
+    val federatedNetworkIds: List<String> = emptyList(),
+    val headDeviceId: String = "",
+    val headSnowId: String = "",
+    val headDeviceName: String = "",
+    val isNetworkHead: Boolean = false
 )
 
 /**
@@ -78,7 +83,12 @@ class RelayClient @JvmOverloads constructor(
     val snowId: String = "",
     val heartbeatIntervalMs: Long = 20_000L,
     val networkIds: List<String> = emptyList(),
-    val peerSnowIds: List<String> = emptyList()
+    val peerSnowIds: List<String> = emptyList(),
+    val federatedNetworkIds: List<String> = emptyList(),
+    val headDeviceId: String = "",
+    val headSnowId: String = "",
+    val headDeviceName: String = "",
+    val isNetworkHead: Boolean = false
 ) {
     companion object {
         private const val TAG = "RelayClient"
@@ -104,7 +114,12 @@ class RelayClient @JvmOverloads constructor(
             networkId: String = "",
             snowId: String = "",
             networkIds: List<String> = emptyList(),
-            peerSnowIds: List<String> = emptyList()
+            peerSnowIds: List<String> = emptyList(),
+            federatedNetworkIds: List<String> = emptyList(),
+            headDeviceId: String = "",
+            headSnowId: String = "",
+            headDeviceName: String = "",
+            isNetworkHead: Boolean? = null
         ): JSONObject {
             return JSONObject().apply {
                 put("type", "hello")
@@ -113,6 +128,7 @@ class RelayClient @JvmOverloads constructor(
                 val cleanSnowId = snowId.trim().uppercase()
                 val cleanNetIds = networkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.distinct().sorted()
                 val cleanPeerSnowIds = peerSnowIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != cleanSnowId }.distinct().sorted()
+                val cleanFedNetIds = federatedNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.distinct().sorted()
                 when {
                     hubToken.isNotBlank() -> {
                         put("hub_token", hubToken.trim())
@@ -127,6 +143,13 @@ class RelayClient @JvmOverloads constructor(
                         if (cleanPeerSnowIds.isNotEmpty()) {
                             put("peer_snow_ids", JSONArray(cleanPeerSnowIds))
                         }
+                        if (cleanFedNetIds.isNotEmpty()) {
+                            put("federated_network_ids", JSONArray(cleanFedNetIds))
+                        }
+                        if (headDeviceId.isNotBlank()) put("head_device_id", headDeviceId.trim())
+                        if (headSnowId.isNotBlank()) put("head_snow_id", headSnowId.trim().uppercase())
+                        if (headDeviceName.isNotBlank()) put("head_device_name", headDeviceName.trim())
+                        if (isNetworkHead != null) put("is_network_head", isNetworkHead)
                         if (cleanSnowId.isNotEmpty()) put("snow_id", cleanSnowId)
                         put("device_id", deviceId)
                     }
@@ -211,9 +234,21 @@ class RelayClient @JvmOverloads constructor(
     @Volatile
     private var currentPeerSnowIds: List<String> = peerSnowIds
     @Volatile
+    private var currentFederatedNetworkIds: List<String> = federatedNetworkIds
+    @Volatile
+    private var currentHeadDeviceId: String = headDeviceId
+    @Volatile
+    private var currentHeadSnowId: String = headSnowId
+    @Volatile
+    private var currentHeadDeviceName: String = headDeviceName
+    @Volatile
+    private var currentIsNetworkHead: Boolean = isNetworkHead
+    @Volatile
     private var hubNetworkIds: List<String> = emptyList()
     @Volatile
     private var hubPeerSnowIds: List<String> = emptyList()
+    @Volatile
+    private var hubFederatedNetworkIds: List<String> = emptyList()
 
     private val routingUpdateLock = Any()
     @Volatile
@@ -226,6 +261,8 @@ class RelayClient @JvmOverloads constructor(
     private var pendingRoutingNetworkIds: List<String> = emptyList()
     @Volatile
     private var pendingRoutingPeerSnowIds: List<String> = emptyList()
+    @Volatile
+    private var pendingRoutingFederatedNetworkIds: List<String> = emptyList()
 
     @Volatile
     var lastErrorMessage: String? = null
@@ -499,38 +536,60 @@ class RelayClient @JvmOverloads constructor(
 
     fun confirmedHubPeerSnowIds(): List<String> = hubPeerSnowIds
 
+    @JvmOverloads
     fun needsRoutingRefresh(
         desiredNetworkIds: List<String>,
-        desiredPeerSnowIds: List<String>
+        desiredPeerSnowIds: List<String>,
+        desiredFederatedNetworkIds: List<String> = currentFederatedNetworkIds
     ): Boolean {
         val cleanSelfSnow = snowId.trim().uppercase()
         val desiredNets = desiredNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
         val desiredPeers = desiredPeerSnowIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != cleanSelfSnow }.toSet()
+        val desiredFeds = desiredFederatedNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
         val confirmedNets = hubNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
         val confirmedPeers = hubPeerSnowIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() && it != cleanSelfSnow }.toSet()
-        return desiredNets != confirmedNets || desiredPeers != confirmedPeers
+        val confirmedFeds = hubFederatedNetworkIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+        return desiredNets != confirmedNets || desiredPeers != confirmedPeers || desiredFeds != confirmedFeds
     }
 
+    @JvmOverloads
     fun updateRoutingContext(
         networkId: String,
         networkIds: List<String>,
-        peerSnowIds: List<String>
+        peerSnowIds: List<String>,
+        federatedNetworkIds: List<String> = currentFederatedNetworkIds,
+        headDeviceId: String = currentHeadDeviceId,
+        headSnowId: String = currentHeadSnowId,
+        headDeviceName: String = currentHeadDeviceName,
+        isNetworkHead: Boolean = currentIsNetworkHead
     ) {
         currentNetworkId = networkId
         currentNetworkIds = networkIds
         currentPeerSnowIds = peerSnowIds
+        currentFederatedNetworkIds = federatedNetworkIds
+        currentHeadDeviceId = headDeviceId
+        currentHeadSnowId = headSnowId
+        currentHeadDeviceName = headDeviceName
+        currentIsNetworkHead = isNetworkHead
     }
 
+    @JvmOverloads
     suspend fun refreshRoutingOnHub(
         hubToken: String,
         networkId: String?,
         networkIds: List<String>,
         peerSnowIds: List<String>,
-        timeoutMs: Long = 8_000L
+        timeoutMs: Long = 8_000L,
+        federatedNetworkIds: List<String> = currentFederatedNetworkIds,
+        headDeviceId: String = currentHeadDeviceId,
+        headSnowId: String = currentHeadSnowId,
+        headDeviceName: String = currentHeadDeviceName,
+        isNetworkHead: Boolean = currentIsNetworkHead
     ): Boolean {
         val cleanNet = networkId?.trim()?.uppercase().orEmpty()
         val cleanNets = org.snow.security.DeviceKeyIdentity.normalizeNetworkIds(networkIds, primaryNetworkId = cleanNet)
         val cleanPeers = org.snow.security.DeviceKeyIdentity.normalizePeerSnowIds(peerSnowIds, selfSnowId = snowId)
+        val cleanFeds = org.snow.security.DeviceKeyIdentity.normalizeFederatedNetworkIds(federatedNetworkIds)
         val cleanToken = hubToken.trim()
 
         val ws = webSocket
@@ -539,6 +598,11 @@ class RelayClient @JvmOverloads constructor(
             if (cleanNet.isNotEmpty()) currentNetworkId = cleanNet
             currentNetworkIds = cleanNets
             currentPeerSnowIds = cleanPeers
+            currentFederatedNetworkIds = cleanFeds
+            currentHeadDeviceId = headDeviceId
+            currentHeadSnowId = headSnowId
+            currentHeadDeviceName = headDeviceName
+            currentIsNetworkHead = isNetworkHead
             return false
         }
 
@@ -550,6 +614,7 @@ class RelayClient @JvmOverloads constructor(
             pendingRoutingNetworkId = cleanNet
             pendingRoutingNetworkIds = cleanNets
             pendingRoutingPeerSnowIds = cleanPeers
+            pendingRoutingFederatedNetworkIds = cleanFeds
         }
 
         val sent = try {
@@ -559,6 +624,11 @@ class RelayClient @JvmOverloads constructor(
                 if (cleanNet.isNotEmpty()) put("network_id", cleanNet)
                 put("network_ids", JSONArray(cleanNets))
                 put("peer_snow_ids", JSONArray(cleanPeers))
+                put("federated_network_ids", JSONArray(cleanFeds))
+                if (headDeviceId.isNotBlank()) put("head_device_id", headDeviceId.trim())
+                if (headSnowId.isNotBlank()) put("head_snow_id", headSnowId.trim().uppercase())
+                if (headDeviceName.isNotBlank()) put("head_device_name", headDeviceName.trim())
+                put("is_network_head", isNetworkHead)
             }
             ws.send(frame.toString())
         } catch (e: Exception) {
@@ -729,6 +799,13 @@ class RelayClient @JvmOverloads constructor(
                         if (refreshed.peerSnowIds.isNotEmpty()) {
                             currentPeerSnowIds = refreshed.peerSnowIds
                         }
+                        if (refreshed.federatedNetworkIds.isNotEmpty() || currentFederatedNetworkIds.isNotEmpty()) {
+                            currentFederatedNetworkIds = refreshed.federatedNetworkIds
+                        }
+                        if (refreshed.headDeviceId.isNotBlank()) currentHeadDeviceId = refreshed.headDeviceId
+                        if (refreshed.headSnowId.isNotBlank()) currentHeadSnowId = refreshed.headSnowId
+                        if (refreshed.headDeviceName.isNotBlank()) currentHeadDeviceName = refreshed.headDeviceName
+                        currentIsNetworkHead = refreshed.isNetworkHead
                     }
                 } catch (e: Exception) {
                     SafeLog.w(TAG, "Relay hub token refresh failed: ${e.message}")
@@ -1083,7 +1160,12 @@ class RelayClient @JvmOverloads constructor(
                 networkId = currentNetworkId,
                 snowId = snowId,
                 networkIds = currentNetworkIds,
-                peerSnowIds = currentPeerSnowIds
+                peerSnowIds = currentPeerSnowIds,
+                federatedNetworkIds = currentFederatedNetworkIds,
+                headDeviceId = currentHeadDeviceId,
+                headSnowId = currentHeadSnowId,
+                headDeviceName = currentHeadDeviceName,
+                isNetworkHead = if (currentHeadDeviceId.isNotBlank() || currentIsNetworkHead) currentIsNetworkHead else null
             )
             webSocket.send(hello.toString())
         }
@@ -1116,8 +1198,15 @@ class RelayClient @JvmOverloads constructor(
                                     }
                                 }
                             }
+                            val parsedFeds = mutableListOf<String>()
+                            data.optJSONArray("federated_network_ids")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { parsedFeds.add(it) }
+                                }
+                            }
                             hubNetworkIds = parsedNets.distinct().sorted()
                             hubPeerSnowIds = parsedPeers.distinct().sorted()
+                            hubFederatedNetworkIds = parsedFeds.distinct().sorted()
                             SafeLog.i(TAG, "Relay authenticated successfully as [$deviceId] (nets=${hubNetworkIds.size}, peers=${hubPeerSnowIds.size})")
                             _reachabilityState.value = ReachabilityState.ONLINE_RELAYED
                             startHeartbeat(webSocket)
@@ -1184,6 +1273,17 @@ class RelayClient @JvmOverloads constructor(
                                 } else {
                                     pendingRoutingPeerSnowIds
                                 }
+                                val parsedFeds = mutableListOf<String>()
+                                data.optJSONArray("federated_network_ids")?.let { arr ->
+                                    for (i in 0 until arr.length()) {
+                                        arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { parsedFeds.add(it) }
+                                    }
+                                }
+                                val confirmedFeds = if (data.has("federated_network_ids")) {
+                                    parsedFeds.distinct().sorted()
+                                } else {
+                                    pendingRoutingFederatedNetworkIds
+                                }
                                 if (pendingRoutingToken.isNotEmpty()) {
                                     currentHubToken = pendingRoutingToken
                                 }
@@ -1193,8 +1293,10 @@ class RelayClient @JvmOverloads constructor(
                                 }
                                 currentNetworkIds = confirmedNets
                                 currentPeerSnowIds = confirmedPeers
+                                currentFederatedNetworkIds = confirmedFeds
                                 hubNetworkIds = confirmedNets
                                 hubPeerSnowIds = confirmedPeers
+                                hubFederatedNetworkIds = confirmedFeds
                             } else {
                                 val err = data.optString("error").ifBlank { "Relay routing update failed" }
                                 lastErrorMessage = err

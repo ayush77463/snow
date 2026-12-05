@@ -46,6 +46,12 @@ class PeerConnectionResult:
     host_network_id: Optional[str] = None
     client_network_id: Optional[str] = None
     remote_snow_id: Optional[str] = None
+    network_name: Optional[str] = None
+    head_device_id: Optional[str] = None
+    head_snow_id: Optional[str] = None
+    head_device_name: Optional[str] = None
+    roster: Optional[list[dict[str, Any]]] = None
+    linked_networks: Optional[list[dict[str, Any]]] = None
 
 
 class SnowPeerClient:
@@ -128,6 +134,11 @@ class SnowPeerClient:
         client_merge_approved: bool = False,
         surviving_network_id: Optional[str] = None,
         pairing_mode: Optional[str] = None,
+        client_network_name: Optional[str] = None,
+        client_head_device_id: Optional[str] = None,
+        client_head_snow_id: Optional[str] = None,
+        client_head_device_name: Optional[str] = None,
+        client_roster: Optional[list[dict[str, Any]]] = None,
     ) -> PeerConnectionResult:
         """Establish WebSocket connection, verify TLS certificate, and authenticate/pair."""
         scheme = "wss" if self.use_tls else "ws"
@@ -206,6 +217,16 @@ class SnowPeerClient:
                     pair_payload["surviving_network_id"] = str(surviving_network_id).strip().upper()
                 if pairing_mode:
                     pair_payload["pairing_mode"] = str(pairing_mode).strip().lower()
+                if client_network_name:
+                    pair_payload["client_network_name"] = str(client_network_name).strip()
+                if client_head_device_id:
+                    pair_payload["client_head_device_id"] = str(client_head_device_id).strip()
+                if client_head_snow_id:
+                    pair_payload["client_head_snow_id"] = str(client_head_snow_id).strip().upper()
+                if client_head_device_name:
+                    pair_payload["client_head_device_name"] = str(client_head_device_name).strip()
+                if client_roster:
+                    pair_payload["client_roster"] = client_roster
 
                 pair_req = SnowMessage.create_request(
                     action="pair_request",
@@ -250,6 +271,12 @@ class SnowPeerClient:
                     host_network_id=data.get("host_network_id"),
                     client_network_id=data.get("client_network_id"),
                     remote_snow_id=data.get("snow_id"),
+                    network_name=data.get("network_name"),
+                    head_device_id=data.get("head_device_id"),
+                    head_snow_id=data.get("head_snow_id"),
+                    head_device_name=data.get("head_device_name"),
+                    roster=data.get("roster") if isinstance(data.get("roster"), list) else None,
+                    linked_networks=data.get("linked_networks") if isinstance(data.get("linked_networks"), list) else None,
                 )
 
             elif auth_token:
@@ -281,6 +308,17 @@ class SnowPeerClient:
                     except Exception as m_err:
                         logger.debug("Failed parsing remote manifest: %s", m_err)
 
+                net_roster = data.get("network_roster") if isinstance(data.get("network_roster"), dict) else {}
+                roster_members = (
+                    data.get("roster")
+                    if isinstance(data.get("roster"), list)
+                    else (net_roster.get("members") if isinstance(net_roster.get("members"), list) else None)
+                )
+                linked_nets = (
+                    data.get("linked_networks")
+                    if isinstance(data.get("linked_networks"), list)
+                    else (net_roster.get("linked_networks") if isinstance(net_roster.get("linked_networks"), list) else None)
+                )
                 return PeerConnectionResult(
                     success=True,
                     status="AUTHENTICATED",
@@ -289,6 +327,13 @@ class SnowPeerClient:
                     auth_token=self._auth_token,
                     cert_fingerprint=self._connected_fingerprint,
                     manifest=raw_manifest if isinstance(raw_manifest, dict) else None,
+                    network_id=data.get("network_id") or net_roster.get("network_id"),
+                    network_name=data.get("network_name") or net_roster.get("network_name"),
+                    head_device_id=data.get("head_device_id") or net_roster.get("head_device_id"),
+                    head_snow_id=data.get("head_snow_id") or net_roster.get("head_snow_id"),
+                    head_device_name=data.get("head_device_name") or net_roster.get("head_device_name"),
+                    roster=roster_members,
+                    linked_networks=linked_nets,
                 )
 
             else:

@@ -1406,7 +1406,7 @@ class SnowHttpTransferServer:
                 return 2
             return 1
 
-        version_name = getattr(self.config, "version", "7.1.0") or "7.1.0"
+        version_name = getattr(self.config, "version", "7.1.3") or "7.1.3"
         cfg_match = _re.search(r"(\d+)\.(\d+)\.(\d+)", version_name)
         if cfg_match:
             version_code = _infer_android_version_code(
