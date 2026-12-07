@@ -1688,7 +1688,7 @@ class SnowIpcServer:
                             "status": "ENGINE_UNAVAILABLE",
                             "error": "Transfer manager unavailable for image push.",
                         }, now_authed
-                    from snow.transfer.manager import TransferDirection, TransferState
+                    from snow.transfer.manager import TransferDirection, TransferManager, TransferState
                     t_port = 8766
                     if cs and getattr(cs, "http_transfer_server", None):
                         t_port = cs.http_transfer_server.bound_port or 8766
@@ -1788,7 +1788,7 @@ class SnowIpcServer:
                             "status": "ENGINE_UNAVAILABLE",
                             "error": "Transfer manager unavailable for clipboard file push.",
                         }, now_authed
-                    from snow.transfer.manager import TransferDirection, TransferState
+                    from snow.transfer.manager import TransferDirection, TransferManager, TransferState
                     t_port = 8766
                     if cs and getattr(cs, "http_transfer_server", None):
                         t_port = cs.http_transfer_server.bound_port or 8766
@@ -3347,6 +3347,16 @@ class SnowIpcServer:
                 pass
 
         staged_cleanup = getattr(self, "_async_transfer_cleanup_paths", {}).pop(transfer_id, None)
+        if not staged_cleanup:
+            rec_staged = (
+                cs.transfer_manager.pop_staged_cleanup_path(transfer_id)
+                if hasattr(cs.transfer_manager, "pop_staged_cleanup_path")
+                else getattr(record, "staged_cleanup_path", None)
+            )
+            if rec_staged:
+                staged_cleanup = Path(rec_staged)
+                if hasattr(record, "staged_cleanup_path"):
+                    record.staged_cleanup_path = None
         if staged_cleanup and staged_cleanup.exists():
             try:
                 staged_cleanup.unlink(missing_ok=True)
@@ -3457,7 +3467,7 @@ class SnowIpcServer:
         else:
             file_sha256 = await asyncio.to_thread(compute_stream_sha256, safe_path)
 
-        from snow.transfer.manager import TransferDirection, TransferState
+        from snow.transfer.manager import TransferDirection, TransferManager, TransferState
 
         # Bounded active async queue (prevent unbounded pending upload backlog)
         if async_transfer:
@@ -3546,6 +3556,9 @@ class SnowIpcServer:
             transport_badge=eff_badge,
             pinned_host=eff_host,
         )
+        record.awaiting_receiver_ack = True
+        if is_web_temp_staged:
+            record.staged_cleanup_path = str(safe_path)
 
         transfer_port = (
             cs.http_transfer_server.bound_port
@@ -3609,6 +3622,25 @@ class SnowIpcServer:
             )
             return {"success": False, "status": "TRANSFER_FAILED", "error": err_msg}
 
+        def _cleanup_staged_temp(tx_id: str, fallback_path: Optional[Path] = None) -> None:
+            cleanup_p = None
+            if hasattr(self, "_async_transfer_cleanup_paths"):
+                cleanup_p = self._async_transfer_cleanup_paths.pop(tx_id, None)
+            if hasattr(cs.transfer_manager, "pop_staged_cleanup_path"):
+                rec_p = cs.transfer_manager.pop_staged_cleanup_path(tx_id)
+                if rec_p and not cleanup_p:
+                    cleanup_p = Path(rec_p)
+            elif getattr(record, "staged_cleanup_path", None):
+                if not cleanup_p:
+                    cleanup_p = Path(record.staged_cleanup_path)
+                record.staged_cleanup_path = None
+            cleanup_p = cleanup_p or fallback_path
+            if cleanup_p is not None:
+                try:
+                    Path(cleanup_p).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         if async_transfer:
             if is_web_temp_staged:
                 if not hasattr(self, "_async_transfer_cleanup_paths"):
@@ -3618,6 +3650,11 @@ class SnowIpcServer:
             async def _bg_async_dispatch() -> None:
                 try:
                     cs.transfer_manager.update_offset(record.transfer_id, 0)
+                    if record.status not in TransferManager.TERMINAL_STATES:
+                        if hasattr(cs.transfer_manager, "mark_transferring"):
+                            cs.transfer_manager.mark_transferring(record.transfer_id)
+                        if record.status not in TransferManager.TERMINAL_STATES:
+                            record.status = TransferState.TRANSFERRING
                     if record.status == TransferState.CANCELLED:
                         return
                     dispatch_res = await _dispatch_once(max(min(timeout, 90.0), 60.0))
@@ -3637,12 +3674,33 @@ class SnowIpcServer:
                             dispatch_res.get("error") or "Transfer rejected by target device.",
                         )
                         return
-                    inner = dispatch_res.get("data") if isinstance(dispatch_res.get("data"), dict) else dispatch_res
-                    remote_status = str(
-                        (inner or {}).get("status") or dispatch_res.get("status") or ""
-                    ).strip().upper()
-                    if remote_status in ("SUCCESS", "COMPLETED") or dispatch_res.get("status") == "SUCCESS":
+
+                    outer_payload = dispatch_res.get("data") if isinstance(dispatch_res.get("data"), dict) else {}
+                    inner_data = outer_payload.get("data") if isinstance(outer_payload.get("data"), dict) else outer_payload
+                    outer_st = str(outer_payload.get("status") or "").strip().upper()
+                    inner_st = str((inner_data or {}).get("status") or "").strip().upper()
+                    disp_st = str(dispatch_res.get("status") or "").strip().upper()
+                    is_accepted_ack = (
+                        inner_st == "ACCEPTED"
+                        or outer_st == "ACCEPTED"
+                        or disp_st == "ACCEPTED"
+                        or bool((inner_data or {}).get("accepted"))
+                        or bool(outer_payload.get("accepted"))
+                    )
+                    is_explicit_completed = (
+                        not is_accepted_ack
+                        and (inner_st == "COMPLETED" or outer_st == "COMPLETED" or disp_st == "COMPLETED")
+                    )
+                    if is_explicit_completed:
                         cs.transfer_manager.mark_completed(record.transfer_id)
+                    else:
+                        # Async offer accepted: stay in TRANSFERRING and keep staged file until
+                        # receiver sends file_transfer_update(COMPLETED/FAILED/CANCELLED).
+                        if record.status not in TransferManager.TERMINAL_STATES:
+                            if hasattr(cs.transfer_manager, "mark_transferring"):
+                                cs.transfer_manager.mark_transferring(record.transfer_id)
+                            if record.status not in TransferManager.TERMINAL_STATES:
+                                record.status = TransferState.TRANSFERRING
                 except asyncio.CancelledError:
                     cs.transfer_manager.cancel_transfer(record.transfer_id, device_id)
                 except Exception as exc:
@@ -3650,20 +3708,16 @@ class SnowIpcServer:
                         cs.transfer_manager.mark_failed(record.transfer_id, str(exc))
                 finally:
                     self._async_transfer_tasks.pop(record.transfer_id, None)
-                    if is_web_temp_staged:
-                        cleanup_p = None
-                        if hasattr(self, "_async_transfer_cleanup_paths"):
-                            cleanup_p = self._async_transfer_cleanup_paths.pop(record.transfer_id, None)
-                        cleanup_p = cleanup_p or safe_path
-                        try:
-                            Path(cleanup_p).unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                    if router is not None and hasattr(router, "clear_pinned_transfer_route"):
-                        try:
-                            router.clear_pinned_transfer_route(record.transfer_id)
-                        except Exception:
-                            pass
+                    cur_rec = cs.transfer_manager.get_transfer(record.transfer_id) or record
+                    is_terminal = getattr(cur_rec, "status", None) in TransferManager.TERMINAL_STATES
+                    if is_terminal:
+                        if is_web_temp_staged:
+                            _cleanup_staged_temp(record.transfer_id, safe_path)
+                        if router is not None and hasattr(router, "clear_pinned_transfer_route"):
+                            try:
+                                router.clear_pinned_transfer_route(record.transfer_id)
+                            except Exception:
+                                pass
 
             if not hasattr(self, "_async_transfer_tasks"):
                 self._async_transfer_tasks = {}
@@ -3825,7 +3879,7 @@ class SnowIpcServer:
         if not paired:
             return {"success": False, "status": "DEVICE_NOT_PAIRED", "error": f"Device '{device_id}' is not paired."}
 
-        from snow.transfer.manager import TransferDirection, TransferState
+        from snow.transfer.manager import TransferDirection, TransferManager, TransferState
 
         # 1. Pre-check SHA-256 duplicate for already existing completed file upload
         dest_path = cs.storage_manager.resolve_destination_path(clean_name)

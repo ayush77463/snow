@@ -741,6 +741,44 @@ class RelayClient @JvmOverloads constructor(
         cleanupAllIncomingTransfers()
     }
 
+    /**
+     * Triggered when OS network connectivity returns: immediately nudges an existing
+     * `ONLINE_RELAYED` socket with a keepalive ping, or triggers immediate reconnect if dropped.
+     */
+    fun nudgeKeepaliveOrReconnect() {
+        val ws = webSocket
+        val state = _reachabilityState.value
+        if (ws == null || state == ReachabilityState.UNREACHABLE_OFFLINE) {
+            if (shouldReconnect || state == ReachabilityState.UNREACHABLE_OFFLINE) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                reconnectAttempts = 0
+                connect()
+            }
+            return
+        }
+        if (state == ReachabilityState.ONLINE_RELAYED) {
+            val ok = try {
+                ws.send(
+                    JSONObject().apply {
+                        put("type", "ping")
+                        put("time", System.currentTimeMillis())
+                    }.toString()
+                )
+            } catch (_: Exception) {
+                false
+            }
+            if (!ok) {
+                SafeLog.w(TAG, "Relay keepalive ping failed on network available; reconnecting immediately.")
+                reconnectJob?.cancel()
+                reconnectJob = null
+                reconnectAttempts = 0
+                _reachabilityState.value = ReachabilityState.UNREACHABLE_OFFLINE
+                connect()
+            }
+        }
+    }
+
     private fun cleanupAllIncomingTransfers() {
         for (key in incomingFileTransfers.keys().toList()) {
             val st = incomingFileTransfers.remove(key) ?: continue

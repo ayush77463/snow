@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import uuid
@@ -588,3 +589,36 @@ def commit_verified_clipboard_files(
     except Exception:
         _cleanup_parts()
         raise
+
+
+def cleanup_abandoned_web_staged_files(
+    stage_dir: Optional[Path] = None,
+    max_age_seconds: float = 7200.0,
+    active_staged_paths: Optional[Set[Path]] = None,
+) -> int:
+    """Prune abandoned Web upload staged temp files older than max_age_seconds (default 2h)."""
+    root = (stage_dir or (Path(tempfile.gettempdir()) / "snow_web_uploads")).resolve()
+    if not root.exists() or not root.is_dir():
+        return 0
+    protected: Set[Path] = set()
+    for p in (active_staged_paths or set()):
+        try:
+            protected.add(Path(p).resolve())
+        except Exception:
+            pass
+    now = time.time()
+    cleaned = 0
+    for item in root.iterdir():
+        try:
+            if not item.is_file() or _is_reparse_or_symlink_path(item):
+                continue
+            if item.resolve() in protected:
+                continue
+            mtime = item.stat().st_mtime
+            if (now - mtime) > max_age_seconds:
+                item.unlink(missing_ok=True)
+                cleaned += 1
+                logger.info("Cleaned up abandoned staged upload '%s'", item.name)
+        except Exception as exc:
+            logger.warning("Error inspecting/removing staged upload '%s': %s", item, exc)
+    return cleaned

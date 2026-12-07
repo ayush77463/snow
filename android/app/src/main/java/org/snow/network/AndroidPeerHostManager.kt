@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +26,7 @@ import org.snow.security.DeviceKeyManager
 import org.snow.security.EncryptedFilePeerHostCertStorage
 import org.snow.security.PeerHostCertStorage
 import org.snow.security.SafeLog
+import org.snow.security.SharedPreferencesTokenStorage
 import org.snow.security.TokenStorage
 import org.snow.transfer.FileTransferClient
 import java.io.File
@@ -82,6 +85,10 @@ class AndroidPeerHostManager(
     private val certStorage: PeerHostCertStorage? = null
 ) {
     constructor(context: Context) : this(EncryptedFilePeerHostCertStorage(context)) {
+        appContext = context.applicationContext
+    }
+
+    internal fun attachAppContextForTest(context: Context) {
         appContext = context.applicationContext
     }
 
@@ -241,6 +248,20 @@ class AndroidPeerHostManager(
     private var onHostNetworkUpdatedCallback: ((String?) -> Unit)? = null
     @Volatile
     var onRendezvousSlotOpened: (() -> Unit)? = null
+
+    @Volatile
+    var relayStandbyAwaiter: (suspend (timeoutMs: Long) -> Boolean)? = null
+
+    @Volatile
+    private var cachedDispatcherForRelayPair: AndroidCapabilityDispatcher? = null
+    @Volatile
+    private var cachedTokenStorageForRelayPair: TokenStorage? = null
+    @Volatile
+    private var cachedSecondaryTokenStorageForRelayPair: TokenStorage? = null
+    @Volatile
+    private var cachedManifestProviderForRelayPair: (() -> Map<String, Any?>)? = null
+    @Volatile
+    private var cachedPerDeviceProfileProviderForRelayPair: ((String) -> String)? = null
     private val mergeProposals = java.util.concurrent.ConcurrentHashMap<String, MergeProposalRecord>()
     private var failedPinAttempts: Int = 0
     private var lockoutUntilMillis: Long = 0L
@@ -466,11 +487,85 @@ class AndroidPeerHostManager(
         data: Map<String, Any?>,
         remoteSourceId: String? = null
     ): Pair<Map<String, Any?>?, SnowError?> {
-        val srv = server ?: return null to SnowError(
+        val srv = server ?: buildHeadlessRelayedPairServer() ?: return null to SnowError(
             ErrorCode.UNAUTHORIZED,
             "Android Peer Host is not active to process pairing requests."
         )
         return srv.handlePairRequestMap(data, remoteHost = remoteSourceId)
+    }
+
+    @Synchronized
+    private fun buildHeadlessRelayedPairServer(): AndroidPeerHostServer? {
+        val ctx = appContext
+        val disp = cachedDispatcherForRelayPair ?: ctx?.let { AndroidCapabilityDispatcher(it) { null } } ?: return null
+        val primaryTok = cachedTokenStorageForRelayPair
+            ?: ctx?.let { SharedPreferencesTokenStorage(it, SharedPreferencesTokenStorage.PEER_HOST_PREFS_NAME) }
+            ?: return null
+        val secondaryTok = cachedSecondaryTokenStorageForRelayPair
+            ?: ctx?.let { SharedPreferencesTokenStorage(it) }
+        val devId = localDeviceIdProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() }
+            ?: configuredLocalDeviceId.trim().takeIf { it.isNotBlank() }
+            ?: ctx?.let { runCatching { DeviceIdentity.getOrCreate(it).deviceId }.getOrNull() }
+            ?: return null
+        val snowIdVal = configuredSnowId?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+            ?: deviceKeyIdentityProvider?.invoke()?.snowId
+            ?: ctx?.let { runCatching { DeviceKeyManager(it).getOrCreate().snowId }.getOrNull() }
+        val headless = AndroidPeerHostServer(
+            requestedPort = activePort,
+            tokenStorage = primaryTok,
+            dispatcher = disp,
+            localDeviceId = devId,
+            manifestProvider = cachedManifestProviderForRelayPair ?: { emptyMap() },
+            pinVerifier = { verifyAndConsumePairingPin(it) },
+            handshakeTokenVerifier = { tok, net -> verifyAndConsumeHandshakeToken(tok, net) },
+            hostSnowId = snowIdVal,
+            hostNetworkId = configuredNetworkId,
+            defaultMediaPort = activeMediaPort,
+            hostNetworkIdProvider = { configuredNetworkId },
+            pinDetailedVerifier = { verifyAndConsumePairingPinDetailed(it) },
+            onNetworkNegotiated = { outcome ->
+                val effectiveNet = outcome.effectiveHostNetworkId?.trim()?.uppercase()
+                if (effectiveNet != null && effectiveNet != configuredNetworkId) {
+                    setConfiguredNetworkId(effectiveNet)
+                    onHostNetworkUpdatedCallback?.invoke(effectiveNet)
+                }
+                if (outcome.networkConflict && !outcome.mergeTxId.isNullOrBlank() &&
+                    effectiveNet != null && !outcome.peerNetworkId.isNullOrBlank()
+                ) {
+                    mergeProposals[outcome.mergeTxId] = MergeProposalRecord(
+                        txId = outcome.mergeTxId,
+                        sourceNetworkId = effectiveNet,
+                        targetNetworkId = outcome.peerNetworkId,
+                        survivingNetworkId = outcome.survivingNetworkId ?: effectiveNet,
+                        sourceOwnerDeviceId = devId,
+                        targetOwnerDeviceId = outcome.peerDeviceId,
+                        sourceOwnerApproved = false,
+                        targetOwnerApproved = outcome.networkAction == "MERGE_APPROVAL_REQUIRED",
+                        status = "PENDING"
+                    )
+                }
+                try {
+                    onNetworkNegotiationOutcomeCallback?.invoke(outcome)
+                } catch (e: Exception) {
+                    SafeLog.w(TAG, "onNetworkNegotiationOutcomeCallback error: ${e.message}")
+                }
+            },
+            mergeDecisionHandler = { txId, decision, actingDev ->
+                resolveMergeDecision(txId, decision, actingDev)
+            },
+            perDeviceProfileProvider = cachedPerDeviceProfileProviderForRelayPair,
+            secondaryTokenStorage = secondaryTok,
+            hostNetworkMetaProvider = hostNetworkMetaProvider,
+            networkControlHandler = networkControlHandler
+        )
+        headless.onPeerAuthenticated = { event ->
+            try {
+                onPeerAuthenticated?.invoke(event)
+            } catch (e: Exception) {
+                SafeLog.w(TAG, "AndroidPeerHostManager headless onPeerAuthenticated error: ${e.message}")
+            }
+        }
+        return headless
     }
 
     @Synchronized
@@ -488,13 +583,33 @@ class AndroidPeerHostManager(
         val cleanHtok = handshakeToken?.trim()?.takeIf { it.isNotBlank() }
         if (cleanPin.isBlank() && cleanHtok == null) return
 
+        try {
+            onRendezvousSlotOpened?.invoke()
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "onRendezvousSlotOpened callback error: ${e.message}")
+        }
+
         activeRendezvousRegisterJob?.cancel()
         activeRendezvousRegisterJob = managerScope.launch {
-            registerRendezvousSlotSync(
-                pin = cleanPin,
-                handshakeToken = cleanHtok,
-                timeoutMs = 12_000L
-            )
+            coroutineScope {
+                val rdvJob = async {
+                    registerRendezvousSlotSync(
+                        pin = cleanPin,
+                        handshakeToken = cleanHtok,
+                        timeoutMs = 12_000L
+                    )
+                }
+                val standbyJob = async {
+                    try {
+                        relayStandbyAwaiter?.invoke(3_500L)
+                    } catch (e: Exception) {
+                        SafeLog.w(TAG, "Standby relay awaiter error: ${e.message}")
+                        false
+                    }
+                }
+                rdvJob.await()
+                standbyJob.await()
+            }
         }
     }
 
@@ -1080,8 +1195,14 @@ class AndroidPeerHostManager(
         freeSpaceProvider: ((java.io.File) -> Long)? = null,
         onHostNetworkUpdated: ((String?) -> Unit)? = null,
         secondaryTokenStorage: TokenStorage? = null,
-        commitReceivedFileCallback: ((partFile: File, fileName: String) -> String?)? = null
+        commitReceivedFileCallback: ((partFile: File, fileName: String) -> String?)? = null,
+        preservePairingCredentials: Boolean = false
     ): Boolean {
+        cachedDispatcherForRelayPair = dispatcher
+        cachedTokenStorageForRelayPair = tokenStorage
+        cachedSecondaryTokenStorageForRelayPair = secondaryTokenStorage
+        cachedManifestProviderForRelayPair = manifestProvider
+        cachedPerDeviceProfileProviderForRelayPair = perDeviceProfileProvider
         if (!hostModeSettingEnabled.get()) {
             SafeLog.w(
                 TAG,
@@ -1096,7 +1217,13 @@ class AndroidPeerHostManager(
             return true
         }
 
+        val savedPin = if (preservePairingCredentials) currentEphemeralPin else null
+        val savedHtok = if (preservePairingCredentials) currentHandshakeToken else null
         disableHostMode()
+        if (preservePairingCredentials) {
+            currentEphemeralPin = savedPin
+            currentHandshakeToken = savedHtok
+        }
         configuredSnowId = snowId?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         configuredNetworkId = networkId?.trim()?.uppercase()?.takeIf { isValidCanonicalNetworkId(it) }
         configuredLocalDeviceId = localDeviceId.trim()

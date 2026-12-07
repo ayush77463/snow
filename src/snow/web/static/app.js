@@ -3697,7 +3697,7 @@
         xhr.upload.onprogress = (e) => {
             if (entry.cancelled || !activeTransfers.has(entry.id)) return;
             if (e.lengthComputable) {
-                const pct = Math.min(15, Math.round((e.loaded / e.total) * 15));
+                const pct = Math.min(50, Math.round((e.loaded / e.total) * 50));
                 const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
                 entry.loaded = e.loaded;
                 entry.total = e.total;
@@ -3731,12 +3731,12 @@
                     entry.serverTransferId = serverTid;
                     entry.status = "delivering";
                     entry.stageLabel = `Delivering to ${devLabel}`;
-                    entry.pct = Math.max(entry.pct || 0, 15);
+                    entry.pct = Math.max(entry.pct || 0, 50);
                     renderActiveTransfers();
                     while (!entry.cancelled && activeTransfers.has(entry.id)) {
                         await new Promise(r => setTimeout(r, 750));
                         if (entry.cancelled || !activeTransfers.has(entry.id)) break;
-                        const st = await apiRequest(`/api/files/transfer/${encodeURIComponent(serverTid)}/status`);
+                        const st = await apiRequest(`/api/files/transfers/${encodeURIComponent(serverTid)}/status`);
                         if (entry.cancelled || !activeTransfers.has(entry.id)) break;
                         const stData = st?.data || {};
                         const pollBadge = stData.transport_badge || stData.route_badge || "";
@@ -3756,17 +3756,24 @@
                             showNotificationToast(`Sent ${entry.filename}!`, "success");
                             reload = true;
                             break;
-                        } else if (state === "CANCELLED" || state === "FAILED" || !st?.success) {
+                        } else if (state === "CANCELLED" || state === "FAILED" || st?.status === "NOT_FOUND" || !st?.success) {
+                            const errMsg = stData.error_message || st?.error || (
+                                st?.status === "NOT_FOUND"
+                                    ? `Transfer ${serverTid} not found (404).`
+                                    : `Failed sending ${entry.filename}`
+                            );
+                            entry.stageLabel = state === "CANCELLED" ? "Cancelled" : "Failed";
+                            entry.indeterminate = false;
                             renderActiveTransfers();
-                            showNotificationToast(stData.error_message || st?.error || `Failed sending ${entry.filename}`, "error");
+                            showNotificationToast(errMsg, state === "CANCELLED" ? "warning" : "error");
                             break;
                         } else {
                             const curOff = Number(stData.current_offset || 0);
                             const tot = Number(stData.file_size || entry.total || 0);
                             entry.loaded = curOff;
                             entry.total = tot;
-                            const mapped = tot > 0 ? Math.min(99, 15 + Math.round((curOff / tot) * 84)) : 50;
-                            entry.pct = Math.max(entry.pct || 15, mapped);
+                            const mapped = tot > 0 ? Math.min(99, 50 + Math.round((curOff / tot) * 49)) : 50;
+                            entry.pct = Math.max(entry.pct || 50, mapped);
                             entry.stageLabel = `Delivering to ${devLabel}`;
                             entry.indeterminate = tot === 0;
                             renderActiveTransfers();

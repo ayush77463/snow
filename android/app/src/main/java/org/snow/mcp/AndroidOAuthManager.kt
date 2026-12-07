@@ -20,6 +20,8 @@ import java.util.ArrayDeque
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Normalized HTTP request envelope delivered by Render Hub WebSocket tunnel
@@ -119,6 +121,29 @@ data class TokenValidationResult(
     val httpStatus: Int = 401
 )
 
+data class PersistedMcpSession(
+    val sessionId: String,
+    val clientId: String,
+    val familyId: String,
+    val resource: String,
+    val protocolVersion: String,
+    val createdAtMs: Long,
+    @Volatile var lastSeenMs: Long,
+    val expiresAtMs: Long,
+    val hmacTag: String
+)
+
+enum class McpSessionRecoveryStatus {
+    VALID,
+    NOT_FOUND_OR_EXPIRED,
+    FORBIDDEN_MISMATCH_OR_FORGED
+}
+
+data class McpSessionRecoveryResult(
+    val status: McpSessionRecoveryStatus,
+    val session: PersistedMcpSession? = null
+)
+
 class BoundedWindowRateLimiter(
     private val limit: Int,
     private val windowMs: Long = 60_000L,
@@ -193,12 +218,18 @@ class AndroidOAuthManager(
         const val MAX_BODY_BYTES = 16 * 1024
         const val MAX_REGISTERED_CLIENTS = 64
         const val MAX_PENDING_CONSENTS = 32
+        const val MAX_MCP_SESSIONS = 128
         const val AUTH_CODE_TTL_MS = 120_000L
         const val CONSENT_TTL_MS = 300_000L
         const val ACCESS_TOKEN_TTL_MS = 3_600_000L
         const val REFRESH_TOKEN_TTL_MS = 30L * 24L * 3600_000L
+        const val MCP_SESSION_TTL_MS = 24L * 3600_000L
 
         val SUPPORTED_SCOPES = linkedSetOf("snow:read", "snow:write", "snow:execute", "snow:mesh")
+        val METADATA_SCOPES_SUPPORTED = listOf(
+            "snow:mcp", "claudeai", "mcp", "read", "write",
+            "snow:read", "snow:write", "snow:execute", "snow:mesh"
+        )
         private val CODE_CHALLENGE_REGEX = Regex("^[A-Za-z0-9_-]{43,128}$")
         private val CODE_VERIFIER_REGEX = Regex("^[A-Za-z0-9._~-]{43,128}$")
         private val SNOW_ID_REGEX = Regex("^SNW-[A-Z0-9]{4}-[A-Z0-9]{4}$")
@@ -206,6 +237,30 @@ class AndroidOAuthManager(
         private val FORWARDED_PREFIX_REGEX = Regex("^/u/SNW-[A-Z0-9]{4}-[A-Z0-9]{4}$")
 
         private val secureRandom = SecureRandom()
+
+        fun normalizeResourceUri(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return ""
+            val uri = try {
+                URI(trimmed)
+            } catch (_: Exception) {
+                return trimmed
+            }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return trimmed
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return trimmed
+            val authority = if (uri.port > 0) "$host:${uri.port}" else host
+            val path = uri.rawPath?.trimEnd('/').orEmpty()
+            val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+            val fragment = uri.rawFragment?.let { "#$it" }.orEmpty()
+            return "$scheme://$authority$path$query$fragment"
+        }
+
+        internal fun hmacSha256Base64Url(keyBytes: ByteArray, data: String): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(keyBytes, "HmacSHA256"))
+            val sig = mac.doFinal(data.toByteArray(StandardCharsets.UTF_8))
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(sig)
+        }
 
         fun randomToken(numBytes: Int = 24): String {
             val buf = ByteArray(numBytes)
@@ -442,6 +497,8 @@ class AndroidOAuthManager(
     private val accessTokens = linkedMapOf<String, AccessTokenRecord>()
     private val refreshTokens = linkedMapOf<String, RefreshTokenRecord>()
     private val revokedFamilies = hashSetOf<String>()
+    private val mcpSessions = linkedMapOf<String, PersistedMcpSession>()
+    private var sessionHmacKeyBytes: ByteArray? = null
 
     private val registerLimiter = BoundedWindowRateLimiter(limit = 30, windowMs = 60_000L, clockMs = clockMs)
     private val authorizeLimiter = BoundedWindowRateLimiter(limit = 40, windowMs = 60_000L, clockMs = clockMs)
@@ -493,6 +550,8 @@ class AndroidOAuthManager(
         accessTokens.clear()
         refreshTokens.clear()
         revokedFamilies.clear()
+        mcpSessions.clear()
+        sessionHmacKeyBytes = null
     }
 
     private fun restoreFromJsonLocked(root: JSONObject) {
@@ -575,6 +634,41 @@ class AndroidOAuthManager(
                 )
             }
         }
+        val hmacB64 = root.optString("session_hmac_key_b64", "").trim()
+        if (hmacB64.isNotEmpty()) {
+            sessionHmacKeyBytes = runCatching { Base64.getDecoder().decode(hmacB64) }
+                .getOrNull()
+                ?.takeIf { it.size >= 32 }
+        }
+        root.optJSONArray("mcp_sessions")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val sid = o.optString("session_id").trim()
+                val cid = o.optString("client_id").trim()
+                val fid = o.optString("family_id").trim()
+                val res = normalizeResourceUri(o.optString("resource", ""))
+                val proto = o.optString("protocol_version", "2025-11-25").trim()
+                val created = o.optLong("created_at_ms", now)
+                val lastSeen = o.optLong("last_seen_ms", created)
+                val exp = o.optLong("expires_at_ms", 0L)
+                val tag = o.optString("hmac_tag", "").trim()
+                val clientObj = clients[cid]
+                if (sid.isEmpty() || cid.isEmpty() || fid.isEmpty() || res.isEmpty() || tag.isEmpty()) continue
+                if (exp < now || (now - lastSeen) > MCP_SESSION_TTL_MS) continue
+                if (fid in revokedFamilies || clientObj == null || clientObj.revoked) continue
+                mcpSessions[sid] = PersistedMcpSession(
+                    sessionId = sid,
+                    clientId = cid,
+                    familyId = fid,
+                    resource = res,
+                    protocolVersion = proto,
+                    createdAtMs = created,
+                    lastSeenMs = lastSeen,
+                    expiresAtMs = exp,
+                    hmacTag = tag
+                )
+            }
+        }
     }
 
     private fun persistStateLocked() {
@@ -640,6 +734,31 @@ class AndroidOAuthManager(
         val revokedList = revokedFamilies.toList().takeLast(256)
         root.put("revoked_families", JSONArray(revokedList))
 
+        sessionHmacKeyBytes?.let { keyBytes ->
+            root.put("session_hmac_key_b64", Base64.getEncoder().encodeToString(keyBytes))
+        }
+        val mcpSessArr = JSONArray()
+        for (s in mcpSessions.values) {
+            val c = clients[s.clientId]
+            if (c == null || c.revoked || s.familyId in revokedFamilies || s.expiresAtMs < now || (now - s.lastSeenMs) > MCP_SESSION_TTL_MS) {
+                continue
+            }
+            mcpSessArr.put(
+                JSONObject().apply {
+                    put("session_id", s.sessionId)
+                    put("client_id", s.clientId)
+                    put("family_id", s.familyId)
+                    put("resource", s.resource)
+                    put("protocol_version", s.protocolVersion)
+                    put("created_at_ms", s.createdAtMs)
+                    put("last_seen_ms", s.lastSeenMs)
+                    put("expires_at_ms", s.expiresAtMs)
+                    put("hmac_tag", s.hmacTag)
+                }
+            )
+        }
+        root.put("mcp_sessions", mcpSessArr)
+
         val payload = keyStoreManager.encrypt(root.toString().toByteArray(StandardCharsets.UTF_8))
         val committed = prefs.edit()
             .putInt(KEY_SCHEMA_VERSION, SCHEMA_VERSION)
@@ -704,7 +823,7 @@ class AndroidOAuthManager(
         val payload = JSONObject().apply {
             put("resource", resource)
             put("authorization_servers", JSONArray(listOf(issuer)))
-            put("scopes_supported", JSONArray(SUPPORTED_SCOPES.toList()))
+            put("scopes_supported", JSONArray(METADATA_SCOPES_SUPPORTED))
             put("bearer_methods_supported", JSONArray(listOf("header")))
             put("resource_name", "SNOW Android MCP Bridge ($snowId)")
         }
@@ -719,7 +838,7 @@ class AndroidOAuthManager(
             put("token_endpoint", "$issuer/oauth/token")
             put("registration_endpoint", "$issuer/oauth/register")
             put("revocation_endpoint", "$issuer/oauth/revoke")
-            put("scopes_supported", JSONArray(SUPPORTED_SCOPES.toList()))
+            put("scopes_supported", JSONArray(METADATA_SCOPES_SUPPORTED))
             put("response_types_supported", JSONArray(listOf("code")))
             put("grant_types_supported", JSONArray(listOf("authorization_code", "refresh_token")))
             put("code_challenge_methods_supported", JSONArray(listOf("S256")))
@@ -1317,7 +1436,7 @@ class AndroidOAuthManager(
                 return errorJson(400, "invalid_grant", "client_id or redirect_uri mismatch.")
             }
             val recIssuer = rec.resource.removeSuffix("/mcp")
-            if (requestedResource != null && normalizeRequestedResource(requestedResource, recIssuer, rec.resource) != rec.resource) {
+            if (requestedResource != null && normalizeRequestedResource(requestedResource, recIssuer, rec.resource) != normalizeResourceUri(rec.resource)) {
                 return errorJson(400, "invalid_target", "resource parameter mismatch.")
             }
             if (!constantTimeEquals(computedChallenge, rec.codeChallenge)) {
@@ -1384,7 +1503,7 @@ class AndroidOAuthManager(
                 return errorJson(400, "invalid_grant", "Refresh token expired or client mismatch.")
             }
             val recIssuer = rec.resource.removeSuffix("/mcp")
-            if (requestedResource != null && normalizeRequestedResource(requestedResource, recIssuer, rec.resource) != rec.resource) {
+            if (requestedResource != null && normalizeRequestedResource(requestedResource, recIssuer, rec.resource) != normalizeResourceUri(rec.resource)) {
                 return errorJson(400, "invalid_target", "resource parameter mismatch.")
             }
 
@@ -1471,7 +1590,7 @@ class AndroidOAuthManager(
 
         val h = sha256Hex(token)
         val now = clockMs()
-        val normalizedExpected = expectedResource.trimEnd('/')
+        val normalizedExpected = normalizeResourceUri(expectedResource)
 
         synchronized(lock) {
             val rec = accessTokens[h]
@@ -1498,7 +1617,7 @@ class AndroidOAuthManager(
                     httpStatus = 401
                 )
             }
-            if (rec.resource.trimEnd('/') != normalizedExpected) {
+            if (normalizeResourceUri(rec.resource) != normalizedExpected) {
                 return TokenValidationResult(
                     valid = false,
                     errorCode = "invalid_token",
@@ -1570,6 +1689,8 @@ class AndroidOAuthManager(
             }
             val codeKeys = authCodes.entries.filter { it.value.clientId == clean }.map { it.key }
             codeKeys.forEach { authCodes.remove(it) }
+            val sessKeys = mcpSessions.entries.filter { it.value.clientId == clean }.map { it.key }
+            sessKeys.forEach { mcpSessions.remove(it) }
             persistStateLocked()
             changed = true
             SafeLog.i(TAG, "Revoked Android OAuth client [$clean] and all issued tokens")
@@ -1619,6 +1740,167 @@ class AndroidOAuthManager(
         revokedFamilies.add(familyId)
         accessTokens.values.filter { it.familyId == familyId }.forEach { it.revoked = true }
         refreshTokens.values.filter { it.familyId == familyId }.forEach { it.revoked = true }
+        val sessKeys = mcpSessions.entries.filter { it.value.familyId == familyId }.map { it.key }
+        sessKeys.forEach { mcpSessions.remove(it) }
+    }
+
+    private fun ensureSessionHmacKeyLocked(): ByteArray {
+        val existing = sessionHmacKeyBytes
+        if (existing != null && existing.size >= 32) return existing
+        val generated = ByteArray(32)
+        secureRandom.nextBytes(generated)
+        sessionHmacKeyBytes = generated
+        return generated
+    }
+
+    private fun computeSessionHmacLocked(
+        clientId: String,
+        familyId: String,
+        normalizedResource: String,
+        nonce: String
+    ): String {
+        val key = ensureSessionHmacKeyLocked()
+        return hmacSha256Base64Url(key, "$clientId|$familyId|$normalizedResource|$nonce")
+    }
+
+    private fun parseSessionNonceAndMac(sessionId: String): Pair<String, String>? {
+        if (!sessionId.startsWith("mcp_and_")) return null
+        val tail = sessionId.substring("mcp_and_".length)
+        val dot = tail.indexOf('.')
+        if (dot <= 0 || dot >= tail.length - 1 || tail.indexOf('.', dot + 1) >= 0) return null
+        val nonce = tail.substring(0, dot)
+        val mac = tail.substring(dot + 1)
+        if (nonce.isBlank() || mac.isBlank()) return null
+        return nonce to mac
+    }
+
+    fun createMcpSession(
+        clientId: String,
+        familyId: String,
+        resource: String,
+        protocolVersion: String,
+        ttlMs: Long = MCP_SESSION_TTL_MS
+    ): PersistedMcpSession? {
+        val now = clockMs()
+        val normResource = normalizeResourceUri(resource)
+        synchronized(lock) {
+            if (corruptStateError != null) return null
+            val client = clients[clientId]
+            if (client == null || client.revoked || familyId in revokedFamilies || normResource.isEmpty()) {
+                return null
+            }
+            pruneExpiredMcpSessionsLocked(now)
+            val nonce = randomToken(16)
+            val macTag = computeSessionHmacLocked(clientId, familyId, normResource, nonce)
+            val sessionId = "mcp_and_${nonce}.$macTag"
+            val rec = PersistedMcpSession(
+                sessionId = sessionId,
+                clientId = clientId,
+                familyId = familyId,
+                resource = normResource,
+                protocolVersion = protocolVersion,
+                createdAtMs = now,
+                lastSeenMs = now,
+                expiresAtMs = now + ttlMs.coerceAtLeast(1_000L),
+                hmacTag = macTag
+            )
+            while (mcpSessions.size >= MAX_MCP_SESSIONS) {
+                val eldest = mcpSessions.entries.minByOrNull { it.value.lastSeenMs }?.key ?: break
+                mcpSessions.remove(eldest)
+            }
+            mcpSessions[sessionId] = rec
+            persistStateLocked()
+            return rec
+        }
+    }
+
+    fun recoverMcpSession(
+        sessionId: String,
+        clientId: String,
+        familyId: String,
+        expectedResource: String
+    ): McpSessionRecoveryResult {
+        val cleanSid = sessionId.trim()
+        if (cleanSid.isEmpty()) {
+            return McpSessionRecoveryResult(McpSessionRecoveryStatus.NOT_FOUND_OR_EXPIRED)
+        }
+        val now = clockMs()
+        val normExpected = normalizeResourceUri(expectedResource)
+        synchronized(lock) {
+            if (corruptStateError != null) {
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.NOT_FOUND_OR_EXPIRED)
+            }
+            val pruned = pruneExpiredMcpSessionsLocked(now)
+            val client = clients[clientId]
+            if (client == null || client.revoked || familyId in revokedFamilies) {
+                if (pruned) persistStateLocked()
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.FORBIDDEN_MISMATCH_OR_FORGED)
+            }
+            val rec = mcpSessions[cleanSid]
+            if (rec == null) {
+                if (pruned) persistStateLocked()
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.NOT_FOUND_OR_EXPIRED)
+            }
+            if (rec.clientId != clientId || rec.familyId != familyId || normalizeResourceUri(rec.resource) != normExpected) {
+                if (pruned) persistStateLocked()
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.FORBIDDEN_MISMATCH_OR_FORGED)
+            }
+            if (now > rec.expiresAtMs || (now - rec.lastSeenMs) > MCP_SESSION_TTL_MS) {
+                mcpSessions.remove(cleanSid)
+                persistStateLocked()
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.NOT_FOUND_OR_EXPIRED)
+            }
+            val parsed = parseSessionNonceAndMac(cleanSid)
+            if (parsed == null) {
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.FORBIDDEN_MISMATCH_OR_FORGED)
+            }
+            val (nonce, presentedMac) = parsed
+            val expectedMac = computeSessionHmacLocked(rec.clientId, rec.familyId, normalizeResourceUri(rec.resource), nonce)
+            if (!constantTimeEquals(presentedMac, expectedMac) || !constantTimeEquals(rec.hmacTag, expectedMac)) {
+                return McpSessionRecoveryResult(McpSessionRecoveryStatus.FORBIDDEN_MISMATCH_OR_FORGED)
+            }
+            val delta = now - rec.lastSeenMs
+            rec.lastSeenMs = now
+            if (pruned || delta >= 60_000L) {
+                persistStateLocked()
+            }
+            return McpSessionRecoveryResult(McpSessionRecoveryStatus.VALID, rec)
+        }
+    }
+
+    fun removeMcpSession(sessionId: String): Boolean {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return false
+        synchronized(lock) {
+            val removed = mcpSessions.remove(clean) != null
+            if (removed && corruptStateError == null) {
+                persistStateLocked()
+            }
+            return removed
+        }
+    }
+
+    fun removeMcpSessionsForClient(clientId: String) {
+        val clean = clientId.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            val keys = mcpSessions.entries.filter { it.value.clientId == clean }.map { it.key }
+            if (keys.isNotEmpty()) {
+                keys.forEach { mcpSessions.remove(it) }
+                if (corruptStateError == null) persistStateLocked()
+            }
+        }
+    }
+
+    private fun pruneExpiredMcpSessionsLocked(now: Long): Boolean {
+        val expired = mcpSessions.entries.filter { (_, v) ->
+            val c = clients[v.clientId]
+            c == null || c.revoked || v.familyId in revokedFamilies ||
+                now > v.expiresAtMs || (now - v.lastSeenMs) > MCP_SESSION_TTL_MS
+        }.map { it.key }
+        if (expired.isEmpty()) return false
+        expired.forEach { mcpSessions.remove(it) }
+        return true
     }
 
     private fun pruneExpiredLocked(now: Long) {
@@ -1646,12 +1928,13 @@ class AndroidOAuthManager(
         issuer: String,
         canonicalResource: String
     ): String? {
-        val cleaned = rawResource?.trim()?.trimEnd('/') ?: return canonicalResource
-        val cleanIssuer = issuer.trim().trimEnd('/')
-        val cleanCanon = canonicalResource.trim().trimEnd('/')
+        val cleanCanon = normalizeResourceUri(canonicalResource)
+        val raw = rawResource ?: return cleanCanon
+        val cleaned = normalizeResourceUri(raw)
+        val cleanIssuer = normalizeResourceUri(issuer)
         return when {
-            cleaned.equals(cleanCanon, ignoreCase = true) -> cleanCanon
-            cleaned.equals(cleanIssuer, ignoreCase = true) -> cleanCanon
+            cleaned == cleanCanon -> cleanCanon
+            cleaned == cleanIssuer -> cleanCanon
             else -> null
         }
     }

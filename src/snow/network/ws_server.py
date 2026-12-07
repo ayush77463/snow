@@ -918,6 +918,10 @@ class SnowWebSocketServer:
                 await self._handle_federation_revoke(client, message, data, session, is_owner)
             elif action == "federation_kill_switch":
                 await self._handle_federation_kill_switch(client, message, data, session, is_owner)
+            elif action == "networks_list":
+                await self._handle_networks_list(client, message, data, session)
+            elif action == "network_proposals_list":
+                await self._handle_network_proposals_list(client, message, data, session)
             elif action == "network_membership_proposal":
                 await self._handle_network_membership_proposal(client, message, data, session)
             elif action == "network_membership_vote":
@@ -1541,6 +1545,83 @@ class SnowWebSocketServer:
                 "action": "network_link_revoke",
                 "data": {"revoked": revoked, "local_network_id": local_net, "peer_network_id": peer_net},
             },
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_networks_list(
+        self,
+        client: Any,
+        message: SnowMessage,
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        """Return active canonical SNOW networks with Head metadata and linked networks."""
+        status_filter = str(data.get("status") or "ACTIVE").strip().upper() or "ACTIVE"
+        raw_nets = (
+            self.db_manager.list_networks(status=status_filter)
+            if self.db_manager and hasattr(self.db_manager, "list_networks")
+            else []
+        )
+        enriched: list[dict[str, Any]] = []
+        for net in raw_nets or []:
+            if not isinstance(net, dict):
+                continue
+            item = dict(net)
+            nid = str(item.get("network_id") or "").strip().upper()
+            if nid and str(item.get("status") or "ACTIVE").strip().upper() == "ACTIVE":
+                roster = self._build_non_credential_roster(nid)
+                if roster:
+                    if not item.get("head_device_id") and roster.get("head_device_id"):
+                        item["head_device_id"] = roster["head_device_id"]
+                    if not item.get("head_snow_id") and roster.get("head_snow_id"):
+                        item["head_snow_id"] = roster["head_snow_id"]
+                    if not item.get("head_device_name") and roster.get("head_device_name"):
+                        item["head_device_name"] = roster["head_device_name"]
+                    if not item.get("linked_networks") and roster.get("linked_networks"):
+                        item["linked_networks"] = list(roster["linked_networks"])
+                    if roster.get("members"):
+                        roster_by_dev = {
+                            str(m.get("device_id") or ""): m
+                            for m in roster["members"]
+                            if isinstance(m, dict) and m.get("device_id")
+                        }
+                        merged_members = []
+                        for m in (item.get("members") or []):
+                            if not isinstance(m, dict):
+                                continue
+                            md = dict(m)
+                            rm = roster_by_dev.get(str(md.get("device_id") or ""))
+                            if rm:
+                                md.setdefault("snow_id", rm.get("snow_id", ""))
+                                md.setdefault("device_name", rm.get("device_name", ""))
+                                md.setdefault("platform", rm.get("platform", "unknown"))
+                            merged_members.append(md)
+                        if merged_members:
+                            item["members"] = merged_members
+            enriched.append(item)
+
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={"status": "success", "action": "networks_list", "data": {"networks": enriched}},
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_network_proposals_list(
+        self,
+        client: Any,
+        message: SnowMessage,
+        data: dict[str, Any],
+        session: Optional[SessionRecord],
+    ) -> None:
+        """Handle legacy network_proposals_list gracefully without warning spam."""
+        props = (
+            self.db_manager.list_pending_membership_proposals()
+            if self.db_manager and hasattr(self.db_manager, "list_pending_membership_proposals")
+            else []
+        )
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={"status": "success", "action": "network_proposals_list", "data": {"proposals": props}},
         )
         await client.websocket.send(resp.to_json())
 
@@ -4397,6 +4478,28 @@ class SnowWebSocketServer:
         )
         await client.websocket.send(response.to_json())
 
+    def _cleanup_transfer_staging(self, transfer_id: str, record: Any = None) -> None:
+        """Unlink any web-staged temp file once a transfer reaches a terminal state."""
+        candidate_paths: list[Path] = []
+        if hasattr(self.transfer_manager, "pop_staged_cleanup_path"):
+            p = self.transfer_manager.pop_staged_cleanup_path(transfer_id)
+            if p:
+                candidate_paths.append(Path(p))
+        elif record is not None and getattr(record, "staged_cleanup_path", None):
+            candidate_paths.append(Path(record.staged_cleanup_path))
+            record.staged_cleanup_path = None
+        cs = getattr(self, "core_server", None)
+        ipc = getattr(cs, "ipc_server", None) if cs is not None else None
+        if ipc is not None and hasattr(ipc, "_async_transfer_cleanup_paths"):
+            p_ipc = ipc._async_transfer_cleanup_paths.pop(transfer_id, None)
+            if p_ipc:
+                candidate_paths.append(Path(p_ipc))
+        for cp in candidate_paths:
+            try:
+                cp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     async def _handle_file_transfer_update(
         self, client, message: SnowMessage, data: dict[str, Any], session
     ) -> None:
@@ -4425,19 +4528,38 @@ class SnowWebSocketServer:
         state_str = str(data.get("status") or "").strip().upper()
         if state_str in ("COMPLETED", "SUCCESS"):
             if record.status != TransferState.CANCELLED:
-                self.transfer_manager.mark_completed(transfer_id)
+                reported_sha = str(data.get("sha256") or "").strip().lower()
+                expected_sha = str(getattr(record, "sha256", "") or "").strip().lower()
+                if (
+                    len(reported_sha) == 64
+                    and len(expected_sha) == 64
+                    and expected_sha != ("0" * 64)
+                    and reported_sha != expected_sha
+                ):
+                    self.transfer_manager.mark_failed(
+                        transfer_id,
+                        "SHA-256 verification mismatch reported by receiver.",
+                    )
+                else:
+                    self.transfer_manager.mark_completed(transfer_id)
+                self._cleanup_transfer_staging(transfer_id, record)
         elif state_str in ("FAILED", "ERROR"):
             if record.status != TransferState.CANCELLED:
                 self.transfer_manager.mark_failed(transfer_id, str(data.get("error") or "Transfer failed on target device."))
+                self._cleanup_transfer_staging(transfer_id, record)
         elif state_str == "CANCELLED":
             self.transfer_manager.cancel_transfer(transfer_id, device_id)
             part_path = self.storage_manager.get_part_path(transfer_id)
             self.storage_manager.delete_part_file(part_path)
-        elif "current_offset" in data:
-            try:
-                self.transfer_manager.update_offset(transfer_id, int(data["current_offset"]))
-            except (TypeError, ValueError):
-                pass
+            self._cleanup_transfer_staging(transfer_id, record)
+        else:
+            if state_str == "TRANSFERRING" and hasattr(self.transfer_manager, "mark_transferring"):
+                self.transfer_manager.mark_transferring(transfer_id)
+            if "current_offset" in data:
+                try:
+                    self.transfer_manager.update_offset(transfer_id, int(data["current_offset"]))
+                except (TypeError, ValueError):
+                    pass
 
         response = SnowMessage.create_response(
             correlation_id=message.id,
@@ -4467,9 +4589,11 @@ class SnowWebSocketServer:
             return
 
         device_id = session.device_id if session else data.get("device_id", "anonymous")
+        record = self.transfer_manager.get_transfer_for_device(transfer_id, device_id)
         cancelled = self.transfer_manager.cancel_transfer(transfer_id, device_id)
         part_path = self.storage_manager.get_part_path(transfer_id)
         self.storage_manager.delete_part_file(part_path)
+        self._cleanup_transfer_staging(transfer_id, record)
         rel_cli = getattr(getattr(self, "core_server", None), "relay_client", None)
         if rel_cli is not None and hasattr(rel_cli, "cancel_transfer"):
             try:

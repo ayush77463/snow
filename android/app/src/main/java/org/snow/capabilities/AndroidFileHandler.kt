@@ -40,6 +40,7 @@ class AndroidFileHandler @JvmOverloads constructor(
     internal val safNodeProviderOverride: (() -> SafNode?)? = null
 ) {
     var relayClientProvider: () -> RelayClient? = { null }
+    var defaultCompletionNotifier: ((Map<String, Any?>) -> Unit)? = null
     interface SafNode {
         val name: String?
         val isDirectory: Boolean
@@ -208,9 +209,12 @@ class AndroidFileHandler @JvmOverloads constructor(
             serverHost.equals("render-hub", ignoreCase = true)
         val relaySourcePeer = (data["relay_source_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
             ?: (data["origin_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
-            ?: (if (relayClient?.isPeerTunnelEstablished(serverHost) == true) serverHost else "")
+            ?: serverHost.takeIf { it.isNotBlank() && relayClient?.isPeerTunnelEstablished(it) == true }
             ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
             ?: ""
+        val senderTargetId = relaySourcePeer.takeIf { it.isNotBlank() }
+            ?: (data["target_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        val effectiveNotifier = completionNotifier ?: defaultCompletionNotifier
 
         val client = transferClientProvider()
         val relayReady = relayClient != null && relayClient.isSessionAndTunnelVerified() && relaySourcePeer.isNotBlank()
@@ -439,6 +443,32 @@ class AndroidFileHandler @JvmOverloads constructor(
         }
 
         if (isAsync) {
+            fun notifyAsyncCompletion(
+                statusOut: String,
+                bytesDownloaded: Long,
+                shaOut: String?,
+                savedPath: String?,
+                errorOut: String?
+            ) {
+                val payload = LinkedHashMap<String, Any?>().apply {
+                    put("transfer_id", transferId)
+                    put("file_name", safeFileName)
+                    put("status", statusOut)
+                    put("bytes_downloaded", bytesDownloaded)
+                    put("sha256", shaOut)
+                    put("saved_path", savedPath)
+                    put("error", errorOut)
+                    if (!senderTargetId.isNullOrBlank()) {
+                        put("target_device_id", senderTargetId)
+                    }
+                }
+                try {
+                    effectiveNotifier?.invoke(payload)
+                } catch (notifyErr: Exception) {
+                    SafeLog.w(TAG, "Failed delivering async file_transfer_update: ${notifyErr.message}")
+                }
+            }
+
             val job = fileScope.launch {
                 try {
                     val finalRes = executeDownloadAndCommit()
@@ -449,23 +479,33 @@ class AndroidFileHandler @JvmOverloads constructor(
                     } else {
                         "FAILED"
                     }
-                    completionNotifier?.invoke(
-                        mapOf(
-                            "transfer_id" to transferId,
-                            "status" to statusOut,
-                            "sha256" to (finalRes["sha256"] ?: expectedSha256),
-                            "saved_path" to finalRes["saved_path"],
-                            "error" to finalRes["error"]
-                        )
+                    val bytesOut = (finalRes["bytes_downloaded"] as? Number)?.toLong() ?: 0L
+                    val shaOut = (finalRes["sha256"] as? String)?.takeIf { it.isNotBlank() } ?: expectedSha256
+                    val savedOut = finalRes["saved_path"] as? String
+                    val errOut = finalRes["error"] as? String
+                    notifyAsyncCompletion(
+                        statusOut = statusOut,
+                        bytesDownloaded = bytesOut,
+                        shaOut = shaOut,
+                        savedPath = savedOut,
+                        errorOut = errOut
                     )
                 } catch (ce: kotlinx.coroutines.CancellationException) {
-                    completionNotifier?.invoke(
-                        mapOf("transfer_id" to transferId, "status" to "CANCELLED")
+                    notifyAsyncCompletion(
+                        statusOut = "CANCELLED",
+                        bytesDownloaded = 0L,
+                        shaOut = expectedSha256,
+                        savedPath = null,
+                        errorOut = "Transfer cancelled."
                     )
                     throw ce
                 } catch (e: Exception) {
-                    completionNotifier?.invoke(
-                        mapOf("transfer_id" to transferId, "status" to "FAILED", "error" to e.message)
+                    notifyAsyncCompletion(
+                        statusOut = "FAILED",
+                        bytesDownloaded = 0L,
+                        shaOut = expectedSha256,
+                        savedPath = null,
+                        errorOut = e.message ?: "File transfer failed."
                     )
                 } finally {
                     activeDownloadJobs.remove(transferId)
@@ -598,7 +638,7 @@ class AndroidFileHandler @JvmOverloads constructor(
             serverHost.equals("render-hub", ignoreCase = true)
         val effRelayPeer = (data["relay_source_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
             ?: (data["origin_device_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
-            ?: (if (relayClient?.isPeerTunnelEstablished(serverHost) == true) serverHost else "")
+            ?: serverHost.takeIf { it.isNotBlank() && relayClient?.isPeerTunnelEstablished(it) == true }
             ?: relayClient?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
             ?: ""
         val txId = (data["transfer_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }

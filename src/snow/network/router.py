@@ -554,6 +554,7 @@ CONTROL_PLANE_EXEMPT_EXACT: frozenset[str] = frozenset({
     "pair_request",
     "pair_verify",
     "transport_mode_sync",
+    "networks_list",
 })
 CONTROL_PLANE_EXEMPT_PREFIXES: tuple[str, ...] = (
     "approval_",

@@ -194,6 +194,7 @@ class SnowCoreServer:
         self._screen_push_in_flight: set[str] = set()
         self._relay_autostart_task: Optional[asyncio.Task[Any]] = None
         self._relay_connecting: bool = False
+        self._relay_connect_lock: Optional[asyncio.Lock] = None
         self._relay_last_error: Optional[str] = None
         self._relay_permanent_error: bool = False
         self._relay_supervisor_wake: Optional[asyncio.Event] = None
@@ -2507,6 +2508,67 @@ class SnowCoreServer:
         rdv_id = str(entry.get("rendezvous_id") or "").strip()
         return rdv_id or None
 
+    def _get_relay_connect_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_relay_connect_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._relay_connect_lock = lock
+        return lock
+
+    async def _ensure_relay_data_ws_connected(self, hub_ws_base: str = "", timeout: float = 4.0) -> None:
+        """Ensure outbound Render Hub data_ws is connected (bounded <= 4.0s) unless explicitly disabled."""
+        if getattr(self, "_shutdown_event", None) is not None and self._shutdown_event.is_set():
+            return
+        persisted_relay = (
+            str(self.db_manager.get_setting("remote_relay_enabled", "") or "").strip().lower()
+            if getattr(self, "db_manager", None) is not None and hasattr(self.db_manager, "get_setting")
+            else ""
+        )
+        if persisted_relay == "false":
+            return
+        if (
+            not bool(getattr(self, "relay_enabled", False))
+            and not bool(getattr(self, "_is_running", False))
+            and persisted_relay != "true"
+        ):
+            return
+        if self.relay_client is not None and bool(getattr(self.relay_client, "_is_connected", False)):
+            return
+        if not (getattr(self, "relay_url", "") or "").strip() and hub_ws_base:
+            self.relay_url = hub_ws_base
+        if not (getattr(self, "relay_url", "") or "").strip():
+            return
+
+        self.relay_enabled = True
+        if getattr(self, "session_router", None) is not None:
+            self.session_router.relay_enabled = True
+
+        bounded_timeout = min(4.0, max(0.5, float(timeout)))
+        deadline = time.monotonic() + bounded_timeout
+        while getattr(self, "_relay_connecting", False):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            await asyncio.sleep(min(0.05, rem))
+            if self.relay_client is not None and bool(getattr(self.relay_client, "_is_connected", False)):
+                return
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        try:
+            ok, permanent = await asyncio.wait_for(self._connect_relay_once(), timeout=rem)
+            if permanent:
+                self._relay_permanent_error = True
+            elif ok and self.relay_enabled and getattr(self, "_is_running", False):
+                self._spawn_relay_supervisor(connect_immediately=False)
+        except asyncio.TimeoutError:
+            logger.debug("Timed out awaiting outbound relay data_ws connection before rendezvous open.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Non-fatal outbound relay data_ws connect skip during rendezvous open: %s", exc)
+
     async def open_rendezvous_for_pairing(
         self,
         pin: str = "",
@@ -2526,9 +2588,14 @@ class SnowCoreServer:
         hub_raw = resolve_default_hub_url(db_manager=getattr(self, "db_manager", None))
         if not hub_raw:
             return None
-        _, hub_http_base = self._normalize_relay_ws_and_http_urls(hub_raw)
+        hub_ws_base, hub_http_base = self._normalize_relay_ws_and_http_urls(hub_raw)
         if not (hub_http_base.startswith("https://") or hub_http_base.startswith("http://")):
             return None
+
+        is_local_hub = any(
+            host_tok in hub_http_base.lower() for host_tok in ("127.0.0.1", "localhost", "::1")
+        )
+        should_await = await_sync if await_sync is not None else is_local_hub
 
         cred_digest = hashlib.sha256(f"{pin}|{handshake_token}|{trust_tier}".encode("utf-8")).hexdigest()
         now = time.time()
@@ -2539,10 +2606,13 @@ class SnowCoreServer:
             and now < float(existing.get("expires_at", 0.0))
             and existing.get("rendezvous_id")
         ):
+            if should_await:
+                await self._ensure_relay_data_ws_connected(hub_ws_base, timeout=4.0)
             return str(existing["rendezvous_id"])
 
         async def _do_open() -> Optional[str]:
             try:
+                await self._ensure_relay_data_ws_connected(hub_ws_base, timeout=4.0)
                 from snow.security.identity import resolve_canonical_device_snow_id
 
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8.0)) as sess:
@@ -2619,10 +2689,6 @@ class SnowCoreServer:
                 logger.warning("Non-fatal hub rendezvous open skip: %s", exc)
             return None
 
-        is_local_hub = any(
-            host_tok in hub_http_base.lower() for host_tok in ("127.0.0.1", "localhost", "::1")
-        )
-        should_await = await_sync if await_sync is not None else is_local_hub
         if should_await:
             try:
                 return await asyncio.wait_for(_do_open(), timeout=8.0)
@@ -2700,153 +2766,157 @@ class SnowCoreServer:
             (connected, permanent_error): when permanent_error is True (e.g. missing TLS cert or URL),
             reconnect supervisor should not spin endlessly.
         """
-        self._relay_connecting = True
-        try:
-            if self.relay_client:
-                try:
-                    await self.relay_client.disconnect()
-                except Exception:
-                    pass
-                self.relay_client = None
-                self.session_router.relay_client = None
+        async with self._get_relay_connect_lock():
+            self._relay_connecting = True
+            try:
+                return await self._connect_relay_once_locked()
+            finally:
+                self._relay_connecting = False
 
-            # Zero-config Render Hub fallback when relay_url is unset
-            if not (self.relay_url or "").strip():
-                from snow.core.config import resolve_default_hub_url
-                default_hub = resolve_default_hub_url(db_manager=self.db_manager)
-                ws_default, _ = self._normalize_relay_ws_and_http_urls(default_hub)
-                if ws_default:
-                    self.relay_url = ws_default
+    async def _connect_relay_once_locked(self) -> tuple[bool, bool]:
+        if self.relay_client:
+            try:
+                await self.relay_client.disconnect()
+            except Exception:
+                pass
+            self.relay_client = None
+            self.session_router.relay_client = None
 
-            if not (self.relay_url or "").strip():
-                self._relay_last_error = "Missing relay_url for Remote Access."
-                logger.warning("Relay enabled but missing relay_url.")
-                return False, True
+        # Zero-config Render Hub fallback when relay_url is unset
+        if not (self.relay_url or "").strip():
+            from snow.core.config import resolve_default_hub_url
+            default_hub = resolve_default_hub_url(db_manager=self.db_manager)
+            ws_default, _ = self._normalize_relay_ws_and_http_urls(default_hub)
+            if ws_default:
+                self.relay_url = ws_default
 
-            resolved_ws_url, hub_http_base = self._normalize_relay_ws_and_http_urls(self.relay_url)
-            self.relay_url = resolved_ws_url
+        if not (self.relay_url or "").strip():
+            self._relay_last_error = "Missing relay_url for Remote Access."
+            logger.warning("Relay enabled but missing relay_url.")
+            return False, True
 
-            hub_token = ""
-            network_id = ""
-            if not (self.relay_ticket or "").strip():
-                ok_hub, hub_token, network_id, err_hub = await self._acquire_relay_hub_session(hub_http_base)
-                if not ok_hub or not hub_token:
-                    self._relay_last_error = err_hub or f"Render Hub session acquisition failed ({hub_http_base})."
-                    logger.warning("Render Hub session acquisition failed (%s): %s", hub_http_base, err_hub)
-                    return False, False
+        resolved_ws_url, hub_http_base = self._normalize_relay_ws_and_http_urls(self.relay_url)
+        self.relay_url = resolved_ws_url
 
-            cert_path, key_path = self._resolve_tls_cert_and_key_paths()
-            if not os.path.exists(cert_path) or not os.path.exists(key_path):
-                self._relay_last_error = f"TLS certificate or key file not found: cert={cert_path}, key={key_path}"
-                logger.warning(
-                    "Relay enabled but TLS certificate or key file not found: cert=%s, key=%s",
-                    cert_path,
-                    key_path,
-                )
-                return False, True
+        hub_token = ""
+        network_id = ""
+        if not (self.relay_ticket or "").strip():
+            ok_hub, hub_token, network_id, err_hub = await self._acquire_relay_hub_session(hub_http_base)
+            if not ok_hub or not hub_token:
+                self._relay_last_error = err_hub or f"Render Hub session acquisition failed ({hub_http_base})."
+                logger.warning("Render Hub session acquisition failed (%s): %s", hub_http_base, err_hub)
+                return False, False
 
-            from snow.network.relay_client import RelayTunnelClient
-            local_dev_id = (
-                getattr(self.device_identity, "device_id", "desktop-core")
-                if hasattr(self, "device_identity") and self.device_identity
-                else "desktop-core"
+        cert_path, key_path = self._resolve_tls_cert_and_key_paths()
+        if not os.path.exists(cert_path) or not os.path.exists(key_path):
+            self._relay_last_error = f"TLS certificate or key file not found: cert={cert_path}, key={key_path}"
+            logger.warning(
+                "Relay enabled but TLS certificate or key file not found: cert=%s, key=%s",
+                cert_path,
+                key_path,
             )
+            return False, True
 
-            shared_net_id = str(network_id or "").strip().upper() or self._get_shared_active_network_id()
-            dev_snow = ""
-            if not (self.relay_ticket or "").strip():
-                try:
-                    dev_snow = str(self._load_instance_device_key().snow_id or "").strip().upper()
-                except Exception:
-                    dev_snow = ""
-            if not dev_snow:
-                dev_snow = str(getattr(self.device_identity, "snow_id", "") or "").strip().upper()
+        from snow.network.relay_client import RelayTunnelClient
+        local_dev_id = (
+            getattr(self.device_identity, "device_id", "desktop-core")
+            if hasattr(self, "device_identity") and self.device_identity
+            else "desktop-core"
+        )
 
-            if (self.relay_ticket or "").strip():
-                legacy_group = (
-                    self.relay_group_id
-                    if getattr(self, "relay_group_id", "") not in ("", "default_group", "local-network")
-                    else ""
-                )
-                resolved_group_id = shared_net_id or legacy_group or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
-            else:
-                resolved_group_id = shared_net_id or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
+        shared_net_id = str(network_id or "").strip().upper() or self._get_shared_active_network_id()
+        dev_snow = ""
+        if not (self.relay_ticket or "").strip():
+            try:
+                dev_snow = str(self._load_instance_device_key().snow_id or "").strip().upper()
+            except Exception:
+                dev_snow = ""
+        if not dev_snow:
+            dev_snow = str(getattr(self.device_identity, "snow_id", "") or "").strip().upper()
 
-            self.relay_group_id = resolved_group_id
-
-            def _on_relay_drop(reason: Optional[str]) -> None:
-                if not self.relay_enabled or self._shutdown_event.is_set():
-                    return
-                self._relay_last_error = reason or "Relay connection dropped; reconnecting."
-                self.session_router.relay_client = None
-                if self._relay_supervisor_wake is not None:
-                    self._relay_supervisor_wake.set()
-
-            all_net_ids = self._get_all_active_network_ids()
-            paired_snow_ids = self._get_paired_peer_snow_ids()
-            federated_net_ids = self._get_federated_network_ids()
-            head_meta = self._get_local_network_head_meta()
-            staging_root = (
-                Path(self.storage_manager.root_dir) / ".relay_staging"
-                if getattr(self, "storage_manager", None) and getattr(self.storage_manager, "root_dir", None)
-                else None
+        if (self.relay_ticket or "").strip():
+            legacy_group = (
+                self.relay_group_id
+                if getattr(self, "relay_group_id", "") not in ("", "default_group", "local-network")
+                else ""
             )
+            resolved_group_id = shared_net_id or legacy_group or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
+        else:
+            resolved_group_id = shared_net_id or (f"dev_{dev_snow}" if dev_snow else f"dev_{local_dev_id}")
 
-            client = RelayTunnelClient(
-                relay_url=self.relay_url,
-                device_id=local_dev_id,
-                group_id=resolved_group_id,
-                ticket=self.relay_ticket,
-                cert_path=cert_path,
-                key_path=key_path,
-                hub_token=hub_token,
-                network_id=shared_net_id,
-                snow_id=dev_snow,
-                network_ids=all_net_ids,
-                peer_snow_ids=paired_snow_ids,
-                federated_network_ids=federated_net_ids,
-                head_device_id=head_meta.get("head_device_id"),
-                head_snow_id=head_meta.get("head_snow_id"),
-                head_device_name=head_meta.get("head_device_name"),
-                is_network_head=head_meta.get("is_network_head"),
-                staging_dir=staging_root,
-                on_disconnected=_on_relay_drop,
-            )
+        self.relay_group_id = resolved_group_id
 
-            if self.db_manager:
-                for p in self.db_manager.list_paired_devices():
-                    if p.cert_fingerprint:
-                        client.set_peer_pinned_fingerprint(p.device_id, p.cert_fingerprint)
+        def _on_relay_drop(reason: Optional[str]) -> None:
+            if not self.relay_enabled or self._shutdown_event.is_set():
+                return
+            self._relay_last_error = reason or "Relay connection dropped; reconnecting."
+            self.session_router.relay_client = None
+            if self._relay_supervisor_wake is not None:
+                self._relay_supervisor_wake.set()
 
-            async def _relay_request_dispatcher(source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
-                return await self._handle_incoming_relay_request(source_id, req)
+        all_net_ids = self._get_all_active_network_ids()
+        paired_snow_ids = self._get_paired_peer_snow_ids()
+        federated_net_ids = self._get_federated_network_ids()
+        head_meta = self._get_local_network_head_meta()
+        staging_root = (
+            Path(self.storage_manager.root_dir) / ".relay_staging"
+            if getattr(self, "storage_manager", None) and getattr(self.storage_manager, "root_dir", None)
+            else None
+        )
 
-            def _relay_file_validator(source_id: str, _meta: dict[str, Any]) -> bool:
-                return bool(self.db_manager and self.db_manager.get_paired_device(source_id))
+        client = RelayTunnelClient(
+            relay_url=self.relay_url,
+            device_id=local_dev_id,
+            group_id=resolved_group_id,
+            ticket=self.relay_ticket,
+            cert_path=cert_path,
+            key_path=key_path,
+            hub_token=hub_token,
+            network_id=shared_net_id,
+            snow_id=dev_snow,
+            network_ids=all_net_ids,
+            peer_snow_ids=paired_snow_ids,
+            federated_network_ids=federated_net_ids,
+            head_device_id=head_meta.get("head_device_id"),
+            head_snow_id=head_meta.get("head_snow_id"),
+            head_device_name=head_meta.get("head_device_name"),
+            is_network_head=head_meta.get("is_network_head"),
+            staging_dir=staging_root,
+            on_disconnected=_on_relay_drop,
+        )
 
-            def _relay_progress_cb(_source_id: str, tx_id: str, offset: int, _total: int) -> None:
-                if getattr(self, "transfer_manager", None):
-                    self.transfer_manager.update_offset(tx_id, offset)
+        if self.db_manager:
+            for p in self.db_manager.list_paired_devices():
+                if p.cert_fingerprint:
+                    client.set_peer_pinned_fingerprint(p.device_id, p.cert_fingerprint)
 
-            client.request_dispatcher = _relay_request_dispatcher
-            client.media_frame_handler = self._handle_incoming_relay_media_frame
-            client.file_receive_validator = _relay_file_validator
-            client.file_receive_handler = self._handle_incoming_relay_file
-            client.file_progress_handler = _relay_progress_cb
+        async def _relay_request_dispatcher(source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
+            return await self._handle_incoming_relay_request(source_id, req)
 
-            connected = await client.connect()
-            if connected:
-                self.relay_client = client
-                self.session_router.relay_client = client
-                self._relay_last_error = None
-                logger.info("Outbound relay tunnel client connected and registered with router (group=%s).", resolved_group_id)
-                return True, False
+        def _relay_file_validator(source_id: str, _meta: dict[str, Any]) -> bool:
+            return bool(self.db_manager and self.db_manager.get_paired_device(source_id))
 
-            self._relay_last_error = f"Failed connecting to relay at {self.relay_url}"
-            logger.warning("Failed connecting to relay at %s", self.relay_url)
-            return False, False
-        finally:
-            self._relay_connecting = False
+        def _relay_progress_cb(_source_id: str, tx_id: str, offset: int, _total: int) -> None:
+            if getattr(self, "transfer_manager", None):
+                self.transfer_manager.update_offset(tx_id, offset)
+
+        client.request_dispatcher = _relay_request_dispatcher
+        client.media_frame_handler = self._handle_incoming_relay_media_frame
+        client.file_receive_validator = _relay_file_validator
+        client.file_receive_handler = self._handle_incoming_relay_file
+        client.file_progress_handler = _relay_progress_cb
+
+        connected = await client.connect()
+        if connected:
+            self.relay_client = client
+            self.session_router.relay_client = client
+            self._relay_last_error = None
+            logger.info("Outbound relay tunnel client connected and registered with router (group=%s).", resolved_group_id)
+            return True, False
+
+        self._relay_last_error = f"Failed connecting to relay at {self.relay_url}"
+        logger.warning("Failed connecting to relay at %s", self.relay_url)
+        return False, False
 
     async def _relay_supervisor_loop(self, connect_immediately: bool = True) -> None:
         """Supervised background reconnect loop for outbound Remote Access relay."""
@@ -3112,76 +3182,110 @@ class SnowCoreServer:
             "route_badge": "Remote • Uses Data",
         }
 
+    async def _handle_relay_pairing_request(self, source_id: str, req: SnowMessage) -> SnowMessage:
+        """Route relayed pair_request/pair_verify through PairingManager with full cryptographic checks."""
+        if self.ws_server is None:
+            return SnowMessage.create_error(
+                code="UNAVAILABLE",
+                message="Pairing subsystem is unavailable.",
+                correlation_id=req.id,
+            )
+
+        pair_data = dict(req.data) if isinstance(req.data, dict) else {}
+        claimed_id = str(pair_data.get("device_id") or "").strip()
+        if claimed_id and claimed_id != source_id:
+            return SnowMessage.create_error(
+                code="UNAUTHORIZED",
+                message="Pairing device_id does not match authenticated relay source.",
+                correlation_id=req.id,
+            )
+        pair_data["device_id"] = source_id
+
+        if self.relay_client is not None:
+            tunnels = getattr(self.relay_client, "_tunnels", None)
+            if isinstance(tunnels, dict):
+                tun = tunnels.get(source_id)
+                peer_fp = getattr(tun, "peer_fingerprint", None) if tun else None
+                if peer_fp:
+                    norm_peer_fp = str(peer_fp).replace(":", "").replace(" ", "").strip().upper()
+                    claimed_fp = str(pair_data.get("cert_fingerprint") or "").replace(":", "").replace(" ", "").strip().upper()
+                    if claimed_fp and norm_peer_fp and claimed_fp != norm_peer_fp:
+                        return SnowMessage.create_error(
+                            code="UNAUTHORIZED",
+                            message="Certificate fingerprint mismatch on relay pairing channel.",
+                            correlation_id=req.id,
+                        )
+                    if not claimed_fp:
+                        pair_data["cert_fingerprint"] = peer_fp
+
+        captured_responses: list[str] = []
+
+        class _RelayCaptureWs:
+            async def send(self, payload_text: str) -> None:
+                captured_responses.append(payload_text)
+
+            async def close(self, *args: Any, **kwargs: Any) -> None:
+                return None
+
+        class _RelayCaptureClient:
+            def __init__(self) -> None:
+                self.connection_id = f"relay:{source_id}"
+                self.remote_address = ("relay", 0)
+                self.websocket = _RelayCaptureWs()
+
+        await self.ws_server._handle_pairing_request(
+            _RelayCaptureClient(), req, req.action, pair_data
+        )
+        if captured_responses:
+            try:
+                resp_msg = SnowMessage.from_json(captured_responses[-1])
+                if (
+                    resp_msg.type == MessageType.RESPONSE
+                    and isinstance(resp_msg.payload, dict)
+                    and resp_msg.payload.get("status") == "success"
+                ):
+                    try:
+                        from snow.security.identity import is_valid_snow_id
+                        peer_snow = str(pair_data.get("snow_id") or "").strip().upper()
+                        if is_valid_snow_id(peer_snow) and self.db_manager:
+                            self.db_manager.set_setting(f"device_snow_id:{source_id}", peer_snow)
+                    except Exception:
+                        pass
+                    pinned_fp = str(pair_data.get("cert_fingerprint") or "").strip()
+                    if not pinned_fp and self.db_manager:
+                        paired_now = self.db_manager.get_paired_device(source_id)
+                        pinned_fp = str(getattr(paired_now, "cert_fingerprint", "") or "").strip() if paired_now else ""
+                    if self.relay_client is not None and pinned_fp and hasattr(self.relay_client, "set_peer_pinned_fingerprint"):
+                        self.relay_client.set_peer_pinned_fingerprint(source_id, pinned_fp)
+                    rc = self.relay_client
+                    if rc is not None and hasattr(rc, "close_tunnel"):
+                        dispatching = getattr(rc, "_dispatching_pairs", set())
+                        if not isinstance(dispatching, set) or (source_id, str(req.id or "")) not in dispatching:
+                            try:
+                                loop = asyncio.get_running_loop()
+                                loop.call_soon(lambda: asyncio.create_task(rc.close_tunnel(source_id, preserve_pin=True)))
+                            except Exception:
+                                pass
+                    await self._trigger_relay_resync_safe()
+                return resp_msg
+            except Exception:
+                pass
+
+        return SnowMessage.create_error(
+            code="PAIRING_FAILED",
+            message="Pairing verification did not produce a valid response.",
+            correlation_id=req.id,
+        )
+
     async def _handle_incoming_relay_request(self, source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
         """Dispatch incoming capability request received over inner E2E relay tunnel."""
         action = req.action
         data = req.data
+        if action in ("pair_request", "pair_verify"):
+            return await self._handle_relay_pairing_request(source_id, req)
+
         paired = self.db_manager.get_paired_device(source_id) if self.db_manager else None
         if not paired:
-            # Bootstrap rendezvous peers may ONLY complete cryptographic pairing verification
-            # via the real PairingManager path; all other capability requests remain strictly denied.
-            if action in ("pair_request", "pair_verify") and self.ws_server is not None:
-                captured_responses: list[str] = []
-
-                class _RelayCaptureWs:
-                    async def send(self, payload_text: str) -> None:
-                        captured_responses.append(payload_text)
-
-                    async def close(self, *args: Any, **kwargs: Any) -> None:
-                        return None
-
-                class _RelayCaptureClient:
-                    def __init__(self) -> None:
-                        self.connection_id = f"relay:{source_id}"
-                        self.remote_address = ("relay", 0)
-                        self.websocket = _RelayCaptureWs()
-
-                pair_data = dict(data) if isinstance(data, dict) else {}
-                pair_data.setdefault("device_id", source_id)
-                if not pair_data.get("cert_fingerprint") and self.relay_client is not None:
-                    tunnels = getattr(self.relay_client, "_tunnels", None)
-                    if isinstance(tunnels, dict):
-                        tun = tunnels.get(source_id)
-                        peer_fp = getattr(tun, "peer_fingerprint", None) if tun else None
-                        if peer_fp:
-                            pair_data["cert_fingerprint"] = peer_fp
-                await self.ws_server._handle_pairing_request(
-                    _RelayCaptureClient(), req, action, pair_data
-                )
-                if captured_responses:
-                    try:
-                        resp_msg = SnowMessage.from_json(captured_responses[-1])
-                        if (
-                            resp_msg.type == MessageType.RESPONSE
-                            and isinstance(resp_msg.payload, dict)
-                            and resp_msg.payload.get("status") == "success"
-                        ):
-                            try:
-                                from snow.security.identity import is_valid_snow_id
-                                peer_snow = str(pair_data.get("snow_id") or "").strip().upper()
-                                if is_valid_snow_id(peer_snow) and self.db_manager:
-                                    self.db_manager.set_setting(f"device_snow_id:{source_id}", peer_snow)
-                            except Exception:
-                                pass
-                            pinned_fp = str(pair_data.get("cert_fingerprint") or "").strip()
-                            if not pinned_fp and self.db_manager:
-                                paired_now = self.db_manager.get_paired_device(source_id)
-                                pinned_fp = str(getattr(paired_now, "cert_fingerprint", "") or "").strip() if paired_now else ""
-                            if self.relay_client is not None and pinned_fp and hasattr(self.relay_client, "set_peer_pinned_fingerprint"):
-                                self.relay_client.set_peer_pinned_fingerprint(source_id, pinned_fp)
-                            rc = self.relay_client
-                            if rc is not None and hasattr(rc, "close_tunnel"):
-                                dispatching = getattr(rc, "_dispatching_pairs", set())
-                                if not isinstance(dispatching, set) or (source_id, str(req.id or "")) not in dispatching:
-                                    try:
-                                        loop = asyncio.get_running_loop()
-                                        loop.call_soon(lambda: asyncio.create_task(rc.close_tunnel(source_id, preserve_pin=True)))
-                                    except Exception:
-                                        pass
-                            await self._trigger_relay_resync_safe()
-                        return resp_msg
-                    except Exception:
-                        pass
             logger.warning("Incoming relay request from unpaired peer [%s] rejected.", source_id)
             return SnowMessage.create_error(
                 code="UNAUTHORIZED",
@@ -3362,6 +3466,8 @@ class SnowCoreServer:
             "network_roster_sync",
             "network_head_transfer",
             "network_link_revoke",
+            "networks_list",
+            "network_proposals_list",
         }:
             rel_resp = await self.ws_server.dispatch_relay_request(source_id=source_id, message=req)
             if rel_resp is not None:
@@ -3593,8 +3699,45 @@ class SnowCoreServer:
         finally:
             await self.stop()
 
+    def _cleanup_abandoned_web_staged_once(self, max_age_seconds: float = 7200.0) -> int:
+        """Prune abandoned web-staged temp files older than max_age_seconds (default 2 hours)."""
+        try:
+            from snow.transfer.storage import cleanup_abandoned_web_staged_files
+            from datetime import datetime, timezone
+
+            active_staged: set[Path] = set()
+            tm = getattr(self, "transfer_manager", None)
+            now = time.time()
+            if tm is not None:
+                recs = getattr(tm, "_transfers", None)
+                if isinstance(recs, dict):
+                    terminal = getattr(tm, "TERMINAL_STATES", ())
+                    for rec in list(recs.values()):
+                        sp = getattr(rec, "staged_cleanup_path", None)
+                        if not sp or getattr(rec, "status", None) in terminal:
+                            continue
+                        try:
+                            upd = datetime.fromisoformat(str(getattr(rec, "updated_at", "") or "")).timestamp()
+                            if (now - upd) > max_age_seconds:
+                                continue
+                        except Exception:
+                            pass
+                        active_staged.add(Path(sp))
+
+            cleaned_staged = cleanup_abandoned_web_staged_files(
+                max_age_seconds=max_age_seconds,
+                active_staged_paths=active_staged,
+            )
+            if cleaned_staged > 0:
+                logger.info("Maintenance cycle removed %d abandoned staged upload file(s).", cleaned_staged)
+            return cleaned_staged
+        except Exception as exc:
+            logger.warning("Error during web staged upload maintenance: %s", exc)
+            return 0
+
     def _run_maintenance_once(self) -> int:
-        """Execute one maintenance cycle: clean up abandoned .part files protecting active transfers."""
+        """Execute one maintenance cycle: clean up abandoned .part files and staged uploads."""
+        self._cleanup_abandoned_web_staged_once(max_age_seconds=7200.0)
         try:
             active_ids = self.transfer_manager.get_active_transfer_ids()
             cleaned = self.storage_manager.cleanup_stale_parts(active_transfer_ids=active_ids)

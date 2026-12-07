@@ -6998,6 +6998,11 @@ class SnowUiRepository private constructor(private val appContext: Context) {
     fun setRemoteRelayEnabled(enabled: Boolean) {
         val prefs = appContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(PREF_KEY_REMOTE_RELAY_ENABLED, enabled).apply()
+        if (enabled) {
+            serviceRef?.ensurePersistentRelaySupervisor()
+        } else {
+            serviceRef?.stopRelay()
+        }
     }
 
     fun getRemoteRelayEndpoint(): String {
@@ -7023,7 +7028,11 @@ class SnowUiRepository private constructor(private val appContext: Context) {
      * 3. Built-in default Render Hub (`https://snow-relay.onrender.com`).
      * Never overwrites a user's existing custom hub configuration.
      */
+    @Volatile
+    internal var hubUrlOverrideForTest: String? = null
+
     fun getDefaultHubUrl(envOverride: String? = null, allowDevLoopback: Boolean = false): String {
+        hubUrlOverrideForTest?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         val prefs = appContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         val persistedHub = prefs.getString("default_hub_url", null)?.trim().orEmpty()
         val persistedRelay = prefs.getString(PREF_KEY_REMOTE_RELAY_ENDPOINT, null)?.trim().orEmpty()
@@ -10303,7 +10312,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         repoScope.launch(Dispatchers.IO) {
             if (!mgr.isHostModeActive()) {
                 mgr.setHostModeSettingEnabled(true)
-                service.startPeerHost()
+                service.startPeerHost(preserveActivePairingCredentials = true)
             }
             val effectiveNetId = getEffectiveNetworkId()
             val activePin = if (includePin) {
@@ -10312,15 +10321,25 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 mgr.getCurrentEphemeralPinInfo()?.first
             }
             val activeHtok = mgr.getCurrentHandshakeTokenInfo()?.first ?: mgr.generateHandshakeToken(effectiveNetId)
-            val rdvId = if (!hubUrl.isNullOrBlank()) {
-                mgr.registerRendezvousSlotSync(
-                    pin = activePin,
-                    handshakeToken = activeHtok,
-                    hubUrlOverride = hubUrl,
-                    timeoutMs = 12_000L
-                )
-            } else {
-                null
+            val rdvId = kotlinx.coroutines.coroutineScope {
+                val rdvDeferred = async {
+                    if (!hubUrl.isNullOrBlank()) {
+                        mgr.registerRendezvousSlotSync(
+                            pin = activePin,
+                            handshakeToken = activeHtok,
+                            hubUrlOverride = hubUrl,
+                            timeoutMs = 12_000L
+                        )
+                    } else {
+                        null
+                    }
+                }
+                val standbyDeferred = async {
+                    service.awaitStandbyRelayForPairing(timeoutMs = 3_500L)
+                }
+                val resolvedRdvId = rdvDeferred.await()
+                standbyDeferred.await()
+                resolvedRdvId
             }
             val generated = mgr.generatePairingQrJson(
                 localDeviceId = identity.deviceId,
@@ -10331,9 +10350,6 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 rdvId = rdvId,
                 includePin = includePin
             )
-            if (!generated.isNullOrBlank()) {
-                service.ensureStandbyRelayForPairing()
-            }
             repoScope.launch(Dispatchers.Main) {
                 if (!generated.isNullOrBlank()) {
                     onReady(generated, null)
@@ -10369,8 +10385,52 @@ class SnowUiRepository private constructor(private val appContext: Context) {
     }
 
     fun generatePeerHostPin(): String? {
-        return serviceRef?.peerHostManager?.generatePairingPin()
+        val service = serviceRef ?: return null
+        val mgr = service.peerHostManager
+        if (!mgr.isHostModeActive()) {
+            mgr.setHostModeSettingEnabled(true)
+            service.startPeerHost(preserveActivePairingCredentials = true)
+        }
+        val pin = mgr.generatePairingPin().takeIf { it.isNotBlank() } ?: return null
+        service.ensureStandbyRelayForPairing()
+        repoScope.launch(Dispatchers.IO) {
+            service.awaitStandbyRelayForPairing(timeoutMs = 3_500L)
+        }
+        return pin
     }
+
+    suspend fun generatePeerHostPinAndAwaitRelay(timeoutMs: Long = 3_500L): Pair<String?, Boolean> =
+        withContext(Dispatchers.IO) {
+            val service = serviceRef ?: return@withContext (null to false)
+            val mgr = service.peerHostManager
+            if (!mgr.isHostModeActive()) {
+                mgr.setHostModeSettingEnabled(true)
+                service.startPeerHost(preserveActivePairingCredentials = true)
+            }
+            val pin = mgr.generatePairingPin().takeIf { it.isNotBlank() } ?: return@withContext (null to false)
+            val hubUrl = try { getDefaultHubUrl() } catch (_: Exception) { null }
+            val activeHtok = mgr.getCurrentHandshakeTokenInfo()?.first
+            val relayReady = kotlinx.coroutines.coroutineScope {
+                val rdvDeferred = async {
+                    if (!hubUrl.isNullOrBlank()) {
+                        mgr.registerRendezvousSlotSync(
+                            pin = pin,
+                            handshakeToken = activeHtok,
+                            hubUrlOverride = hubUrl,
+                            timeoutMs = 12_000L
+                        )
+                    } else {
+                        null
+                    }
+                }
+                val relayDeferred = async {
+                    service.awaitStandbyRelayForPairing(timeoutMs = timeoutMs.coerceIn(250L, 4_000L))
+                }
+                rdvDeferred.await()
+                relayDeferred.await()
+            }
+            pin to relayReady
+        }
 
     // --- Phase 30 / Stage 4A: Cross-Network Federation Parity ---
 

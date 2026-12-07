@@ -17,6 +17,7 @@ class TransferState(str, Enum):
     """Lifecycle states of an active or completed file transfer."""
     QUEUED = "QUEUED"
     IN_PROGRESS = "IN_PROGRESS"
+    TRANSFERRING = "TRANSFERRING"
     PAUSED = "PAUSED"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
@@ -47,6 +48,8 @@ class TransferRecord:
     pinned_host: str = ""
     pinned_port: int = 0
     pinned_route: bool = True
+    awaiting_receiver_ack: bool = False
+    staged_cleanup_path: Optional[str] = None
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -103,6 +106,8 @@ class TransferManager:
         transport_badge: str = "Wi-Fi • Zero Data",
         pinned_host: str = "",
         pinned_port: int = 0,
+        awaiting_receiver_ack: bool = False,
+        staged_cleanup_path: Optional[str] = None,
     ) -> TransferRecord:
         """Register a new transfer session for a verified device."""
         if not device_id or not isinstance(device_id, str):
@@ -127,6 +132,8 @@ class TransferManager:
             transport_badge=transport_badge or "Wi-Fi • Zero Data",
             pinned_host=pinned_host or "",
             pinned_port=int(pinned_port or 0),
+            awaiting_receiver_ack=bool(awaiting_receiver_ack),
+            staged_cleanup_path=staged_cleanup_path,
         )
         with self._lock:
             self._transfers[tid] = record
@@ -193,6 +200,35 @@ class TransferManager:
                 return record
             return None
 
+    def mark_transferring(self, transfer_id: str) -> bool:
+        """Transition an active non-terminal transfer to TRANSFERRING."""
+        with self._lock:
+            record = self._transfers.get(transfer_id)
+            if not record or record.status in self.TERMINAL_STATES:
+                return False
+            record.status = TransferState.TRANSFERRING
+            record.updated_at = datetime.now(timezone.utc).isoformat()
+            return True
+
+    def pop_staged_cleanup_path(self, transfer_id: str) -> Optional[str]:
+        """Atomically pop and return any staged temp file path associated with transfer_id."""
+        with self._lock:
+            record = self._transfers.get(transfer_id)
+            if not record:
+                return None
+            p = record.staged_cleanup_path
+            record.staged_cleanup_path = None
+            return p
+
+    def list_active_staged_paths(self) -> Set[str]:
+        """Return staged temp paths referenced by non-terminal transfers."""
+        with self._lock:
+            return {
+                rec.staged_cleanup_path
+                for rec in self._transfers.values()
+                if rec.staged_cleanup_path and rec.status not in self.TERMINAL_STATES
+            }
+
     def update_offset(self, transfer_id: str, offset: int) -> bool:
         """Update current stream offset of an active transfer."""
         with self._lock:
@@ -200,7 +236,8 @@ class TransferManager:
             if not record or record.status in self.TERMINAL_STATES:
                 return False
             record.current_offset = offset
-            record.status = TransferState.IN_PROGRESS
+            if record.status != TransferState.TRANSFERRING:
+                record.status = TransferState.IN_PROGRESS
             record.updated_at = datetime.now(timezone.utc).isoformat()
             return True
 
@@ -258,5 +295,10 @@ class TransferManager:
             return {
                 rec.transfer_id
                 for rec in self._transfers.values()
-                if rec.status in (TransferState.QUEUED, TransferState.IN_PROGRESS, TransferState.PAUSED)
+                if rec.status in (
+                    TransferState.QUEUED,
+                    TransferState.IN_PROGRESS,
+                    TransferState.TRANSFERRING,
+                    TransferState.PAUSED,
+                )
             }

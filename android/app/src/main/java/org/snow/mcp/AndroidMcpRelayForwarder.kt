@@ -80,7 +80,7 @@ class AndroidMcpRelayForwarder(
     private val webSocketFactory: ((Request, WebSocketListener) -> WebSocket)? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val onStateChanged: ((RelayMcpForwarderState) -> Unit)? = null,
-    private val heartbeatIntervalMs: Long = 20_000L,
+    internal val heartbeatIntervalMs: Long = 15_000L,
     private val authorizedClientCountProvider: () -> Int = { 0 },
     private val mcpSessionInitializedProvider: () -> Boolean = { responder.hasInitializedSession() }
 ) {
@@ -130,6 +130,54 @@ class AndroidMcpRelayForwarder(
     val state: StateFlow<RelayMcpForwarderState> = _state.asStateFlow()
 
     fun isConnected(): Boolean = isConnected && activeWebSocket != null
+
+    /**
+     * Triggered on OS network recovery / app-switch resume: immediately reconnects `mcp_ws`
+     * if it dropped while sleeping, or verifies the existing socket with an immediate keepalive ping.
+     */
+    fun ensureConnectedOnNetworkAvailable() {
+        if (manuallyStopped.get() || !enabledProvider()) return
+        val needsReconnect: Boolean
+        val wsToPing: WebSocket?
+        val activeGen: Long
+        synchronized(lock) {
+            if (!isConnected && !isConnecting) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                reconnectAttempts = 0
+                needsReconnect = true
+                wsToPing = null
+                activeGen = generationCounter.get()
+            } else if (isConnected) {
+                needsReconnect = false
+                wsToPing = activeWebSocket
+                activeGen = generationCounter.get()
+            } else {
+                needsReconnect = false
+                wsToPing = null
+                activeGen = generationCounter.get()
+            }
+        }
+        if (needsReconnect) {
+            SafeLog.i(TAG, "Network available while MCP tunnel disconnected; triggering immediate reconnect.")
+            start(recoveryTakeover = true)
+        } else if (wsToPing != null) {
+            val sent = try {
+                wsToPing.send(
+                    JSONObject().apply {
+                        put("type", "ping")
+                        put("time", System.currentTimeMillis())
+                    }.toString()
+                )
+            } catch (_: Exception) {
+                false
+            }
+            if (!sent) {
+                SafeLog.w(TAG, "MCP tunnel keepalive ping failed on network restore; triggering reconnect.")
+                handleSocketClosed(activeGen, 1006, "Socket unreachable on network restore")
+            }
+        }
+    }
 
     fun currentEndpointUrl(): String {
         val cleanHub = resolveValidatedHubBaseUrl() ?: return ""

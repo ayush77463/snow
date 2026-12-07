@@ -1869,6 +1869,24 @@ class SnowRelayServer:
             "last_seen": route.get("last_seen"),
         })
 
+    def _extract_mcp_target_id(self, request: web.Request) -> str:
+        """Extract explicit SNW-XXXX-XXXX or SNW-NET-XXXXXXXX target ID from request if present."""
+        path_target = (request.match_info.get("snow_id") or "").strip().upper()
+        if not path_target and request.path.startswith("/.well-known/"):
+            wk_u_match = _ANY_WELL_KNOWN_U_RE.match(request.path)
+            if wk_u_match:
+                path_target = wk_u_match.group(1).strip().upper()
+        if path_target:
+            return path_target
+        header_or_query_id = (
+            request.headers.get("X-Snow-Id")
+            or request.query.get("snow_id")
+            or ""
+        ).strip().upper()
+        if header_or_query_id:
+            return header_or_query_id
+        return str(self.config.default_snow_id or "").strip().upper()
+
     def _resolve_network_mcp_candidate(self, network_id: str) -> tuple[Optional[str], Optional[dict], str, int]:
         """Resolve an active MCP host route for a canonical network coordinator with failover across all online MCP hosts."""
         coord = self._network_coordinators.get(network_id)
@@ -1881,7 +1899,7 @@ class SnowRelayServer:
                 if did != coord.primary_device_id:
                     candidates.append(h)
             for h in candidates:
-                if h.network_id == network_id and h.is_online(now) and h.mcp_tunnel and h.ws is not None:
+                if h.network_id == network_id and h.is_online(now) and h.mcp_tunnel and h.ws is not None and not h.ws.closed:
                     return (
                         network_id,
                         {
@@ -1956,6 +1974,18 @@ class SnowRelayServer:
     async def handle_mcp_reverse_proxy(self, request: web.Request) -> web.Response:
         """Forward HTTP requests (/mcp, /oauth/*, /.well-known/*) to owning PC via reverse WS tunnel."""
         target_route_id, route, err_msg, err_status = self._resolve_mcp_target_route(request)
+        if err_status == 503:
+            explicit_target = self._extract_mcp_target_id(request)
+            if is_valid_snow_id(explicit_target) or is_valid_network_id(explicit_target):
+                deadline = time.monotonic() + 3.0
+                while err_status == 503:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(0.2, remaining))
+                    target_route_id, route, err_msg, err_status = self._resolve_mcp_target_route(request)
+                    if (route and target_route_id) or err_status != 503:
+                        break
         if not route or not target_route_id:
             return web.json_response({"error": err_msg}, status=err_status, headers=_MCP_CORS_HEADERS)
 
@@ -2275,6 +2305,11 @@ class SnowRelayServer:
         device_id: Optional[str] = None
         group_id: Optional[str] = None
         ws_registered: bool = False
+        bootstrap_allowed_target: Optional[str] = None
+        coord_network_ids: List[str] = []
+        authed_network_id: Optional[str] = None
+        is_mcp_tunnel: bool = False
+        raw_hello_snow_id: str = ""
 
         try:
             # 1. Initial Handshake Hello message
@@ -2294,22 +2329,18 @@ class SnowRelayServer:
                 await ws.close(code=4002, message=b"Malformed JSON in hello frame.")
                 return ws
 
-            if hello_data.get("type") != "hello":
+            if not isinstance(hello_data, dict) or hello_data.get("type") != "hello":
                 await ws.close(code=4002, message=b"Invalid initial frame type.")
                 return ws
 
             hub_token = str(hello_data.get("hub_token") or "").strip()
             bootstrap_token = str(hello_data.get("bootstrap_token") or "").strip()
             ticket = str(hello_data.get("ticket") or "").strip()
-            authed_network_id: Optional[str] = None
-            coord_network_ids: List[str] = []
             authed_network_ids_list: List[str] = []
             reg_group_ids: Set[str] = set()
-            raw_hello_snow_id = ""
             authed_pub_b64 = ""
             auth_mode = "ticket"
             hub_session_gen = 1
-            bootstrap_allowed_target: Optional[str] = None
             is_mcp_tunnel = bool(hello_data.get("mcp_tunnel", False))
             hub_sess: Optional[Dict[str, Any]] = None
             sess_peers: List[str] = []

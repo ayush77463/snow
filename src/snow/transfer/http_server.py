@@ -716,11 +716,16 @@ class SnowHttpTransferServer:
         response = web.StreamResponse(status=status_code, headers=headers)
         await response.prepare(request)
 
+        if hasattr(self.transfer_manager, "mark_transferring"):
+            self.transfer_manager.mark_transferring(transfer_id)
+        elif record.status not in self.transfer_manager.TERMINAL_STATES:
+            record.status = TransferState.TRANSFERRING
+
         # Stream file in bounded chunks
+        remaining = content_length
         try:
             with open(file_path, "rb") as f:
                 f.seek(start)
-                remaining = content_length
                 while remaining > 0:
                     read_size = min(CHUNK_SIZE, remaining)
                     chunk = f.read(read_size)
@@ -734,6 +739,15 @@ class SnowHttpTransferServer:
         except Exception as exc:
             logger.error("Error streaming download for transfer [%s]: %s", transfer_id, exc)
             raise
+
+        # Async transfers await explicit receiver verification/commit ack via file_transfer_update;
+        # synchronous single-shot full downloads complete cleanly once all bytes are streamed.
+        if (
+            not getattr(record, "awaiting_receiver_ack", False)
+            and remaining == 0
+            and (total_size == 0 or (end + 1) >= total_size)
+        ):
+            self.transfer_manager.mark_completed(transfer_id)
 
         return response
 

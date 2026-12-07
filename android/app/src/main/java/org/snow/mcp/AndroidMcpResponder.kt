@@ -93,10 +93,15 @@ class AndroidMcpResponder(
         const val SESSION_TTL_MS = 24L * 3600_000L
         const val APPROVAL_TTL_MS = 300_000L
         const val MAX_SESSIONS = 128
+        const val DEFAULT_PROTOCOL_VERSION = "2025-11-25"
+        const val MIN_PROTOCOL_VERSION = "2024-11-05"
+        private val PROTOCOL_DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
         private val CORS_HEADERS = mapOf(
             "Access-Control-Allow-Origin" to "*",
             "Access-Control-Allow-Methods" to "GET, POST, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers" to "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version"
+            "Access-Control-Allow-Headers" to "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version",
+            "Access-Control-Expose-Headers" to "Mcp-Session-Id, MCP-Protocol-Version"
         )
 
         val SUPPORTED_PROTOCOL_VERSIONS = listOf(
@@ -106,6 +111,17 @@ class AndroidMcpResponder(
             "2025-03-26",
             "2024-11-05"
         )
+
+        fun negotiateProtocolVersion(requested: String?): String? {
+            val clean = requested?.trim().orEmpty()
+            if (clean.isEmpty() || !PROTOCOL_DATE_REGEX.matches(clean)) return null
+            val parsed = runCatching { java.time.LocalDate.parse(clean) }.getOrNull() ?: return null
+            val minDate = java.time.LocalDate.parse(MIN_PROTOCOL_VERSION)
+            if (parsed.isBefore(minDate)) return null
+            return SUPPORTED_PROTOCOL_VERSIONS.firstOrNull { candidate ->
+                !java.time.LocalDate.parse(candidate).isAfter(parsed)
+            }
+        }
 
         const val TOPOLOGY_RESOURCE_URI = "snow://mesh/topology"
         const val CLIPBOARD_RECENT_RESOURCE_URI = "snow://clipboard/recent"
@@ -163,6 +179,7 @@ class AndroidMcpResponder(
         val sessionId: String,
         val clientId: String,
         val familyId: String,
+        val resource: String,
         val protocolVersion: String,
         val createdAtMs: Long,
         @Volatile var lastSeenMs: Long
@@ -233,6 +250,7 @@ class AndroidMcpResponder(
             toRemove.forEach { sessions.remove(it) }
             onActiveSessionsChanged?.invoke(sessions.isNotEmpty())
         }
+        oauthManager.removeMcpSessionsForClient(clean)
     }
 
     fun clearAllSessions() {
@@ -288,11 +306,22 @@ class AndroidMcpResponder(
                 "/mcp" -> "POST, DELETE, OPTIONS"
                 else -> "GET, POST, DELETE, OPTIONS"
             }
-            return McpHttpResponse(
+            val optHeaders = linkedMapOf(
+                "Allow" to allowHeader,
+                "Cache-Control" to "no-store"
+            ).apply {
+                putAll(CORS_HEADERS)
+                if (path == "/mcp") {
+                    put("MCP-Protocol-Version", DEFAULT_PROTOCOL_VERSION)
+                }
+            }
+            val optResp = McpHttpResponse(
                 status = 204,
-                headers = linkedMapOf("Allow" to allowHeader, "Cache-Control" to "no-store").apply { putAll(CORS_HEADERS) },
+                headers = optHeaders,
                 body = ByteArray(0)
             )
+            logSanitizedNon200(req.method, path, optResp)
+            return optResp
         }
         val isHead = req.method.equals("HEAD", ignoreCase = true)
         val effectiveGetOrActual = if (isHead) req.copy(method = "GET") else req
@@ -337,22 +366,135 @@ class AndroidMcpResponder(
                 JSONObject().put("error", "not_found").put("error_description", "Unknown MCP/OAuth path.")
             )
         }
-        return if (isHead) resp.copy(body = ByteArray(0)) else resp
+        val finalResp = if (isHead) resp.copy(body = ByteArray(0)) else resp
+        if (finalResp.status != 200) {
+            logSanitizedNon200(req.method, path, finalResp)
+        }
+        return finalResp
+    }
+
+    private fun logSanitizedNon200(rawMethod: String, subpath: String, resp: McpHttpResponse) {
+        val safeMethod = rawMethod.trim().uppercase(Locale.ROOT).ifEmpty { "UNKNOWN" }
+        val errorCode = extractSanitizedErrorCode(resp)
+        val msg = "MCP/OAuth response method=$safeMethod subpath=$subpath status=${resp.status} error_code=$errorCode"
+        if (resp.status >= 400) {
+            SafeLog.w(TAG, msg)
+        } else {
+            SafeLog.i(TAG, msg)
+        }
+    }
+
+    private fun extractSanitizedErrorCode(resp: McpHttpResponse): String {
+        if (resp.body.isNotEmpty()) {
+            val ct = resp.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value.orEmpty()
+            if (ct.contains("json", ignoreCase = true)) {
+                runCatching {
+                    val obj = JSONObject(String(resp.body, StandardCharsets.UTF_8))
+                    val strErr = obj.opt("error") as? String
+                    if (!strErr.isNullOrBlank()) return strErr.take(64)
+                    val rpcErr = obj.optJSONObject("error")
+                    if (rpcErr != null && rpcErr.has("code")) {
+                        return "jsonrpc_${rpcErr.optInt("code")}"
+                    }
+                }
+            }
+        }
+        return when (resp.status) {
+            201 -> "created"
+            204 -> "no_content"
+            302 -> "redirect"
+            else -> "http_${resp.status}"
+        }
+    }
+
+    private fun attachMcpResponseHeaders(resp: McpHttpResponse, protocolVersion: String): McpHttpResponse {
+        val merged = LinkedHashMap<String, String>(resp.headers).apply {
+            for ((k, v) in CORS_HEADERS) {
+                if (keys.none { it.equals(k, ignoreCase = true) }) {
+                    put(k, v)
+                }
+            }
+            if (keys.none { it.equals("MCP-Protocol-Version", ignoreCase = true) }) {
+                put("MCP-Protocol-Version", protocolVersion)
+            } else {
+                put("MCP-Protocol-Version", protocolVersion)
+            }
+        }
+        return resp.copy(headers = merged)
+    }
+
+    private fun resolveVerifiedSession(
+        incomingSessionId: String,
+        authRes: TokenValidationResult,
+        expectedResource: String
+    ): Pair<McpSession?, McpSessionRecoveryStatus> {
+        val recRes = oauthManager.recoverMcpSession(
+            sessionId = incomingSessionId,
+            clientId = authRes.clientId!!,
+            familyId = authRes.familyId!!,
+            expectedResource = expectedResource
+        )
+        if (recRes.status != McpSessionRecoveryStatus.VALID || recRes.session == null) {
+            sessions.remove(incomingSessionId)
+            return null to recRes.status
+        }
+        val persisted = recRes.session
+        val cached = sessions[incomingSessionId]
+        val sessionObj = if (cached != null &&
+            cached.clientId == persisted.clientId &&
+            cached.familyId == persisted.familyId &&
+            AndroidOAuthManager.normalizeResourceUri(cached.resource) == AndroidOAuthManager.normalizeResourceUri(persisted.resource)
+        ) {
+            cached.lastSeenMs = clockMs()
+            cached
+        } else {
+            val restored = McpSession(
+                sessionId = persisted.sessionId,
+                clientId = persisted.clientId,
+                familyId = persisted.familyId,
+                resource = persisted.resource,
+                protocolVersion = persisted.protocolVersion,
+                createdAtMs = persisted.createdAtMs,
+                lastSeenMs = clockMs()
+            )
+            val wasEmpty = sessions.isEmpty()
+            sessions[persisted.sessionId] = restored
+            if (wasEmpty) {
+                onActiveSessionsChanged?.invoke(true)
+            }
+            restored
+        }
+        return sessionObj to McpSessionRecoveryStatus.VALID
     }
 
     private suspend fun handleMcpEndpoint(req: McpHttpRequest): McpHttpResponse {
+        val (resp, negotiatedProto) = handleMcpEndpointInner(req)
+        return attachMcpResponseHeaders(resp, negotiatedProto)
+    }
+
+    private suspend fun handleMcpEndpointInner(req: McpHttpRequest): Pair<McpHttpResponse, String> {
         if (!remoteMcpEnabledProvider()) {
             return McpHttpResponse.json(
                 503,
                 JSONObject()
                     .put("error", "service_unavailable")
                     .put("error_description", "Android Remote MCP is disabled by owner.")
-            )
+            ) to DEFAULT_PROTOCOL_VERSION
         }
 
         val method = req.method.uppercase(Locale.ROOT)
+        if (method == "HEAD") {
+            return McpHttpResponse(
+                status = 405,
+                headers = linkedMapOf(
+                    "Allow" to "POST, DELETE, OPTIONS",
+                    "Cache-Control" to "no-store"
+                ),
+                body = ByteArray(0)
+            ) to DEFAULT_PROTOCOL_VERSION
+        }
         if (method !in setOf("POST", "GET", "DELETE")) {
-            return methodNotAllowed()
+            return methodNotAllowed() to DEFAULT_PROTOCOL_VERSION
         }
 
         val (issuer, expectedResource, _) = oauthManager.resolveIssuerAndResource(req)
@@ -374,96 +516,124 @@ class AndroidMcpResponder(
                     .put("error", authRes.errorCode ?: "invalid_token")
                     .put("error_description", authRes.errorDescription ?: "Unauthorized MCP access."),
                 mapOf("WWW-Authenticate" to wwwAuth)
-            )
+            ) to DEFAULT_PROTOCOL_VERSION
         }
 
-        val protoHeader = req.header("mcp-protocol-version")?.trim()
-        if (!protoHeader.isNullOrEmpty() && protoHeader !in SUPPORTED_PROTOCOL_VERSIONS) {
-            return McpHttpResponse.json(
+        val rawProtoHeader = req.header("mcp-protocol-version")?.trim()
+        val negotiatedHeaderProto: String? = if (!rawProtoHeader.isNullOrEmpty()) {
+            negotiateProtocolVersion(rawProtoHeader) ?: return McpHttpResponse.json(
                 400,
                 JSONObject()
                     .put("error", "unsupported_protocol_version")
-                    .put("error_description", "Unsupported MCP-Protocol-Version header.")
-            )
+                    .put("error_description", "Unsupported or malformed MCP-Protocol-Version header.")
+            ) to DEFAULT_PROTOCOL_VERSION
+        } else {
+            null
         }
 
         val incomingSessionId = req.header("mcp-session-id")?.trim()
         if (method == "DELETE") {
             if (incomingSessionId.isNullOrEmpty()) {
-                return McpHttpResponse.json(400, JSONObject().put("error", "invalid_request").put("error_description", "Mcp-Session-Id required."))
+                return McpHttpResponse.json(
+                    400,
+                    JSONObject().put("error", "invalid_request").put("error_description", "Mcp-Session-Id required.")
+                ) to (negotiatedHeaderProto ?: DEFAULT_PROTOCOL_VERSION)
             }
-            val existing = sessions[incomingSessionId]
-                ?: return McpHttpResponse.json(404, JSONObject().put("error", "session_not_found"))
-            if (existing.clientId != authRes.clientId || existing.familyId != authRes.familyId) {
-                return McpHttpResponse.json(403, JSONObject().put("error", "session_forbidden"))
+            val (verifiedSess, recStatus) = resolveVerifiedSession(incomingSessionId, authRes, expectedResource)
+            if (verifiedSess == null) {
+                return if (recStatus == McpSessionRecoveryStatus.FORBIDDEN_MISMATCH_OR_FORGED) {
+                    McpHttpResponse.json(403, JSONObject().put("error", "session_forbidden")) to (negotiatedHeaderProto ?: DEFAULT_PROTOCOL_VERSION)
+                } else {
+                    McpHttpResponse.json(404, JSONObject().put("error", "session_not_found")) to (negotiatedHeaderProto ?: DEFAULT_PROTOCOL_VERSION)
+                }
             }
             sessions.remove(incomingSessionId)
+            oauthManager.removeMcpSession(incomingSessionId)
             onActiveSessionsChanged?.invoke(sessions.isNotEmpty())
-            return McpHttpResponse.json(200, JSONObject().put("closed", true))
+            return McpHttpResponse.json(200, JSONObject().put("closed", true)) to (negotiatedHeaderProto ?: verifiedSess.protocolVersion)
         }
 
         if (method == "GET") {
+            var activeProto = negotiatedHeaderProto ?: DEFAULT_PROTOCOL_VERSION
             if (!incomingSessionId.isNullOrEmpty()) {
-                val existing = sessions[incomingSessionId]
-                if (existing == null || existing.clientId != authRes.clientId || existing.familyId != authRes.familyId) {
-                    return McpHttpResponse.json(403, JSONObject().put("error", "invalid_session"))
+                val (verifiedSess, _) = resolveVerifiedSession(incomingSessionId, authRes, expectedResource)
+                if (verifiedSess == null) {
+                    return McpHttpResponse.json(403, JSONObject().put("error", "invalid_session")) to activeProto
                 }
+                activeProto = negotiatedHeaderProto ?: verifiedSess.protocolVersion
             }
             return McpHttpResponse.json(
                 405,
                 JSONObject()
                     .put("error", "sse_not_supported")
                     .put("error_description", "Use POST /mcp Streamable HTTP JSON-RPC requests."),
-                linkedMapOf("Allow" to "POST, DELETE, OPTIONS").apply { putAll(CORS_HEADERS) }
-            )
+                linkedMapOf("Allow" to "POST, DELETE, OPTIONS")
+            ) to activeProto
         }
 
         // POST /mcp
+        val fallbackProto = negotiatedHeaderProto ?: DEFAULT_PROTOCOL_VERSION
         val ct = req.header("content-type")?.lowercase(Locale.ROOT).orEmpty()
         if (ct.isNotEmpty() && !ct.contains("application/json")) {
-            return McpHttpResponse.json(415, JSONObject().put("error", "unsupported_media_type"))
+            return McpHttpResponse.json(415, JSONObject().put("error", "unsupported_media_type")) to fallbackProto
         }
         if (req.body.size > MAX_MCP_REQUEST_BYTES) {
-            return McpHttpResponse.json(413, JSONObject().put("error", "payload_too_large"))
+            return McpHttpResponse.json(413, JSONObject().put("error", "payload_too_large")) to fallbackProto
         }
 
         val rpcReq = try {
             JSONObject(String(req.body, StandardCharsets.UTF_8))
         } catch (_: Exception) {
-            return jsonRpcErrorResponse(400, JSONObject.NULL, -32700, "Parse error: invalid JSON.")
+            return jsonRpcErrorResponse(400, JSONObject.NULL, -32700, "Parse error: invalid JSON.") to fallbackProto
         }
 
         val rpcId = rpcReq.opt("id")
         val rpcMethod = rpcReq.optString("method", "").trim()
         if (rpcReq.optString("jsonrpc") != "2.0" || rpcMethod.isEmpty()) {
-            return jsonRpcErrorResponse(400, rpcId ?: JSONObject.NULL, -32600, "Invalid JSON-RPC 2.0 Request.")
+            return jsonRpcErrorResponse(400, rpcId ?: JSONObject.NULL, -32600, "Invalid JSON-RPC 2.0 Request.") to fallbackProto
         }
         val params = rpcReq.optJSONObject("params") ?: JSONObject()
 
+        var verifiedSession: McpSession? = null
         if (rpcMethod != "initialize" && !incomingSessionId.isNullOrEmpty()) {
-            val existing = sessions[incomingSessionId]
-            if (existing == null) {
-                return jsonRpcErrorResponse(404, rpcId ?: JSONObject.NULL, -32001, "Unknown or expired Mcp-Session-Id.")
+            val (sess, recStatus) = resolveVerifiedSession(incomingSessionId, authRes, expectedResource)
+            if (sess == null) {
+                return if (recStatus == McpSessionRecoveryStatus.FORBIDDEN_MISMATCH_OR_FORGED) {
+                    jsonRpcErrorResponse(403, rpcId ?: JSONObject.NULL, -32003, "Mcp-Session-Id belongs to a different client, resource, or token grant.") to fallbackProto
+                } else {
+                    jsonRpcErrorResponse(404, rpcId ?: JSONObject.NULL, -32001, "Unknown or expired Mcp-Session-Id.") to fallbackProto
+                }
             }
-            if (existing.clientId != authRes.clientId || existing.familyId != authRes.familyId) {
-                return jsonRpcErrorResponse(403, rpcId ?: JSONObject.NULL, -32003, "Mcp-Session-Id belongs to a different client or token grant.")
-            }
-            existing.lastSeenMs = clockMs()
+            verifiedSession = sess
         }
 
-        val responsePair: Pair<McpHttpResponse, String?> = when (rpcMethod) {
-            "initialize" -> handleInitialize(rpcId, params, authRes)
-            "notifications/initialized" -> {
-                McpHttpResponse.json(202, JSONObject().put("acknowledged", true)) to incomingSessionId
+        val activeProto = negotiatedHeaderProto ?: verifiedSession?.protocolVersion ?: DEFAULT_PROTOCOL_VERSION
+
+        val isNotificationNoId = !rpcReq.has("id") || rpcId == null || rpcId == JSONObject.NULL
+        val responseTriple: Triple<McpHttpResponse, String?, String> = when {
+            rpcMethod == "initialize" -> {
+                val (initResp, newSid, initProto) = handleInitialize(rpcId, params, authRes, expectedResource)
+                Triple(initResp, newSid, negotiatedHeaderProto ?: initProto)
             }
-            "ping" -> {
-                jsonRpcResultResponse(rpcId, JSONObject()) to incomingSessionId
+            rpcMethod == "notifications/initialized" || (isNotificationNoId && rpcMethod.startsWith("notifications/")) -> {
+                Triple(
+                    McpHttpResponse(
+                        status = 204,
+                        headers = linkedMapOf("Cache-Control" to "no-store"),
+                        body = ByteArray(0)
+                    ),
+                    incomingSessionId,
+                    activeProto
+                )
             }
-            "tools/list" -> {
+            rpcMethod == "ping" -> {
+                Triple(jsonRpcResultResponse(rpcId, JSONObject()), incomingSessionId, activeProto)
+            }
+            rpcMethod == "tools/list" -> {
                 val listObj = buildFilteredToolsList(authRes)
-                jsonRpcResultResponse(rpcId, listObj) to incomingSessionId
+                Triple(jsonRpcResultResponse(rpcId, listObj), incomingSessionId, activeProto)
             }
-            "resources/list" -> {
+            rpcMethod == "resources/list" -> {
                 val resList = JSONObject().put(
                     "resources",
                     JSONArray()
@@ -489,42 +659,56 @@ class AndroidMcpResponder(
                                 .put("mimeType", "application/json")
                         )
                 )
-                jsonRpcResultResponse(rpcId, resList) to incomingSessionId
+                Triple(jsonRpcResultResponse(rpcId, resList), incomingSessionId, activeProto)
             }
-            "resources/read" -> handleResourcesRead(rpcId, params) to incomingSessionId
-            "tools/call" -> handleToolsCall(rpcId, params, authRes) to incomingSessionId
-            else -> jsonRpcErrorResponse(200, rpcId ?: JSONObject.NULL, -32601, "Method not found: $rpcMethod") to incomingSessionId
+            rpcMethod == "resources/read" -> Triple(handleResourcesRead(rpcId, params), incomingSessionId, activeProto)
+            rpcMethod == "tools/call" -> Triple(handleToolsCall(rpcId, params, authRes), incomingSessionId, activeProto)
+            else -> Triple(jsonRpcErrorResponse(200, rpcId ?: JSONObject.NULL, -32601, "Method not found: $rpcMethod"), incomingSessionId, activeProto)
         }
 
-        val baseResp = responsePair.first
+        val baseResp = responseTriple.first
+        val outProto = responseTriple.third
         if (baseResp.body.size > MAX_MCP_RESPONSE_BYTES) {
-            return jsonRpcErrorResponse(413, rpcId ?: JSONObject.NULL, -32603, "MCP response exceeded 512 KiB size cap.")
+            return jsonRpcErrorResponse(413, rpcId ?: JSONObject.NULL, -32603, "MCP response exceeded 512 KiB size cap.") to outProto
         }
-        val sessIdHeader = responsePair.second
-        if (sessIdHeader.isNullOrEmpty()) return baseResp
+        val sessIdHeader = responseTriple.second
+        if (sessIdHeader.isNullOrEmpty()) return baseResp to outProto
         val mergedHeaders = LinkedHashMap(baseResp.headers).apply {
             put("Mcp-Session-Id", sessIdHeader)
         }
-        return McpHttpResponse(status = baseResp.status, headers = mergedHeaders, body = baseResp.body)
+        return McpHttpResponse(status = baseResp.status, headers = mergedHeaders, body = baseResp.body) to outProto
     }
 
     private fun handleInitialize(
         rpcId: Any?,
         params: JSONObject,
-        authRes: TokenValidationResult
-    ): Pair<McpHttpResponse, String?> {
-        val requestedVer = params.optString("protocolVersion", "2025-11-25").trim()
-        val negotiated = if (requestedVer in SUPPORTED_PROTOCOL_VERSIONS) requestedVer else "2025-11-25"
+        authRes: TokenValidationResult,
+        expectedResource: String
+    ): Triple<McpHttpResponse, String?, String> {
+        val requestedVer = params.optString("protocolVersion", DEFAULT_PROTOCOL_VERSION).trim()
+        val negotiated = negotiateProtocolVersion(requestedVer) ?: DEFAULT_PROTOCOL_VERSION
         val now = clockMs()
         pruneSessions(now)
-        val newSessionId = "mcp_and_" + AndroidOAuthManager.randomToken(24)
-        sessions[newSessionId] = McpSession(
-            sessionId = newSessionId,
+        val persisted = oauthManager.createMcpSession(
             clientId = authRes.clientId!!,
             familyId = authRes.familyId!!,
+            resource = expectedResource,
             protocolVersion = negotiated,
-            createdAtMs = now,
-            lastSeenMs = now
+            ttlMs = SESSION_TTL_MS
+        ) ?: return Triple(
+            jsonRpcErrorResponse(503, rpcId ?: JSONObject.NULL, -32603, "Unable to initialize secure MCP session."),
+            null,
+            negotiated
+        )
+        val newSessionId = persisted.sessionId
+        sessions[newSessionId] = McpSession(
+            sessionId = newSessionId,
+            clientId = persisted.clientId,
+            familyId = persisted.familyId,
+            resource = persisted.resource,
+            protocolVersion = negotiated,
+            createdAtMs = persisted.createdAtMs,
+            lastSeenMs = persisted.lastSeenMs
         )
         onActiveSessionsChanged?.invoke(true)
         val result = JSONObject()
@@ -542,7 +726,7 @@ class AndroidMcpResponder(
                     .put("version", "7.1.3")
                     .put("device_snow_id", localSnowIdProvider())
             )
-        return jsonRpcResultResponse(rpcId, result) to newSessionId
+        return Triple(jsonRpcResultResponse(rpcId, result), newSessionId, negotiated)
     }
 
     private fun buildFilteredToolsList(authRes: TokenValidationResult): JSONObject {

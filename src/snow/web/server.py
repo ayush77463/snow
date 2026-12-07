@@ -6993,6 +6993,7 @@ class SnowWebServer:
         app.router.add_post("/api/files/open-transfers-folder", self.handle_api_open_transfers_folder)
         app.router.add_post("/api/files/transfer/cancel", self.handle_api_files_transfer_cancel)
         app.router.add_get("/api/files/transfer/{transfer_id}/status", self.handle_api_files_transfer_status)
+        app.router.add_get("/api/files/transfers/{transfer_id}/status", self.handle_api_files_transfer_status)
         app.router.add_post("/api/files/download", self.handle_api_file_download)
         app.router.add_get("/api/notifications", self.handle_api_notifications)
         app.router.add_post("/api/notifications/dismiss", self.handle_api_notification_dismiss)
