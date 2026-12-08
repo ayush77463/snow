@@ -855,6 +855,20 @@ class SnowV714Part2Test {
             )
             assertEquals("Stale roster sync must NEVER revert Head!", "phone-c", repo.getStoredHeadDeviceId(netId))
 
+            // Unauthorized non-Head member attempting network_head_transfer with higher head_epoch MUST be rejected (UNAUTHORIZED)
+            val (_, errSpoofHead) = repo.handleInboundNetworkControlAction(
+                callerDeviceId = "pc-a",
+                action = "network_head_transfer",
+                data = mapOf(
+                    "network_id" to netId,
+                    "new_head_device_id" to "pc-a",
+                    "head_epoch" to (repo.getStoredHeadEpoch(netId) + 10L)
+                )
+            )
+            assertNotNull("Non-Head network_head_transfer with higher epoch must fail", errSpoofHead)
+            assertEquals(org.snow.protocol.ErrorCode.UNAUTHORIZED, errSpoofHead?.code)
+            assertEquals("phone-c", repo.getStoredHeadDeviceId(netId))
+
             // Stale networks_list reply from peer on reconnect must ALSO NEVER revert Head
             fakeNetworksListHead = "pc-a"
             repo.refreshNetworksAndProposals()

@@ -1350,7 +1350,8 @@ class AndroidPeerHostServer @JvmOverloads constructor(
                                 defaultTransferPort = defaultMediaPort
                             )
                             if (dispatched.second == null && (action == "clipboard_push" || action == "desktop_clipboard_set") &&
-                                dispatched.first?.get("ignored_duplicate") != true
+                                dispatched.first?.get("ignored_duplicate") != true &&
+                                dispatched.first?.get("ignored_echo") != true
                             ) {
                                 onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
                             }

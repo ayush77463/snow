@@ -1824,8 +1824,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 }
                 if (curHead.isNotBlank() &&
                     !curHead.equals(callerDeviceId, ignoreCase = true) &&
-                    !callerDeviceId.equals(identity.deviceId, ignoreCase = true) &&
-                    (incomingEpoch == null || incomingEpoch <= curEpoch)
+                    !callerDeviceId.equals(identity.deviceId, ignoreCase = true)
                 ) {
                     return null to org.snow.protocol.SnowError(org.snow.protocol.ErrorCode.UNAUTHORIZED, "Only the current Network Head may transfer Head authority.")
                 }
