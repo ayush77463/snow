@@ -749,7 +749,31 @@ class SnowMcpBridge:
         target_id, err = await self._resolve_android_target(device_id)
         if not target_id:
             return err
-        return await self.send_device_request(target_id, "launch_app", {"package_name": package_name})
+        res = await self.send_device_request(target_id, "launch_app", {"package_name": package_name})
+        if isinstance(res, dict):
+            outer_data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            inner_data = outer_data.get("data") if isinstance(outer_data.get("data"), dict) else outer_data
+            delivery_mode = (
+                res.get("delivery_mode")
+                or inner_data.get("delivery_mode")
+                or outer_data.get("delivery_mode")
+            )
+            requires_tap = bool(
+                res.get("requires_user_tap")
+                or res.get("requires_tap")
+                or inner_data.get("requires_user_tap")
+                or inner_data.get("requires_tap")
+                or outer_data.get("requires_user_tap")
+                or outer_data.get("requires_tap")
+                or str(delivery_mode or "").strip().upper() == "NOTIFICATION_TAP_REQUIRED"
+            )
+            if delivery_mode:
+                res["delivery_mode"] = delivery_mode
+            if requires_tap:
+                res["requires_user_tap"] = True
+                if not res.get("delivery_mode"):
+                    res["delivery_mode"] = "NOTIFICATION_TAP_REQUIRED"
+        return res
 
     async def android_list_apps(self, limit: int = 50, device_id: str = "") -> dict[str, Any]:
         """List launchable applications on Android phone."""
@@ -832,6 +856,47 @@ class SnowMcpBridge:
             payload={"transfer_id": transfer_id, "device_id": device_id or ""},
             timeout=15.0,
         )
+
+    async def peer_file_send(
+        self,
+        file_path: str,
+        device_id: str,
+        precomputed_sha256: str = "",
+        precomputed_size: Optional[int] = None,
+        file_name: str = "",
+        staged_handoff: bool = False,
+    ) -> dict[str, Any]:
+        """Send a file from this PC to a paired remote Windows PC via Core."""
+        payload: dict[str, Any] = {
+            "file_path": file_path,
+            "device_id": device_id,
+            "staged_handoff": bool(staged_handoff),
+        }
+        if precomputed_sha256:
+            payload["precomputed_sha256"] = precomputed_sha256
+        if precomputed_size is not None:
+            payload["precomputed_size"] = int(precomputed_size)
+        if file_name:
+            payload["file_name"] = file_name
+        return await self.call_cross_device("peer_file_send", payload=payload, timeout=90.0)
+
+    async def peer_file_receive(
+        self,
+        file_name: str,
+        device_id: str,
+        subpath: str = "",
+        file_path: str = "",
+    ) -> dict[str, Any]:
+        """Download a file from a paired remote Windows PC to this PC via Core."""
+        payload: dict[str, Any] = {
+            "file_name": file_name,
+            "device_id": device_id,
+        }
+        if subpath:
+            payload["subpath"] = subpath
+        if file_path:
+            payload["file_path"] = file_path
+        return await self.call_cross_device("peer_file_receive", payload=payload, timeout=90.0)
 
     async def android_file_receive(
         self, file_name: str, subpath: str = "", device_id: str = ""
@@ -932,6 +997,21 @@ class SnowMcpBridge:
             timeout=15.0,
         )
 
+    def _is_remote_windows_target_id(self, device_id: str) -> Optional[str]:
+        """Return clean remote device_id if it identifies a non-local peer, else None."""
+        clean_dev = str(device_id or "").strip()
+        if not clean_dev or clean_dev.lower() in ("default", "local", "desktop-core"):
+            return None
+        local_id = ""
+        try:
+            from snow.security.identity import load_or_create_device_identity
+            local_id = str(load_or_create_device_identity().device_id or "").strip()
+        except Exception:
+            local_id = ""
+        if local_id and clean_dev == local_id:
+            return None
+        return clean_dev
+
     async def media_control(
         self, action: str, target: str = "windows", device_id: str = "", value: Optional[int] = None
     ) -> dict[str, Any]:
@@ -941,6 +1021,14 @@ class SnowMcpBridge:
         if value is not None:
             payload["value"] = value
         if clean_target in ("windows", "desktop", "local"):
+            remote_win_id = self._is_remote_windows_target_id(device_id)
+            if remote_win_id:
+                return await self.send_device_request(
+                    device_id=remote_win_id,
+                    action="media_control",
+                    data=payload,
+                    timeout=15.0,
+                )
             return await self._execute_local_or_ipc("media_control", payload)
         else:
             target_id, err = await self._resolve_android_target(device_id)
@@ -959,6 +1047,14 @@ class SnowMcpBridge:
         """Safely share an HTTP/HTTPS link or text note with target device."""
         clean_target = (target or "windows").strip().lower()
         if clean_target in ("windows", "desktop", "local"):
+            remote_win_id = self._is_remote_windows_target_id(device_id)
+            if remote_win_id:
+                return await self.send_device_request(
+                    device_id=remote_win_id,
+                    action="share_link",
+                    data={"url": url, "text": text},
+                    timeout=15.0,
+                )
             return await self._execute_local_or_ipc("share_link", {"url": url, "text": text})
         else:
             target_id, err = await self._resolve_android_target(device_id)
@@ -1469,25 +1565,35 @@ class SnowMcpBridge:
         merge_tx_id: Optional[str] = None,
         client_merge_approved: bool = False,
         surviving_network_id: Optional[str] = None,
+        use_rendezvous: bool = False,
+        snow_id: str = "",
+        pairing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Federate with another SNOW Desktop Core peer on the LAN."""
+        """Federate with another SNOW Desktop Core peer on the LAN or via Render Hub rendezvous."""
         if await self.daemon_manager.is_ipc_ready(timeout=0.1):
+            ipc_payload: dict[str, Any] = {
+                "host": host,
+                "port": port,
+                "pin": pin,
+                "expected_fingerprint": expected_fingerprint,
+                "handshake_token": handshake_token,
+                "network_id": network_id,
+                "client_network_id": client_network_id,
+                "network_decision": network_decision,
+                "merge_tx_id": merge_tx_id,
+                "client_merge_approved": client_merge_approved,
+                "surviving_network_id": surviving_network_id,
+            }
+            if use_rendezvous:
+                ipc_payload["use_rendezvous"] = True
+            if snow_id:
+                ipc_payload["snow_id"] = snow_id
+            if pairing_mode:
+                ipc_payload["pairing_mode"] = pairing_mode
             res = await self.call(
                 "mesh_connect_peer",
-                payload={
-                    "host": host,
-                    "port": port,
-                    "pin": pin,
-                    "expected_fingerprint": expected_fingerprint,
-                    "handshake_token": handshake_token,
-                    "network_id": network_id,
-                    "client_network_id": client_network_id,
-                    "network_decision": network_decision,
-                    "merge_tx_id": merge_tx_id,
-                    "client_merge_approved": client_merge_approved,
-                    "surviving_network_id": surviving_network_id,
-                },
-                timeout=15.0,
+                payload=ipc_payload,
+                timeout=20.0 if use_rendezvous else 15.0,
             )
             if res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
                 return res

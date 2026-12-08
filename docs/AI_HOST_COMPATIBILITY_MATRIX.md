@@ -1,6 +1,6 @@
 # SNOW AI Host Compatibility Matrix
 
-Applies to `v7.1.0` on branch `master_snow`. Covers local `stdio` (`70` Windows tools + `snow://mesh/topology`) and remote Streamable HTTP (`RemoteMcpGateway` on `:8771` and native Android `AndroidMcpResponder` via Relay `/u/<PHONE_SNOW_ID>/mcp` with `65` tools).
+Applies to `v7.1.4` on branch `master_snow`. Covers local `stdio` (`70` Windows tools + `snow://mesh/topology`) and remote Streamable HTTP (`RemoteMcpGateway` on `:8771` and native Android `AndroidMcpResponder` via Relay `/u/<PHONE_SNOW_ID>/mcp` with `65` tools).
 
 ---
 
@@ -19,7 +19,7 @@ Applies to `v7.1.0` on branch `master_snow`. Covers local `stdio` (`70` Windows 
 | :--- | :--- | :--- | :--- | :--- |
 | Claude Desktop (Win/macOS) | `stdio` | Subprocess IPC | Tested locally | Configured with `snow setup --host claude`. |
 | Claude Web / Connectors | Streamable HTTP | OAuth 2.1 (PKCE `S256`, DCR/CIMD) | Documented provider surface | Requires eligible paid plan; connects to `/mcp` or `/u/<SNOW_ID>/mcp`. |
-| Claude Mobile (iOS/Android) | N/A | N/A | Unsupported / unavailable | Mobile apps do not directly initiate custom third-party MCP endpoints. |
+| Claude Mobile (iOS/Android) | Streamable HTTP | OAuth 2.1 (PKCE `S256`, DCR/CIMD) | Tested remotely | Connects via Render Hub `/u/<SNOW_ID>/mcp` or `SNW-NET-*` to Windows or native Android MCP responders. |
 | ChatGPT Web / Developer Mode | Streamable HTTP | OAuth 2.1 (PKCE `S256` + CIMD) | Tested remotely | Requires Plus/Team/Pro/Edu custom connector access over public HTTPS. |
 | Google Antigravity IDE | `stdio` / Custom MCP | Subprocess IPC | Tested locally | Configured with `snow setup --host antigravity`. |
 | Gemini CLI | `stdio` | Subprocess IPC | Tested locally | Configured with `snow setup --host gemini`. |

@@ -114,7 +114,7 @@ class CoreConfig:
     """
 
     app_name: str = "SNOW Desktop Core"
-    version: str = "7.1.3"
+    version: str = "7.1.4"
     bind_host: str = "0.0.0.0"
     port: int = 8765
     log_level: str = "INFO"
@@ -582,7 +582,7 @@ class CoreConfig:
 
         return cls(
             app_name=app_name,
-            version="7.1.3",
+            version="7.1.4",
             bind_host=bind_host,
             port=port,
             log_level=log_level,

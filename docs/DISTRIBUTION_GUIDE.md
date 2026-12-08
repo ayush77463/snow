@@ -1,6 +1,6 @@
 # SNOW Distribution, Packaging & Onboarding Guide
 
-Applies to `v7.1.0` on branch `master_snow` (Android `versionCode = 6`).
+Applies to `v7.1.4` on branch `master_snow` (Android `versionCode = 10`).
 
 ---
 
@@ -9,9 +9,9 @@ Applies to `v7.1.0` on branch `master_snow` (Android `versionCode = 6`).
 `packaging/windows/build_release.py` coordinates standalone packaging:
 
 1. PyInstaller (`packaging/windows/snow.spec`) builds `dist/snow/` (`snow.exe`, `snow-tray.exe`, Web UI static assets, and runtime dependencies).
-2. Inno Setup 6 (`packaging/windows/snow_setup.iss`) compiles `packaging/output/SNOW-Setup-7.1.0.exe` for per-user installation under `%LOCALAPPDATA%\Programs\SNOW` (stops running `snow-tray.exe` / daemon processes in `PrepareToInstall`).
-3. Release APK sync copies `android/app/build/outputs/apk/release/app-release.apk` to `packaging/output/SNOW-Mobile-7.1.0.apk`.
-4. Web UI packager archives static assets (`index.html`, `app.js`, `app.css`, `tokens.css`, `theme-init.js`) into `packaging/output/snow-web-ui-7.1.0.zip` for hot-swap updates in `~/.snow/web_override`.
+2. Inno Setup 6 (`packaging/windows/snow_setup.iss`) compiles `packaging/output/SNOW-Setup-7.1.4.exe` for per-user installation under `%LOCALAPPDATA%\Programs\SNOW` (stops running `snow-tray.exe` / daemon processes in `PrepareToInstall`).
+3. Release APK sync copies `android/app/build/outputs/apk/release/app-release.apk` to `packaging/output/SNOW-Mobile-7.1.4.apk`.
+4. Web UI packager archives static assets (`index.html`, `app.js`, `app.css`, `tokens.css`, `theme-init.js`) into `packaging/output/snow-web-ui-7.1.4.zip` for hot-swap updates in `~/.snow/web_override`.
 5. `update_manifest.json` records `version`, download URLs, `size_bytes`, and `sha256` checksums for `desktop`, `web_ui`, and `android`.
 
 ```powershell
@@ -27,7 +27,7 @@ Pop-Location
 .\.venv\Scripts\python.exe packaging\windows\build_release.py
 ```
 
-`SNOW-Mobile-7.1.0.apk` is signed with APK Signature Scheme v2 using `android/keystore.properties` or `SNOW_KEYSTORE_*` environment variables. `SNOW-Setup-7.1.0.exe` is currently unsigned for Authenticode (`NotSigned`), so `src/snow/updater.py` validates it via PE header checks and SHA-256 matching against `update_manifest.json`.
+`SNOW-Mobile-7.1.4.apk` is signed with APK Signature Scheme v2 using `android/keystore.properties` or `SNOW_KEYSTORE_*` environment variables. `SNOW-Setup-7.1.4.exe` is currently unsigned for Authenticode (`NotSigned`), so `src/snow/updater.py` validates it via PE header checks and SHA-256 matching against `update_manifest.json`.
 
 ---
 

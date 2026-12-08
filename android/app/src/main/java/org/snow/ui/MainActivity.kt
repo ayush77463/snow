@@ -331,6 +331,7 @@ class MainActivity : AppCompatActivity() {
         org.snow.capabilities.ClipboardHandler.onActivityResumed("MainActivity")
         org.snow.capabilities.ClipboardHandler.isUserIntentGranted = true
         service?.updateManifest()
+        service?.androidRemoteMcpController?.relayForwarder?.ensureConnectedOnNetworkAvailable()
         lifecycleScope.launch {
             delay(150)
             repository.checkAndSyncForegroundClipboard()

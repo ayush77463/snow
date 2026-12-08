@@ -17,6 +17,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.snow.capabilities.AndroidCapabilityDispatcher
+import org.snow.capabilities.ClipboardHandler
 import org.snow.protocol.ErrorCode
 import org.snow.protocol.SnowError
 import org.snow.security.AndroidSelfSignedCertGenerator
@@ -375,6 +376,9 @@ class AndroidPeerHostManager(
             field = value
             server?.clipboardBufferListProvider = value
         }
+
+    @Volatile
+    var clipboardImageFileLookupProvider: ((itemId: String, sha256: String?) -> File?)? = null
 
     @Volatile
     var onInboundClipboardUpdate: ((callerDeviceId: String, action: String, data: Map<String, Any?>) -> Unit)? = null
@@ -1301,6 +1305,9 @@ class AndroidPeerHostManager(
             server = newServer
             newServer.clipboardBufferListProvider = clipboardBufferListProvider
             newServer.onInboundClipboardUpdate = onInboundClipboardUpdate
+            newServer.clipboardStageHandler = { peerId, reqData ->
+                stageClipboardBufferItemForPeer(peerId, reqData, dispatcher)
+            }
             newServer.onPeerAuthenticated = { event ->
                 val count = (server ?: newServer).listAuthenticatedPeerDeviceIds().size
                 _hostState.value = _hostState.value.copy(peerCount = count)
@@ -1478,6 +1485,9 @@ class AndroidPeerHostManager(
                     null to SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found.")
                 }
             }
+            "clipboard_buffer_apply" -> {
+                stageClipboardBufferItemForPeer(cleanSource, data, dispatcher)
+            }
             "network_roster_sync", "network_head_transfer", "network_link_revoke" -> {
                 networkControlHandler?.invoke(action.trim().lowercase(Locale.ROOT), cleanSource, data)
                     ?: (mapOf("status" to "success", "action" to action.trim().lowercase(Locale.ROOT)) to null)
@@ -1570,6 +1580,147 @@ class AndroidPeerHostManager(
                 resolved.file.delete()
             }
         }
+    }
+
+    private fun findLocalClipboardImageFile(itemId: String, expectedSha256: String?): File? {
+        clipboardImageFileLookupProvider?.invoke(itemId, expectedSha256)?.takeIf {
+            it.exists() && it.isFile && it.length() > 0
+        }?.let { return it }
+
+        val ctx = appContext ?: return null
+        val cacheDir = ClipboardHandler.getClipboardCacheDir(ctx)
+        if (!cacheDir.exists() || !cacheDir.isDirectory) return null
+
+        val safeId = itemId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        if (safeId.isNotBlank()) {
+            for (ext in listOf("png", "jpg", "jpeg", "webp")) {
+                val exact = File(cacheDir, "clip_item_${safeId}.$ext")
+                if (exact.exists() && exact.isFile && exact.length() > 0) return exact
+            }
+        }
+        val shortPrefix = itemId.take(8)
+        cacheDir.listFiles { f ->
+            f.isFile && f.length() > 0 && (
+                (safeId.isNotBlank() && f.name.contains(safeId)) ||
+                    (shortPrefix.isNotBlank() && f.name.contains(shortPrefix))
+                )
+        }?.firstOrNull()?.let { return it }
+
+        val cleanSha = expectedSha256?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        if (cleanSha != null) {
+            cacheDir.listFiles { f -> f.isFile && f.length() > 0 }?.firstOrNull { candidate ->
+                try {
+                    FileTransferClient.computeSha256(candidate).equals(cleanSha, ignoreCase = true)
+                } catch (_: Exception) {
+                    false
+                }
+            }?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Handle `clipboard_buffer_apply` from peers (including `stage_only = true` for cached image
+     * thumbnails/attachments over LAN HTTPS `:8769` or E2E Relay metadata).
+     */
+    fun stageClipboardBufferItemForPeer(
+        peerDeviceId: String,
+        data: Map<String, Any?>,
+        dispatcher: AndroidCapabilityDispatcher? = null
+    ): Pair<Map<String, Any?>?, SnowError?> {
+        val cleanSource = peerDeviceId.trim().ifBlank { configuredLocalDeviceId }
+        val reqId = (data["item_id"] as? String)?.trim().orEmpty()
+        val items = clipboardBufferListProvider?.invoke(50) ?: emptyList()
+        val found = if (reqId.isNotBlank()) {
+            items.firstOrNull { (it["item_id"] as? String)?.trim() == reqId }
+        } else {
+            null
+        }
+        if (found == null && reqId.isBlank()) {
+            return null to SnowError(ErrorCode.INVALID_PAYLOAD, "Missing item_id for clipboard_buffer_apply.")
+        }
+
+        val itemType = (found?.get("type") as? String)?.trim()?.lowercase(Locale.ROOT)
+            ?: (data["type"] as? String)?.trim()?.lowercase(Locale.ROOT)
+            ?: "text"
+        val stageOnly = (data["stage_only"] as? Boolean) == true
+        val isRelayMode = (data["relay_mode"] as? Boolean) == true
+
+        if (itemType != "image") {
+            val textContent = (found?.get("text_content") as? String)
+                ?: (found?.get("preview_text") as? String)
+                ?: (data["text_content"] as? String)
+            if (textContent == null) {
+                return null to SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard item '$reqId' not found.")
+            }
+            return mapOf(
+                "status" to "success",
+                "action" to "clipboard_buffer_apply",
+                "item_id" to reqId,
+                "type" to itemType,
+                "text_content" to textContent
+            ) to null
+        }
+
+        val expectedSha = (found?.get("sha256") as? String)?.trim()
+            ?: (data["sha256"] as? String)?.trim()
+        val imgFile = findLocalClipboardImageFile(reqId, expectedSha)
+            ?: return null to SnowError(ErrorCode.FILE_NOT_FOUND, "Clipboard image '$reqId' is not cached on peer.")
+
+        val sha256 = try {
+            FileTransferClient.computeSha256(imgFile)
+        } catch (e: Exception) {
+            return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed hashing clipboard image: ${e.message}")
+        }
+        val mimeType = when (imgFile.extension.lowercase(Locale.ROOT)) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            else -> "image/png"
+        }
+
+        val ms = mediaServer
+        if (stageOnly && ms != null && !isRelayMode) {
+            val record = try {
+                ms.registerDownloadTransfer(
+                    deviceId = cleanSource,
+                    file = imgFile,
+                    sha256 = sha256,
+                    fileSize = imgFile.length()
+                )
+            } catch (e: Exception) {
+                return null to SnowError(ErrorCode.INTERNAL_ERROR, "Failed staging clipboard image: ${e.message}")
+            }
+            return mapOf(
+                "status" to "success",
+                "action" to "clipboard_buffer_apply",
+                "item_id" to reqId,
+                "type" to "image",
+                "staged" to true,
+                "stage_only" to true,
+                "transfer_id" to record.transferId,
+                "file_name" to imgFile.name,
+                "file_size" to record.fileSize,
+                "size_bytes" to record.fileSize,
+                "sha256" to record.sha256,
+                "transfer_port" to ms.boundPort,
+                "mime_type" to mimeType
+            ) to null
+        }
+
+        return mapOf(
+            "status" to "success",
+            "action" to "clipboard_buffer_apply",
+            "item_id" to reqId,
+            "type" to "image",
+            "staged" to false,
+            "stage_only" to stageOnly,
+            "relay_staged" to false,
+            "file_name" to imgFile.name,
+            "file_size" to imgFile.length(),
+            "size_bytes" to imgFile.length(),
+            "sha256" to sha256,
+            "mime_type" to mimeType
+        ) to null
     }
 
     private fun stageDownloadForPeer(

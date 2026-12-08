@@ -723,7 +723,7 @@ class AndroidMcpResponder(
                 "serverInfo",
                 JSONObject()
                     .put("name", "SNOW Android Native MCP")
-                    .put("version", "7.1.3")
+                    .put("version", "7.1.4")
                     .put("device_snow_id", localSnowIdProvider())
             )
         return Triple(jsonRpcResultResponse(rpcId, result), newSessionId, negotiated)

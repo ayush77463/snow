@@ -33,6 +33,7 @@ from snow.network.registry import NodeRegistry
 from snow.network.ws_server import ACTION_TO_CAPABILITY, SnowWebSocketServer
 from snow.protocol.models import MessageType, SnowMessage
 from snow.security.db import DatabaseManager
+from snow.security.identity import DeviceIdentity
 from snow.network.transport import (
     DEFAULT_PROBE_COOLDOWN_SEC,
     DEFAULT_PROBE_TIMEOUT_SEC,
@@ -334,6 +335,8 @@ CAPABILITY_CATEGORY_MAP: dict[str, str] = {
     "windows_file_search": "files",
     "desktop_file_search": "files",
     "desktop_file_stage_download": "files",
+    "file_transfer_offer": "files",
+    "relay_file_pull": "files",
     "desktop.file.list": "files",
     "desktop.file.read": "files",
     "desktop.file.write": "files",
@@ -355,6 +358,9 @@ CAPABILITY_CATEGORY_MAP: dict[str, str] = {
     "android.files.transfer": "files",
     # Apps
     "desktop_app_launch": "apps",
+    "windows_launch_app": "apps",
+    "snow_windows_launch_app": "apps",
+    "apps_windows": "apps",
     "desktop.apps.launch": "apps",
     "android_list_apps": "apps",
     "snow_android_list_apps": "apps",
@@ -679,6 +685,7 @@ class SessionRouter:
         relay_client: Optional[Any] = None,
         relay_enabled: bool = False,
         usb_status_provider: Optional[Any] = None,
+        peer_request_handler: Optional[Any] = None,
     ) -> None:
         self.node_registry = node_registry
         self.ws_server = ws_server
@@ -690,6 +697,7 @@ class SessionRouter:
         self.relay_client = relay_client
         self.relay_enabled = relay_enabled
         self.usb_status_provider = usb_status_provider
+        self.peer_request_handler = peer_request_handler
 
         # Active outbound peer client sessions: device_id -> SnowPeerClient
         self._outbound_clients: dict[str, SnowPeerClient] = {}
@@ -1131,11 +1139,10 @@ class SessionRouter:
 
         dial_timeout = min(timeout if timeout is not None else self.direct_dial_timeout, DEFAULT_PROBE_TIMEOUT_SEC)
         cand.state = RouteStatus.PROBING
-        client = SnowPeerClient(
+        client = self._create_peer_client(
             host=probe_host,
             port=probe_port,
             expected_fingerprint=effective_fp,
-            use_tls=True,
         )
         try:
             async with self._probe_semaphore:
@@ -1574,6 +1581,27 @@ class SessionRouter:
             "routes": routes,
         }
 
+    def _create_peer_client(
+        self,
+        *,
+        host: str,
+        port: int,
+        expected_fingerprint: Optional[str] = None,
+    ) -> SnowPeerClient:
+        """Construct a SnowPeerClient bound to local_identity and optional inbound request handler."""
+        kwargs: dict[str, Any] = {
+            "host": host,
+            "port": int(port),
+            "expected_fingerprint": expected_fingerprint or None,
+            "use_tls": True,
+        }
+        local_ident = getattr(getattr(self, "node_registry", None), "local_identity", None)
+        if isinstance(local_ident, DeviceIdentity):
+            kwargs["identity"] = local_ident
+        if self.peer_request_handler is not None:
+            kwargs["request_handler"] = self.peer_request_handler
+        return SnowPeerClient(**kwargs)
+
     def register_peer_token(self, device_id: str, token: str) -> None:
         """Register an authentication token for outbound direct dials to a peer."""
         self._peer_tokens[device_id] = token
@@ -1696,11 +1724,10 @@ class SessionRouter:
         gen_before = self._route_generation.get(clean_id, 0)
         self._switching_devices.add(clean_id)
         try:
-            client = SnowPeerClient(
+            client = self._create_peer_client(
                 host=clean_host,
                 port=int(port),
                 expected_fingerprint=effective_fp,
-                use_tls=True,
             )
             try:
                 async with self._probe_semaphore:
@@ -2498,11 +2525,10 @@ class SessionRouter:
         expected_fp = getattr(paired_rec, "cert_fingerprint", None) or ""
 
         # Create peer client with bounded dial timeout
-        client = SnowPeerClient(
+        client = self._create_peer_client(
             host=host,
             port=port,
             expected_fingerprint=expected_fp if expected_fp else None,
-            use_tls=True,
         )
 
         try:

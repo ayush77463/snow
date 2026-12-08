@@ -1723,7 +1723,7 @@ class SnowWebServer:
                             "status": "NO_DIRECT_LAN_ENDPOINT",
                             "error": f"Resolved '{snow_id_query}' without a direct LAN host endpoint; use relay or QR onboarding.",
                         }, status=400)
-            elif resolved_entry.get("status") == "FORBIDDEN" and (pin or handshake_token):
+            elif resolved_entry.get("status") in ("FORBIDDEN", "INVALID_ENDPOINT") and (pin or handshake_token):
                 use_rendezvous = True
             else:
                 err_status = str(resolved_entry.get("status") or "SNOW_ID_NOT_FOUND")
@@ -1798,7 +1798,15 @@ class SnowWebServer:
             and snow_id_query
             and (pin or handshake_token)
             and str(res.get("status") or "").upper()
-            in ("PAIRING_UNREACHABLE", "TRANSPORT_ERROR", "TIMEOUT", "CONNECTION_REFUSED", "CONNECT_ERROR")
+            in (
+                "PAIRING_UNREACHABLE",
+                "TRANSPORT_ERROR",
+                "TIMEOUT",
+                "CONNECTION_REFUSED",
+                "CONNECT_ERROR",
+                "CONNECTION_FAILED",
+                "HANDSHAKE_ERROR",
+            )
         ):
             res = await self._invoke_mesh_connect_peer(
                 host="",
@@ -2656,6 +2664,17 @@ class SnowWebServer:
                         return web.json_response({"success": False, "error": ipc_res.get("error", "Transfer Head failed.")}, status=err_st)
                     data_obj = ipc_res.get("data") or {}
                     return web.json_response({"success": True, "network": data_obj.get("network")})
+            core_srv = getattr(self, "core_server", None) or getattr(getattr(self.bridge, "daemon_manager", None), "_core_server", None)
+            if core_srv is not None and callable(getattr(core_srv, "transfer_network_head", None)):
+                res = await core_srv.transfer_network_head(
+                    network_id=net_id,
+                    new_head_device_id=new_head,
+                    new_head_snow_id=str(body.get("new_head_snow_id") or ""),
+                    new_head_device_name=str(body.get("new_head_device_name") or ""),
+                )
+                if not res.get("success"):
+                    return web.json_response({"success": False, "error": res.get("error", "Transfer Head failed.")}, status=400)
+                return web.json_response({"success": True, "network": res.get("network")})
             from snow.security.identity import load_or_create_device_identity
             db_mgr = getattr(self, "db_manager", None) or self.bridge.capability_engine.db_manager
             local_id = load_or_create_device_identity().device_id
@@ -2973,22 +2992,45 @@ class SnowWebServer:
 
     async def _is_remote_windows_device(self, device_id: str, device_type_hint: str = "") -> bool:
         """Determine whether device_id refers to a non-local remote Windows/Desktop peer."""
-        if not device_id:
+        clean_id = str(device_id or "").strip()
+        if not clean_id or clean_id.lower() in ("local", "desktop-core", "default"):
             return False
+        try:
+            from snow.security.identity import load_or_create_device_identity
+            local_id = str(load_or_create_device_identity().device_id or "").strip()
+            if local_id and clean_id == local_id:
+                return False
+        except Exception:
+            pass
         hint = (device_type_hint or "").strip().lower()
         if hint in ("windows", "desktop", "pc", "windows_pc"):
             return True
         if hint in ("android", "phone", "mobile"):
             return False
-        if hasattr(self, "db_manager") and self.db_manager:
+        cap_engine = getattr(getattr(self, "bridge", None), "capability_engine", None)
+        db_mgr = getattr(self, "db_manager", None) or (getattr(cap_engine, "db_manager", None) if cap_engine else None)
+        if db_mgr is not None and hasattr(db_mgr, "get_paired_device"):
             try:
-                rec = self.db_manager.get_paired_device(device_id)
+                rec = db_mgr.get_paired_device(clean_id)
                 if rec:
                     platform = str(getattr(rec, "platform", "") or "").lower()
                     role = str(getattr(rec, "role", "") or "").lower()
                     if "windows" in platform or "desktop" in platform or role == "desktop":
                         return True
                     if "android" in platform or role == "android":
+                        return False
+            except Exception:
+                pass
+        core_srv = getattr(self, "core_server", None) or getattr(getattr(self.bridge, "daemon_manager", None), "_core_server", None)
+        node_reg = getattr(core_srv, "node_registry", None) if core_srv is not None else None
+        if node_reg is not None and hasattr(node_reg, "get_node"):
+            try:
+                node = node_reg.get_node(clean_id)
+                if node is not None:
+                    plat = str(getattr(node, "platform", "") or "").lower()
+                    if "windows" in plat or "desktop" in plat:
+                        return True
+                    if "android" in plat:
                         return False
             except Exception:
                 pass
@@ -3061,16 +3103,109 @@ class SnowWebServer:
             "error": res.get("error"),
         })
 
+    async def _dispatch_peer_file_send(
+        self,
+        *,
+        device_id: str,
+        file_path: str,
+        file_name: str,
+        precomputed_sha256: str,
+        precomputed_size: int,
+    ) -> dict[str, Any]:
+        """Dispatch file upload to a remote Windows PC over Core IPC or in-process Core."""
+        core_srv = getattr(self, "core_server", None) or getattr(getattr(self.bridge, "daemon_manager", None), "_core_server", None)
+        bridge_dict = getattr(self.bridge, "__dict__", {})
+        if "peer_file_send" in bridge_dict and callable(getattr(self.bridge, "peer_file_send", None)):
+            return await self.bridge.peer_file_send(
+                file_path=file_path,
+                device_id=device_id,
+                precomputed_sha256=precomputed_sha256,
+                precomputed_size=precomputed_size,
+                file_name=file_name,
+                staged_handoff=False,
+            )
+        if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1) and hasattr(self.bridge, "peer_file_send"):
+            res = await self.bridge.peer_file_send(
+                file_path=file_path,
+                device_id=device_id,
+                precomputed_sha256=precomputed_sha256,
+                precomputed_size=precomputed_size,
+                file_name=file_name,
+                staged_handoff=False,
+            )
+            if res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                return res
+        if core_srv is not None and hasattr(core_srv, "peer_file_send"):
+            return await core_srv.peer_file_send(
+                device_id=device_id,
+                file_path=file_path,
+                file_name=file_name,
+                precomputed_sha256=precomputed_sha256,
+                precomputed_size=precomputed_size,
+                staged_handoff=False,
+            )
+        return await self.bridge.peer_file_send(
+            file_path=file_path,
+            device_id=device_id,
+            precomputed_sha256=precomputed_sha256,
+            precomputed_size=precomputed_size,
+            file_name=file_name,
+            staged_handoff=False,
+        )
+
+    async def _dispatch_peer_file_receive(
+        self,
+        *,
+        device_id: str,
+        file_name: str,
+        subpath: str,
+        file_path: str,
+    ) -> dict[str, Any]:
+        """Dispatch file download from a remote Windows PC over Core IPC or in-process Core."""
+        core_srv = getattr(self, "core_server", None) or getattr(getattr(self.bridge, "daemon_manager", None), "_core_server", None)
+        bridge_dict = getattr(self.bridge, "__dict__", {})
+        if "peer_file_receive" in bridge_dict and callable(getattr(self.bridge, "peer_file_receive", None)):
+            return await self.bridge.peer_file_receive(
+                file_name=file_name,
+                device_id=device_id,
+                subpath=subpath,
+                file_path=file_path,
+            )
+        if await self.bridge.daemon_manager.is_ipc_ready(timeout=0.1) and hasattr(self.bridge, "peer_file_receive"):
+            res = await self.bridge.peer_file_receive(
+                file_name=file_name,
+                device_id=device_id,
+                subpath=subpath,
+                file_path=file_path,
+            )
+            if res.get("status") not in ("CORE_OFFLINE", "UNKNOWN_OPERATION"):
+                return res
+        if core_srv is not None and hasattr(core_srv, "peer_file_receive"):
+            return await core_srv.peer_file_receive(
+                device_id=device_id,
+                file_name=file_name,
+                subpath=subpath,
+                file_path=file_path,
+            )
+        return await self.bridge.peer_file_receive(
+            file_name=file_name,
+            device_id=device_id,
+            subpath=subpath,
+            file_path=file_path,
+        )
+
     async def handle_api_file_download(self, request: web.Request) -> web.Response:
-        """Download a file from the phone's SAF tree to the PC transfer directory."""
+        """Download a file from the connected Android phone or remote Windows PC to PC transfers."""
         try:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
 
         device_id = body.get("device_id", "")
+        device_type_hint = str(body.get("device_type") or "").strip()
         file_name = body.get("file_name", "")
         subpath = body.get("subpath", "")
+        file_path = str(body.get("file_path") or "").strip()
         transfer_client_key = str(body.get("client_transfer_id") or secrets.token_hex(8))
 
         if not file_name or not isinstance(file_name, str):
@@ -3078,13 +3213,20 @@ class SnowWebServer:
 
         transfers_dir, _ = self._get_configured_transfer_dirs()
 
-        task = asyncio.create_task(
-            self.bridge.android_file_receive(
+        if await self._is_remote_windows_device(device_id, device_type_hint):
+            coro = self._dispatch_peer_file_receive(
+                device_id=device_id,
+                file_name=file_name,
+                subpath=subpath,
+                file_path=file_path,
+            )
+        else:
+            coro = self.bridge.android_file_receive(
                 file_name=file_name,
                 subpath=subpath,
                 device_id=device_id,
             )
-        )
+        task = asyncio.create_task(coro)
         async with self._active_file_downloads_lock:
             self._active_file_downloads[transfer_client_key] = task
 
@@ -4455,18 +4597,38 @@ class SnowWebServer:
             )
 
     async def handle_api_apps_windows(self, request: web.Request) -> web.Response:
-        """Return list of authorized allowlisted Windows productivity applications."""
+        """Return list of authorized allowlisted Windows productivity applications (local or remote PC)."""
         from snow.capabilities.windows.apps import ALLOWLIST_CANDIDATES
         apps = sorted([a for a in ALLOWLIST_CANDIDATES.keys() if a in self.PERMITTED_REMOTE_APPS])
+        device_id = str(request.query.get("device_id") or "").strip()
+        device_type = str(request.query.get("device_type") or "").strip()
+        if await self._is_remote_windows_device(device_id, device_type):
+            res = await self.bridge.send_device_request(
+                device_id=device_id,
+                action="apps_windows",
+                data={},
+                timeout=10.0,
+            )
+            if res.get("success"):
+                data_obj = res.get("data") if isinstance(res.get("data"), dict) else {}
+                inner = data_obj.get("data") if isinstance(data_obj.get("data"), dict) else data_obj
+                remote_apps = inner.get("apps") or res.get("apps") or apps
+                return web.json_response({"success": True, "apps": remote_apps, "device_id": device_id})
+            err_msg = str(res.get("error") or "")
+            if "UNSUPPORTED_ACTION" in str(res.get("status") or "").upper() or "not supported" in err_msg.lower():
+                return web.json_response({"success": True, "apps": apps, "device_id": device_id})
+            return web.json_response(res)
         return web.json_response({"success": True, "apps": apps})
 
     async def handle_api_apps_windows_launch(self, request: web.Request) -> web.Response:
-        """Launch an allowlisted Windows application."""
+        """Launch an allowlisted Windows application on local PC or selected remote Windows PC."""
         try:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "Invalid JSON body."}, status=400)
         app_name = body.get("app_name", "").strip().lower()
+        dev_id = str(body.get("device_id") or "").strip()
+        dev_type = str(body.get("device_type") or "").strip()
         if not app_name:
             return web.json_response({"success": False, "error": "Missing app_name."}, status=400)
         if app_name not in self.PERMITTED_REMOTE_APPS:
@@ -4475,6 +4637,14 @@ class SnowWebServer:
                 "status": "FORBIDDEN",
                 "error": f"Launching '{app_name}' via Remote Apps is prohibited. Only productivity applications are permitted."
             }, status=403)
+        if await self._is_remote_windows_device(dev_id, dev_type):
+            res = await self.bridge.send_device_request(
+                device_id=dev_id,
+                action="desktop_app_launch",
+                data={"app_name": app_name},
+                timeout=15.0,
+            )
+            return web.json_response(res)
         res = await self.bridge.windows_launch_app(app_name=app_name)
         return web.json_response(res)
 
@@ -4496,6 +4666,33 @@ class SnowWebServer:
         if not pkg:
             return web.json_response({"success": False, "error": "Missing package_name."}, status=400)
         res = await self.bridge.android_launch_app(package_name=pkg, device_id=dev_id)
+        if isinstance(res, dict):
+            res = dict(res)
+            outer_data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            inner_data = outer_data.get("data") if isinstance(outer_data.get("data"), dict) else outer_data
+            delivery_mode = (
+                res.get("delivery_mode")
+                or inner_data.get("delivery_mode")
+                or outer_data.get("delivery_mode")
+            )
+            requires_tap = bool(
+                res.get("requires_user_tap")
+                or res.get("requires_tap")
+                or inner_data.get("requires_user_tap")
+                or inner_data.get("requires_tap")
+                or outer_data.get("requires_user_tap")
+                or outer_data.get("requires_tap")
+                or str(delivery_mode or "").strip().upper() == "NOTIFICATION_TAP_REQUIRED"
+            )
+            if delivery_mode:
+                res["delivery_mode"] = delivery_mode
+            if requires_tap:
+                res["requires_user_tap"] = True
+                if not res.get("delivery_mode"):
+                    res["delivery_mode"] = "NOTIFICATION_TAP_REQUIRED"
+            msg = res.get("message") or inner_data.get("message") or outer_data.get("message")
+            if msg and not res.get("message"):
+                res["message"] = msg
         return web.json_response(res)
 
     # =========================================================================
@@ -5737,7 +5934,7 @@ class SnowWebServer:
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.3"},
+                    "clientInfo": {"name": "snow-test-runner", "version": "7.1.4"},
                 },
             }
             if proc.stdin is None or proc.stdout is None:
@@ -6589,6 +6786,7 @@ class SnowWebServer:
         part_file: Optional[Path] = None
         staged_file: Optional[Path] = None
         device_id = ""
+        device_type_hint = ""
         filename = "uploaded_file"
         expected_sha256 = ""
         async_requested = request.query.get("async", "").strip().lower() in ("1", "true", "yes")
@@ -6603,6 +6801,8 @@ class SnowWebServer:
                     break
                 if part.name == "device_id":
                     device_id = (await part.text()).strip()
+                elif part.name == "device_type":
+                    device_type_hint = (await part.text()).strip()
                 elif part.name == "async_transfer":
                     raw_async = (await part.text()).strip().lower()
                     async_requested = raw_async in ("1", "true", "yes")
@@ -6654,7 +6854,15 @@ class SnowWebServer:
 
             use_async = async_requested or (total_bytes > 16 * 1024 * 1024)
             handoff_accepted = False
-            if use_async and hasattr(self.bridge, "android_file_send_async") and not type(self.bridge).__name__.endswith("Mock"):
+            if await self._is_remote_windows_device(device_id, device_type_hint):
+                res = await self._dispatch_peer_file_send(
+                    device_id=device_id,
+                    file_path=str(staged_file),
+                    file_name=filename,
+                    precomputed_sha256=computed_sha256,
+                    precomputed_size=total_bytes,
+                )
+            elif use_async and hasattr(self.bridge, "android_file_send_async") and not type(self.bridge).__name__.endswith("Mock"):
                 res = await self.bridge.android_file_send_async(
                     file_path=str(staged_file),
                     device_id=device_id,

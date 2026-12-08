@@ -599,13 +599,13 @@
                                 </div>
                             </div>
 
-                            <!-- Pending Dual-Network Merge Proposals -->
-                            <div id="network-merge-card" class="card flex flex-col gap-3 d-none">
+                            <!-- Unified Single-Head Active Network Card -->
+                            <div id="active-network-card" class="card flex flex-col gap-3 d-none">
                                 <div class="card-header-row" style="margin-bottom: 4px;">
-                                    <h3 class="card-title">Network Merge Decisions</h3>
-                                    <span class="chip chip-sm chip-amber">Owner Consent</span>
+                                    <h3 class="card-title">Active Network</h3>
+                                    <span id="active-network-id-chip" class="chip chip-sm chip-cyan mono">Standalone</span>
                                 </div>
-                                <div id="network-merge-proposals-container" class="flex flex-col gap-2"></div>
+                                <div id="active-network-card-body" class="flex flex-col gap-2"></div>
                             </div>
                         </div>
                     </div>
@@ -873,7 +873,7 @@
                                     <summary id="advanced-settings-accordion-summary">
                                         <div class="flex items-center gap-2">
                                             <span class="font-semibold text-primary">Advanced Settings</span>
-                                            <span id="diag-version" class="chip chip-sm chip-cyan mono">SNOW v7.1.3</span>
+                                            <span id="diag-version" class="chip chip-sm chip-cyan mono">SNOW v7.1.4</span>
                                         </div>
                                         <span class="text-xs text-cyan">Show / Hide</span>
                                     </summary>

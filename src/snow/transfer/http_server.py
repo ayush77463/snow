@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import ssl
 import sys
 import time
@@ -69,6 +70,7 @@ class SnowHttpTransferServer:
         self._bound_port: Optional[int] = None
         self._is_running = False
         self._apk_sha256_cache: dict[tuple[str, int, int], str] = {}
+        self._transfer_tokens: dict[str, tuple[str, str, float]] = {}
 
         # Bound client upload size (default 16 GiB or configured max_transfer_size)
         max_upload_size = getattr(config, "max_transfer_size", 16 * 1024 * 1024 * 1024)
@@ -117,6 +119,33 @@ class SnowHttpTransferServer:
             is_relay=is_relay_hdr,
         )
         return ttype.value, badge, peer_ip
+
+    def issue_transfer_token(
+        self, transfer_id: str, device_id: str, ttl_seconds: float = 3600.0
+    ) -> str:
+        """Issue a short-lived transfer-scoped bearer token for a paired peer."""
+        now = time.monotonic()
+        expired = [k for k, (_, _, exp) in self._transfer_tokens.items() if exp < now]
+        for k in expired:
+            self._transfer_tokens.pop(k, None)
+        tok = secrets.token_urlsafe(32)
+        self._transfer_tokens[str(transfer_id)] = (str(device_id), tok, now + max(10.0, float(ttl_seconds)))
+        return tok
+
+    def verify_transfer_token(self, transfer_id: str, device_id: str, token: str) -> bool:
+        """Verify a transfer-scoped token against the transfer_id, paired device_id, and TTL."""
+        entry = self._transfer_tokens.get(str(transfer_id))
+        if not entry:
+            return False
+        bound_dev, expected_tok, exp = entry
+        if time.monotonic() > exp:
+            self._transfer_tokens.pop(str(transfer_id), None)
+            return False
+        if not hmac.compare_digest(bound_dev, str(device_id)) or not hmac.compare_digest(expected_tok, str(token)):
+            return False
+        if self.db_manager is not None and hasattr(self.db_manager, "get_paired_device"):
+            return self.db_manager.get_paired_device(str(device_id)) is not None
+        return True
 
     @property
     def is_running(self) -> bool:
@@ -209,6 +238,11 @@ class SnowHttpTransferServer:
 
         # Offload SQLite token hash verification to worker thread to avoid blocking event loop
         is_valid = await asyncio.to_thread(self.db_manager.verify_device_token, device_id, token)
+        if not is_valid:
+            m_tx = re.match(r"^/api/v1/transfers/(?:upload|download)/([^/]+)(?:/status)?$", request.path or "")
+            if m_tx:
+                tx_id = m_tx.group(1)
+                is_valid = await asyncio.to_thread(self.verify_transfer_token, tx_id, device_id, token)
         if not is_valid:
             logger.warning("HTTP transfer auth failed for device [%s] from %s", device_id, request.remote)
             return web.json_response(
@@ -1420,7 +1454,7 @@ class SnowHttpTransferServer:
                 return 2
             return 1
 
-        version_name = getattr(self.config, "version", "7.1.3") or "7.1.3"
+        version_name = getattr(self.config, "version", "7.1.4") or "7.1.4"
         cfg_match = _re.search(r"(\d+)\.(\d+)\.(\d+)", version_name)
         if cfg_match:
             version_code = _infer_android_version_code(

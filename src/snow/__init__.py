@@ -1,3 +1,3 @@
 """SNOW — Headless cross-device AI capability bridge."""
 
-__version__ = "7.1.3"
+__version__ = "7.1.4"

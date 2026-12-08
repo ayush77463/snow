@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import time
 from typing import Any, List, Optional
 import uuid
@@ -147,6 +148,7 @@ class SnowCoreServer:
             capability_engine=self.capability_engine,
             db_manager=self.db_manager,
             wake_grace_period=getattr(self.config, "device_connect_grace_period", 6.0),
+            peer_request_handler=self._handle_incoming_peer_request,
         )
         self.ws_server.session_router = self.session_router
         self.capability_engine.session_router = self.session_router
@@ -1496,6 +1498,17 @@ class SnowCoreServer:
                 except Exception:
                     pass
             self.peer_clients[remote_id] = client_handle
+        if getattr(self, "session_router", None) is not None:
+            if client_handle is not None and hasattr(self.session_router, "register_outbound_client"):
+                try:
+                    self.session_router.register_outbound_client(remote_id, client_handle)
+                except Exception:
+                    pass
+            if auth_token and hasattr(self.session_router, "register_peer_token"):
+                try:
+                    self.session_router.register_peer_token(remote_id, auth_token)
+                except Exception:
+                    pass
 
         self.node_registry.on_session_authenticated(
             device_id=remote_id,
@@ -1549,7 +1562,11 @@ class SnowCoreServer:
                 auth_token_hash=token_hash,
                 trust_tier="peer",
                 platform=detected_platform,
-                reachability_profile="ACTIVE_SESSION_PEER",
+                reachability_profile=(
+                    "PERSISTENT_DAEMON"
+                    if detected_platform in ("windows", "linux", "macos")
+                    else "ACTIVE_SESSION_PEER"
+                ),
                 last_known_host=host or None,
                 last_known_port=port if host else None,
                 capabilities_json=json.dumps(manifest_dict),
@@ -1625,6 +1642,13 @@ class SnowCoreServer:
         if ws_srv is not None and hasattr(ws_srv, "_apply_non_credential_roster"):
             target_snap_net = str(clean_res_net or host_network_id or "").strip().upper()
             if target_snap_net and (isinstance(roster, list) or head_device_id):
+                cur_head_meta = self._get_local_network_head_meta()
+                is_reconnect_while_local_head = (
+                    network_action is None
+                    and bool(cur_head_meta.get("is_network_head"))
+                    and bool(head_device_id)
+                    and str(head_device_id).strip() != str(cur_head_meta.get("head_device_id") or "").strip()
+                )
                 try:
                     ws_srv._apply_non_credential_roster(
                         {
@@ -1638,9 +1662,32 @@ class SnowCoreServer:
                         },
                         adopt_as_active=(rel == "member" and network_action in ("FORMED", "JOINED", "ADOPTED")),
                         relationship_hint="external_network" if network_action == "LINKED" else ("member" if rel == "member" else None),
+                        allow_head_override=not is_reconnect_while_local_head,
                     )
+                except TypeError:
+                    try:
+                        ws_srv._apply_non_credential_roster(
+                            {
+                                "network_id": target_snap_net,
+                                "network_name": str(network_name or "My SNOW Network"),
+                                "head_device_id": str(head_device_id or ""),
+                                "head_snow_id": str(head_snow_id or ""),
+                                "head_device_name": str(head_device_name or ""),
+                                "members": list(roster or []),
+                                "linked_networks": list(linked_networks or []),
+                            },
+                            adopt_as_active=(rel == "member" and network_action in ("FORMED", "JOINED", "ADOPTED")),
+                            relationship_hint="external_network" if network_action == "LINKED" else ("member" if rel == "member" else None),
+                        )
+                    except Exception:
+                        pass
                 except Exception:
                     pass
+                if is_reconnect_while_local_head and hasattr(ws_srv, "broadcast_network_roster_sync"):
+                    try:
+                        await ws_srv.broadcast_network_roster_sync(target_snap_net)
+                    except Exception:
+                        pass
             local_sync_net = self._get_shared_active_network_id()
             if local_sync_net and hasattr(ws_srv, "broadcast_network_roster_sync") and network_action in ("FORMED", "JOINED", "ADOPTED", "LINKED"):
                 try:
@@ -2000,6 +2047,7 @@ class SnowCoreServer:
             identity=self.device_identity,
             expected_fingerprint=expected_fingerprint or None,
             use_tls=True,
+            request_handler=self._handle_incoming_peer_request,
         )
         ws_srv = getattr(self, "ws_server", None)
         head_meta = self._get_local_network_head_meta()
@@ -2078,6 +2126,15 @@ class SnowCoreServer:
     async def disconnect_peer(self, device_id: str) -> dict[str, Any]:
         """Disconnect an active peer session, updating registry without forgetting pairing."""
         client = self.peer_clients.pop(device_id, None)
+        router_out = getattr(getattr(self, "session_router", None), "_outbound_clients", None)
+        router_client = router_out.pop(device_id, None) if isinstance(router_out, dict) else None
+        if client is None:
+            client = router_client
+        elif router_client is not None and router_client is not client:
+            try:
+                await router_client.close()
+            except Exception:
+                pass
         if client:
             try:
                 await client.close()
@@ -2099,6 +2156,562 @@ class SnowCoreServer:
             "status": "UPDATED",
             "pc_transfers_dir": str(resolved),
             "default_pc_transfers_dir": str(get_default_pc_transfer_dir()),
+        }
+
+    def _resolve_peer_direct_transfer_context(self, device_id: str) -> dict[str, Any]:
+        """Resolve direct HTTPS host, port, bearer token, cert fingerprint, and relay preference for a peer PC."""
+        paired = self.db_manager.get_paired_device(device_id) if self.db_manager else None
+        node = self.node_registry.get_node(device_id) if getattr(self, "node_registry", None) else None
+        router = getattr(self, "session_router", None)
+        out_clients = getattr(router, "_outbound_clients", None) if router is not None else None
+        pc = self.peer_clients.get(device_id) or (out_clients.get(device_id) if isinstance(out_clients, dict) else None)
+
+        host = ""
+        if pc is not None and getattr(pc, "is_connected", False):
+            host = str(getattr(pc, "host", "") or "").strip()
+        if not host and node is not None:
+            host = str(getattr(node, "host", "") or "").strip()
+        if not host and paired is not None:
+            host = str(getattr(paired, "last_known_host", "") or "").strip()
+        if host.lower() in ("relay", "remote_relay"):
+            host = ""
+
+        transfer_port = int(getattr(node, "transfer_port", None) or 8766)
+        peer_token = str(getattr(pc, "auth_token", "") or "").strip()
+        if not peer_token and router is not None and hasattr(router, "get_peer_token"):
+            peer_token = str(router.get_peer_token(device_id) or "").strip()
+        cert_fp = str(getattr(paired, "cert_fingerprint", "") or "").replace(":", "").replace(" ", "").strip().lower()
+        use_tls = bool(getattr(pc, "use_tls", bool(cert_fp or getattr(self.config, "tls_enabled", True))))
+
+        prefer_relay = False
+        active_tr = ""
+        active_badge = ""
+        if router is not None and hasattr(router, "get_transport_state"):
+            try:
+                t_state = router.get_transport_state(device_id) or {}
+                mode = str(t_state.get("mode") or "").strip().lower()
+                active_tr = str(t_state.get("active_transport") or "").strip().lower()
+                active_badge = str(t_state.get("active_badge") or "").strip()
+                if mode in ("remote_only", "remote_relay", "remote") or (active_tr == "remote_relay" and not host):
+                    prefer_relay = True
+            except Exception:
+                pass
+
+        return {
+            "paired": paired,
+            "host": host,
+            "transfer_port": transfer_port,
+            "peer_token": peer_token,
+            "cert_fp": cert_fp,
+            "use_tls": use_tls,
+            "prefer_relay": prefer_relay,
+            "transport": active_tr or ("wifi_lan" if host else "remote_relay"),
+            "transport_badge": active_badge or ("Wi-Fi • Zero Data" if host else "Remote • Uses Data"),
+        }
+
+    @staticmethod
+    def _build_peer_ssl_context(use_tls: bool, expected_fp: str = "") -> Any:
+        if not use_tls:
+            return None
+        clean_fp = str(expected_fp or "").replace(":", "").replace(" ", "").strip().lower()
+        if len(clean_fp) == 64:
+            try:
+                import aiohttp
+                return aiohttp.Fingerprint(bytes.fromhex(clean_fp))
+            except ValueError:
+                pass
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    @staticmethod
+    def _verify_response_cert_fingerprint(resp: Any, expected_fp: str) -> None:
+        """Fail closed if an HTTPS transfer peer presents a mismatched TLS certificate fingerprint."""
+        if not expected_fp:
+            return
+        conn = getattr(resp, "connection", None)
+        transport = getattr(conn, "transport", None) if conn is not None else None
+        ssl_obj = transport.get_extra_info("ssl_object") if transport is not None else None
+        der = ssl_obj.getpeercert(binary_form=True) if ssl_obj is not None and hasattr(ssl_obj, "getpeercert") else None
+        if not der:
+            return
+        actual_fp = hashlib.sha256(der).hexdigest().lower()
+        if actual_fp != expected_fp:
+            raise PermissionError(
+                f"TLS certificate fingerprint mismatch during file transfer: expected {expected_fp}, got {actual_fp}."
+            )
+
+    @staticmethod
+    def _extract_route_payload(route_res: dict[str, Any]) -> dict[str, Any]:
+        outer = route_res.get("data")
+        if isinstance(outer, dict):
+            inner = outer.get("data")
+            if isinstance(inner, dict):
+                return inner
+            return outer
+        return {}
+
+    async def peer_file_send(
+        self,
+        device_id: str,
+        file_path: str,
+        file_name: str = "",
+        precomputed_sha256: str = "",
+        precomputed_size: Optional[int] = None,
+        staged_handoff: bool = False,
+    ) -> dict[str, Any]:
+        """Send a file to a paired remote Windows PC via direct HTTPS (:8766) or E2E Relay."""
+        import tempfile
+        import aiohttp
+        from snow.network.relay_client import MAX_RELAY_TRANSFER_BYTES
+        from snow.transfer.manager import TransferDirection
+        from snow.transfer.storage import CHUNK_SIZE
+
+        clean_dev = str(device_id or "").strip()
+        if not clean_dev:
+            return {"success": False, "status": "INVALID_ARGUMENT", "error": "Missing target 'device_id'."}
+        paired = self.db_manager.get_paired_device(clean_dev) if self.db_manager else None
+        if not paired:
+            return {"success": False, "status": "DEVICE_NOT_PAIRED", "error": f"Device '{clean_dev}' is not paired."}
+
+        raw_path = Path(str(file_path or "").strip())
+        if not raw_path.exists() or not raw_path.is_file():
+            return {"success": False, "status": "FILE_NOT_FOUND", "error": f"Source file not found: '{file_path}'."}
+
+        safe_path = raw_path.resolve()
+        stage_dir = (Path(tempfile.gettempdir()) / "snow_web_uploads").resolve()
+        in_web_stage = safe_path == stage_dir or stage_dir in safe_path.parents
+        if not in_web_stage and hasattr(self, "windows_files"):
+            checked, r_err = self.windows_files.resolve_safe_path(str(safe_path), must_exist=True)
+            if r_err or checked is None:
+                return {"success": False, "status": r_err or "PATH_NOT_ALLOWED", "error": f"Access denied for '{file_path}'."}
+            safe_path = checked
+
+        clean_name = Path(str(file_name or safe_path.name).strip() or safe_path.name).name
+        file_size = int(precomputed_size) if precomputed_size is not None else safe_path.stat().st_size
+        file_sha256 = str(precomputed_sha256 or "").strip().lower()
+        if len(file_sha256) != 64:
+            h = hashlib.sha256()
+            with open(safe_path, "rb") as rf:
+                while blk := rf.read(65536):
+                    h.update(blk)
+            file_sha256 = h.hexdigest().lower()
+
+        ctx_info = self._resolve_peer_direct_transfer_context(clean_dev)
+        record = self.transfer_manager.create_transfer(
+            device_id=clean_dev,
+            file_name=clean_name,
+            file_size=file_size,
+            sha256=file_sha256,
+            direction=TransferDirection.DOWNLOAD,
+            file_path=str(safe_path),
+            transport=ctx_info["transport"],
+            transport_badge=ctx_info["transport_badge"],
+            pinned_host=ctx_info["host"],
+        )
+
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or "desktop-core")
+        try:
+            # 1. Direct HTTPS (:8766) path when peer host is reachable and not pinned to remote relay
+            if not ctx_info["prefer_relay"] and ctx_info["host"] and getattr(self, "session_router", None) is not None:
+                offer_res = await self.session_router.route_request(
+                    action="file_transfer_offer",
+                    target=clean_dev,
+                    data={
+                        "file_name": clean_name,
+                        "file_size": file_size,
+                        "sha256": file_sha256,
+                        "direction": "UPLOAD",
+                    },
+                    timeout=15.0,
+                )
+                eff_tr = str(offer_res.get("transport") or ctx_info["transport"] or "wifi_lan")
+                eff_badge = str(offer_res.get("transport_badge") or offer_res.get("route_badge") or ctx_info["transport_badge"])
+                if not offer_res.get("success"):
+                    st_up = str(offer_res.get("status") or "").upper()
+                    err_up = str(offer_res.get("error") or "").upper()
+                    if st_up in ("PERMISSION_DENIED", "UNAUTHORIZED") or "PERMISSION_DENIED" in err_up:
+                        self.transfer_manager.mark_failed(record.transfer_id, offer_res.get("error") or "Permission denied.")
+                        return {
+                            "success": False,
+                            "status": "PERMISSION_DENIED",
+                            "transfer_id": record.transfer_id,
+                            "error": offer_res.get("error") or "Transfer denied by peer permission profile.",
+                        }
+                elif eff_tr != "remote_relay":
+                    offer_data = self._extract_route_payload(offer_res)
+                    if offer_data.get("already_exists") and not offer_data.get("is_conflict"):
+                        self.transfer_manager.mark_completed(record.transfer_id)
+                        return {
+                            "success": True,
+                            "status": "SUCCESS",
+                            "transfer_id": record.transfer_id,
+                            "file_name": clean_name,
+                            "sha256": file_sha256,
+                            "bytes_transferred": 0,
+                            "skipped_duplicate": True,
+                            "transport": eff_tr,
+                            "transport_badge": eff_badge,
+                            "route_badge": eff_badge,
+                            "data": offer_data,
+                        }
+                    remote_tx_id = str(offer_data.get("transfer_id") or "").strip()
+                    remote_port = int(offer_data.get("transfer_port") or ctx_info["transfer_port"] or 8766)
+                    remote_path = str(offer_data.get("transfer_url") or f"/api/v1/transfers/upload/{remote_tx_id}")
+                    resume_off = max(0, int(offer_data.get("resume_offset") or 0))
+                    bearer = str(ctx_info["peer_token"] or offer_data.get("transfer_token") or "").strip()
+                    if remote_tx_id and (bearer or not getattr(self.config, "auth_required", True)):
+                        schemes = ["https"] if ctx_info["use_tls"] else ["http"]
+                        if ctx_info["use_tls"] and not ctx_info["cert_fp"]:
+                            schemes.append("http")
+                        for scheme in schemes:
+                            url = f"{scheme}://{ctx_info['host']}:{remote_port}{remote_path}"
+                            ssl_ctx = self._build_peer_ssl_context(scheme == "https", ctx_info["cert_fp"])
+                            headers = {"X-Snow-Device-Id": local_dev_id}
+                            if bearer:
+                                headers["Authorization"] = f"Bearer {bearer}"
+                            try:
+                                timeout_cfg = aiohttp.ClientTimeout(total=120.0)
+                                async with aiohttp.ClientSession(timeout=timeout_cfg) as http:
+                                    off = resume_off
+                                    last_json: dict[str, Any] = {}
+                                    with open(safe_path, "rb") as fh:
+                                        if off > 0:
+                                            fh.seek(off)
+                                        while True:
+                                            chunk = await asyncio.to_thread(fh.read, CHUNK_SIZE)
+                                            if not chunk and off > 0:
+                                                break
+                                            if not chunk and file_size == 0:
+                                                chunk = b""
+                                            req_headers = dict(headers)
+                                            if file_size > 0:
+                                                end_b = off + len(chunk) - 1
+                                                req_headers["Content-Range"] = f"bytes {off}-{end_b}/{file_size}"
+                                            async with http.post(url, data=chunk, headers=req_headers, ssl=ssl_ctx) as resp:
+                                                if scheme == "https":
+                                                    self._verify_response_cert_fingerprint(resp, ctx_info["cert_fp"])
+                                                last_json = await resp.json(content_type=None)
+                                                if resp.status not in (200, 206):
+                                                    raise RuntimeError(str((last_json or {}).get("error") or f"HTTP {resp.status}"))
+                                            off += len(chunk)
+                                            self.transfer_manager.update_offset(record.transfer_id, off)
+                                            if off >= file_size:
+                                                break
+                                self.transfer_manager.update_transfer_route(record.transfer_id, transport=eff_tr, transport_badge=eff_badge)
+                                self.transfer_manager.mark_completed(record.transfer_id)
+                                return {
+                                    "success": True,
+                                    "status": "SUCCESS",
+                                    "transfer_id": record.transfer_id,
+                                    "file_name": clean_name,
+                                    "sha256": file_sha256,
+                                    "bytes_transferred": file_size,
+                                    "transport": eff_tr,
+                                    "transport_badge": eff_badge,
+                                    "route_badge": eff_badge,
+                                    "data": last_json,
+                                }
+                            except (PermissionError, aiohttp.ServerFingerprintMismatch) as pex:
+                                self.transfer_manager.mark_failed(record.transfer_id, str(pex))
+                                return {"success": False, "status": "UNAUTHORIZED", "transfer_id": record.transfer_id, "error": str(pex)}
+                            except Exception as direct_exc:
+                                logger.debug("Direct peer HTTPS upload via %s failed (%s); checking fallback", scheme, direct_exc)
+
+            # 2. E2E Encrypted Relay fallback
+            rc = getattr(self, "relay_client", None)
+            if rc is not None and bool(getattr(rc, "_is_connected", False)) and hasattr(rc, "send_file_via_relay"):
+                raw_quota = getattr(getattr(self, "config", None), "max_relay_transfer_bytes", None)
+                max_relay = (
+                    raw_quota
+                    if isinstance(raw_quota, int) and not isinstance(raw_quota, bool) and raw_quota > 0
+                    else MAX_RELAY_TRANSFER_BYTES
+                )
+                if file_size > max_relay:
+                    mib = max(1, max_relay // (1024 * 1024))
+                    err = f"File size ({file_size} bytes) exceeds the {mib} MiB Remote Relay quota."
+                    self.transfer_manager.mark_failed(record.transfer_id, err)
+                    return {
+                        "success": False,
+                        "status": "RELAY_QUOTA_EXCEEDED",
+                        "transfer_id": record.transfer_id,
+                        "transport": "remote_relay",
+                        "transport_badge": "Remote • Uses Data",
+                        "error": err,
+                    }
+                self.transfer_manager.update_transfer_route(
+                    record.transfer_id, transport="remote_relay", transport_badge="Remote • Uses Data"
+                )
+                stream_res = await rc.send_file_via_relay(
+                    clean_dev,
+                    safe_path,
+                    transfer_id=record.transfer_id,
+                    kind="file",
+                    file_name=clean_name,
+                    sha256=file_sha256,
+                    progress_cb=lambda off, _tot: self.transfer_manager.update_offset(record.transfer_id, off),
+                    wait_ack=True,
+                    ack_timeout=60.0,
+                )
+                if stream_res.get("success"):
+                    self.transfer_manager.mark_completed(record.transfer_id)
+                    return {
+                        "success": True,
+                        "status": "SUCCESS",
+                        "transfer_id": record.transfer_id,
+                        "file_name": clean_name,
+                        "sha256": file_sha256,
+                        "bytes_transferred": file_size,
+                        "transport": "remote_relay",
+                        "transport_badge": "Remote • Uses Data",
+                        "route_badge": "Remote • Uses Data",
+                        "data": stream_res,
+                    }
+                err_msg = str(stream_res.get("error") or "Relay upload failed.")
+                self.transfer_manager.mark_failed(record.transfer_id, err_msg)
+                return {
+                    "success": False,
+                    "status": str(stream_res.get("status") or "TRANSFER_FAILED"),
+                    "transfer_id": record.transfer_id,
+                    "error": err_msg,
+                }
+
+            self.transfer_manager.mark_failed(record.transfer_id, "Peer PC is offline or unreachable.")
+            return {
+                "success": False,
+                "status": "DEVICE_OFFLINE",
+                "transfer_id": record.transfer_id,
+                "error": f"Peer PC '{clean_dev}' is unreachable over direct HTTPS and Remote Relay.",
+            }
+        finally:
+            if staged_handoff or in_web_stage:
+                try:
+                    safe_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def peer_file_receive(
+        self,
+        device_id: str,
+        file_name: str,
+        subpath: str = "",
+        file_path: str = "",
+    ) -> dict[str, Any]:
+        """Download a file from a paired remote Windows PC via direct HTTPS (:8766) or E2E Relay."""
+        import aiohttp
+        from snow.transfer.manager import TransferDirection
+        from snow.transfer.storage import CHUNK_SIZE
+
+        clean_dev = str(device_id or "").strip()
+        if not clean_dev:
+            return {"success": False, "status": "INVALID_ARGUMENT", "error": "Missing target 'device_id'."}
+        if not file_name or not isinstance(file_name, str):
+            return {"success": False, "status": "INVALID_ARGUMENT", "error": "Missing or non-string 'file_name'."}
+        paired = self.db_manager.get_paired_device(clean_dev) if self.db_manager else None
+        if not paired:
+            return {"success": False, "status": "DEVICE_NOT_PAIRED", "error": f"Device '{clean_dev}' is not paired."}
+
+        clean_name = Path(file_name).name
+        if not clean_name or ".." in clean_name:
+            return {"success": False, "status": "INVALID_ARGUMENT", "error": "Invalid file name."}
+
+        clean_sub = str(subpath or "").strip()
+        explicit_path = str(file_path or "").strip()
+        if explicit_path:
+            remote_path = explicit_path
+        elif clean_sub:
+            sep = "\\" if "\\" in clean_sub or ":" in clean_sub else "/"
+            remote_path = f"{clean_sub.rstrip('/\\\\')}{sep}{clean_name}"
+        else:
+            remote_path = clean_name
+
+        dest_path = self.storage_manager.resolve_destination_path(clean_name)
+        ctx_info = self._resolve_peer_direct_transfer_context(clean_dev)
+        local_dev_id = str(getattr(self.device_identity, "device_id", "") or "desktop-core")
+
+        # 1. Direct HTTPS (:8766) path when peer host is reachable and not pinned to remote relay
+        if not ctx_info["prefer_relay"] and ctx_info["host"] and getattr(self, "session_router", None) is not None:
+            stage_res = await self.session_router.route_request(
+                action="desktop_file_stage_download",
+                target=clean_dev,
+                data={"path": remote_path, "file_path": remote_path},
+                timeout=20.0,
+            )
+            eff_tr = str(stage_res.get("transport") or ctx_info["transport"] or "wifi_lan")
+            eff_badge = str(stage_res.get("transport_badge") or stage_res.get("route_badge") or ctx_info["transport_badge"])
+            if not stage_res.get("success"):
+                st_up = str(stage_res.get("status") or "").upper()
+                err_up = str(stage_res.get("error") or "").upper()
+                if st_up in ("PERMISSION_DENIED", "UNAUTHORIZED", "FILE_NOT_FOUND") or "PERMISSION_DENIED" in err_up:
+                    return {
+                        "success": False,
+                        "status": st_up or "TRANSFER_FAILED",
+                        "error": stage_res.get("error") or "Peer rejected file download request.",
+                    }
+            elif eff_tr != "remote_relay":
+                stage_data = self._extract_route_payload(stage_res)
+                remote_tx_id = str(stage_data.get("transfer_id") or "").strip()
+                dl_port = int(stage_data.get("transfer_port") or ctx_info["transfer_port"] or 8766)
+                dl_url = str(stage_data.get("transfer_url") or f"/api/v1/transfers/download/{remote_tx_id}")
+                expected_sha = str(stage_data.get("sha256") or "").strip().lower()
+                decl_size = int(stage_data.get("file_size") or 0)
+                bearer = str(ctx_info["peer_token"] or stage_data.get("transfer_token") or "").strip()
+                if remote_tx_id and (bearer or not getattr(self.config, "auth_required", True)):
+                    schemes = ["https"] if ctx_info["use_tls"] else ["http"]
+                    if ctx_info["use_tls"] and not ctx_info["cert_fp"]:
+                        schemes.append("http")
+                    for scheme in schemes:
+                        url = f"{scheme}://{ctx_info['host']}:{dl_port}{dl_url}"
+                        ssl_ctx = self._build_peer_ssl_context(scheme == "https", ctx_info["cert_fp"])
+                        headers = {"X-Snow-Device-Id": local_dev_id}
+                        if bearer:
+                            headers["Authorization"] = f"Bearer {bearer}"
+                        part_path = self.storage_manager.get_part_path(f"peer_{remote_tx_id}")
+                        try:
+                            timeout_cfg = aiohttp.ClientTimeout(total=120.0)
+                            hasher = hashlib.sha256()
+                            total_bytes = 0
+                            async with aiohttp.ClientSession(timeout=timeout_cfg) as http:
+                                async with http.get(url, headers=headers, ssl=ssl_ctx) as resp:
+                                    if scheme == "https":
+                                        self._verify_response_cert_fingerprint(resp, ctx_info["cert_fp"])
+                                    if resp.status not in (200, 206):
+                                        err_body = await resp.text()
+                                        raise RuntimeError(f"HTTP {resp.status}: {err_body}")
+                                    part_path.parent.mkdir(parents=True, exist_ok=True)
+                                    with open(part_path, "wb") as pf:
+                                        async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                                            if chunk:
+                                                pf.write(chunk)
+                                                hasher.update(chunk)
+                                                total_bytes += len(chunk)
+                                        pf.flush()
+                            computed_sha = hasher.hexdigest().lower()
+                            target_sha = expected_sha if len(expected_sha) == 64 else computed_sha
+                            verified_sha = await asyncio.to_thread(
+                                self.storage_manager.atomic_commit,
+                                part_path=part_path,
+                                dest_path=dest_path,
+                                expected_sha256=target_sha,
+                            )
+                            rec = self.transfer_manager.create_transfer(
+                                device_id=clean_dev,
+                                file_name=dest_path.name,
+                                file_size=total_bytes or decl_size,
+                                sha256=verified_sha,
+                                direction=TransferDirection.UPLOAD,
+                                file_path=str(dest_path),
+                                transport=eff_tr,
+                                transport_badge=eff_badge,
+                                pinned_host=ctx_info["host"],
+                            )
+                            self.transfer_manager.mark_completed(rec.transfer_id)
+                            return {
+                                "success": True,
+                                "status": "SUCCESS",
+                                "transfer_id": rec.transfer_id,
+                                "file_name": dest_path.name,
+                                "sha256": verified_sha,
+                                "bytes_transferred": total_bytes,
+                                "destination_dir": str(self.storage_manager.root_dir),
+                                "saved_path": str(dest_path),
+                                "transport": eff_tr,
+                                "transport_badge": eff_badge,
+                                "route_badge": eff_badge,
+                                "data": {
+                                    "transfer_id": rec.transfer_id,
+                                    "file_name": dest_path.name,
+                                    "sha256": verified_sha,
+                                    "size_bytes": total_bytes,
+                                    "destination_dir": str(self.storage_manager.root_dir),
+                                    "destination_path": str(dest_path),
+                                    "saved_path": str(dest_path),
+                                    "transport": eff_tr,
+                                    "transport_badge": eff_badge,
+                                    "route_badge": eff_badge,
+                                },
+                            }
+                        except (PermissionError, aiohttp.ServerFingerprintMismatch) as pex:
+                            self.storage_manager.delete_part_file(part_path)
+                            return {"success": False, "status": "UNAUTHORIZED", "error": str(pex)}
+                        except ValueError as vex:
+                            self.storage_manager.delete_part_file(part_path)
+                            return {"success": False, "status": "INTEGRITY_MISMATCH", "error": str(vex)}
+                        except Exception as direct_exc:
+                            self.storage_manager.delete_part_file(part_path)
+                            logger.debug("Direct peer HTTPS download via %s failed (%s); checking relay", scheme, direct_exc)
+
+        # 2. E2E Encrypted Relay fallback (relay_file_pull -> remote PC streams via send_file_via_relay)
+        rc = getattr(self, "relay_client", None)
+        if rc is not None and bool(getattr(rc, "_is_connected", False)):
+            tx_id = uuid.uuid4().hex
+            pull_req = SnowMessage.create_request(
+                action="relay_file_pull",
+                data={
+                    "path": remote_path,
+                    "file_path": remote_path,
+                    "transfer_id": tx_id,
+                    "kind": "file",
+                    "file_name": clean_name,
+                },
+            )
+            sent = await rc.send_message(clean_dev, pull_req)
+            if not sent:
+                return {"success": False, "status": "DEVICE_OFFLINE", "error": f"Unable to reach peer PC '{clean_dev}' over relay."}
+            deadline = time.monotonic() + 90.0
+            pull_resp: Optional[SnowMessage] = None
+            while time.monotonic() < deadline:
+                cand = await rc.receive_message(clean_dev, timeout=max(0.1, deadline - time.monotonic()))
+                if cand is None:
+                    break
+                if cand.correlation_id == pull_req.id:
+                    pull_resp = cand
+                    break
+            if pull_resp is None:
+                return {"success": False, "status": "REQUEST_TIMEOUT", "error": f"Timed out pulling '{clean_name}' over relay."}
+            if pull_resp.type == MessageType.ERROR:
+                err_obj = pull_resp.error if isinstance(pull_resp.error, dict) else {}
+                return {
+                    "success": False,
+                    "status": str(err_obj.get("code") or "TRANSFER_FAILED"),
+                    "error": str(err_obj.get("message") or "Relay file pull rejected."),
+                }
+            p_data = (pull_resp.payload or {}).get("data") if isinstance(pull_resp.payload, dict) else {}
+            rec = self.transfer_manager.get_transfer(tx_id)
+            saved_p = str(getattr(rec, "file_path", "") or (p_data or {}).get("saved_path") or dest_path)
+            sha_v = str(getattr(rec, "sha256", "") or (p_data or {}).get("sha256") or "")
+            sz_v = int(getattr(rec, "file_size", 0) or (p_data or {}).get("size_bytes") or 0)
+            return {
+                "success": True,
+                "status": "SUCCESS",
+                "transfer_id": tx_id,
+                "file_name": Path(saved_p).name if saved_p else clean_name,
+                "sha256": sha_v,
+                "bytes_transferred": sz_v,
+                "destination_dir": str(self.storage_manager.root_dir),
+                "saved_path": saved_p,
+                "transport": "remote_relay",
+                "transport_badge": "Remote • Uses Data",
+                "route_badge": "Remote • Uses Data",
+                "data": {
+                    "transfer_id": tx_id,
+                    "file_name": Path(saved_p).name if saved_p else clean_name,
+                    "sha256": sha_v,
+                    "size_bytes": sz_v,
+                    "destination_dir": str(self.storage_manager.root_dir),
+                    "destination_path": saved_p,
+                    "saved_path": saved_p,
+                    "transport": "remote_relay",
+                    "transport_badge": "Remote • Uses Data",
+                    "route_badge": "Remote • Uses Data",
+                },
+            }
+
+        return {
+            "success": False,
+            "status": "DEVICE_OFFLINE",
+            "error": f"Peer PC '{clean_dev}' is unreachable over direct HTTPS and Remote Relay.",
         }
 
     async def disconnect_device(self, device_id: str) -> dict[str, Any]:
@@ -3277,6 +3890,20 @@ class SnowCoreServer:
             correlation_id=req.id,
         )
 
+    async def _handle_incoming_peer_request(self, req: Any, source_id: Any = "") -> Optional[SnowMessage]:
+        """Handle authenticated inbound capability/control requests arriving over SnowPeerClient."""
+        if isinstance(req, str) and not isinstance(source_id, str):
+            source_id, req = req, source_id
+        clean_source = str(source_id or "").strip()
+        if not clean_source:
+            corr_id = getattr(req, "id", "") or ""
+            return SnowMessage.create_error(
+                code="UNAUTHORIZED",
+                message="Unauthenticated peer client request rejected.",
+                correlation_id=corr_id,
+            )
+        return await self._handle_incoming_relay_request(clean_source, req)
+
     async def _handle_incoming_relay_request(self, source_id: str, req: SnowMessage) -> Optional[SnowMessage]:
         """Dispatch incoming capability request received over inner E2E relay tunnel."""
         action = req.action
@@ -3425,12 +4052,14 @@ class SnowCoreServer:
         if self.ws_server is not None and hasattr(self.ws_server, "dispatch_relay_request") and action in {
             "ping",
             "file_transfer_offer",
+            "file_send_request",
             "file_list_transfers",
             "file_transfer_status",
             "file_transfer_update",
             "file_transfer_cancel",
             "desktop_status",
             "desktop_app_launch",
+            "apps_windows",
             "desktop_clipboard_get",
             "desktop_clipboard_set",
             "clipboard_push",

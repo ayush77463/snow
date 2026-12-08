@@ -830,6 +830,10 @@ class SnowWebSocketServer:
                 await client.websocket.send(response.to_json())
             elif action == "file_transfer_offer":
                 await self._handle_file_transfer_offer(client, message, data, session)
+            elif action == "file_send_request":
+                await self._handle_file_send_request(client, message, data, session)
+            elif action == "apps_windows":
+                await self._handle_apps_windows(client, message, data, session)
             elif action == "file_list_transfers":
                 await self._handle_file_list_transfers(client, message, data, session)
             elif action == "file_transfer_status":
@@ -1204,6 +1208,7 @@ class SnowWebSocketServer:
         *,
         adopt_as_active: bool = False,
         relationship_hint: Optional[str] = None,
+        allow_head_override: bool = True,
     ) -> dict[str, Any]:
         """Persist non-credential roster & Head/link state safely without modifying 5-tier profiles."""
         from snow.relay.auth import is_valid_network_id
@@ -1243,7 +1248,7 @@ class SnowWebSocketServer:
             local_net_id = str(rec["network_id"])
             if getattr(self, "federation_manager", None):
                 self.federation_manager.local_network_id = local_net_id
-        elif snap_net == local_net_id and head_id and hasattr(self.db_manager, "set_network_head"):
+        elif snap_net == local_net_id and head_id and allow_head_override and hasattr(self.db_manager, "set_network_head"):
             try:
                 self.db_manager.set_network_head(
                     snap_net,
@@ -1444,10 +1449,10 @@ class SnowWebSocketServer:
                     return
                 incoming_head = str(data.get("head_device_id") or "").strip()
                 if incoming_head and stored_head and incoming_head != stored_head:
-                    if session.device_id not in ({stored_head, owner_id} - {""}):
+                    if session.device_id != stored_head:
                         err = SnowMessage.create_error(
                             code=ErrorCode.UNAUTHORIZED,
-                            message="Only the current Network Head or Owner may authorize a Head change.",
+                            message="Only the current Network Head may authorize a Head change.",
                             correlation_id=message.id,
                         )
                         await client.websocket.send(err.to_json())
@@ -4392,24 +4397,85 @@ class SnowWebSocketServer:
         transfer_path = (
             f"/api/v1/transfers/{'upload' if direction == TransferDirection.UPLOAD else 'download'}/{record.transfer_id}"
         )
+        offer_data: dict[str, Any] = {
+            "transfer_id": record.transfer_id,
+            "transfer_port": bound_port,
+            "transfer_url": transfer_path,
+            "resume_offset": resume_offset,
+            "already_exists": already_exists,
+            "is_conflict": is_conflict,
+            "existing_sha256": existing_hash,
+        }
+        if (
+            self.http_transfer_server is not None
+            and hasattr(self.http_transfer_server, "issue_transfer_token")
+        ):
+            offer_data["transfer_token"] = self.http_transfer_server.issue_transfer_token(
+                record.transfer_id, device_id
+            )
 
         response = SnowMessage.create_response(
             correlation_id=message.id,
             payload={
                 "status": "success",
                 "action": "file_transfer_offer",
-                "data": {
-                    "transfer_id": record.transfer_id,
-                    "transfer_port": bound_port,
-                    "transfer_url": transfer_path,
-                    "resume_offset": resume_offset,
-                    "already_exists": already_exists,
-                    "is_conflict": is_conflict,
-                    "existing_sha256": existing_hash,
-                },
+                "data": offer_data,
             },
         )
         await client.websocket.send(response.to_json())
+
+    async def _handle_file_send_request(
+        self, client, message: SnowMessage, data: dict[str, Any], session
+    ) -> None:
+        """Handle incoming file_send_request from a paired peer (relay_staged or direct ack)."""
+        tx_id = str(data.get("transfer_id") or "").strip()
+        file_name = str(data.get("file_name") or "").strip()
+        if bool(data.get("relay_staged")):
+            rec = self.transfer_manager.get_transfer(tx_id) if (self.transfer_manager and tx_id) else None
+            saved_path = getattr(rec, "file_path", None) if rec is not None else None
+            if rec is not None and str(getattr(rec.status, "value", rec.status)).upper() == "COMPLETED":
+                resp = SnowMessage.create_response(
+                    correlation_id=message.id,
+                    payload={
+                        "status": "success",
+                        "action": "file_send_request",
+                        "data": {
+                            "status": "COMPLETED",
+                            "transfer_id": tx_id,
+                            "file_name": getattr(rec, "file_name", file_name),
+                            "saved_path": saved_path,
+                        },
+                    },
+                )
+                await client.websocket.send(resp.to_json())
+                return
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={
+                "status": "success",
+                "action": "file_send_request",
+                "data": {
+                    "status": "ACCEPTED",
+                    "accepted": True,
+                    "transfer_id": tx_id,
+                    "file_name": file_name,
+                },
+            },
+        )
+        await client.websocket.send(resp.to_json())
+
+    async def _handle_apps_windows(
+        self, client, message: SnowMessage, data: dict[str, Any], session
+    ) -> None:
+        """Return allowlisted Windows productivity applications for remote peer launcher UI."""
+        from snow.capabilities.windows.apps import ALLOWLIST_CANDIDATES
+        permitted = {"notepad", "calc", "explorer", "mspaint", "taskmgr", "code", "chrome", "msedge"}
+        apps = sorted([a for a in ALLOWLIST_CANDIDATES.keys() if a in permitted])
+        resp = SnowMessage.create_response(
+            correlation_id=message.id,
+            payload={"status": "success", "action": "apps_windows", "data": {"apps": apps}},
+        )
+        await client.websocket.send(resp.to_json())
 
     async def _handle_file_list_transfers(
         self, client, message: SnowMessage, data: dict[str, Any], session
@@ -6326,20 +6392,28 @@ class SnowWebSocketServer:
             else self.config.transfer_port
         )
         transfer_url = f"/api/v1/transfers/download/{record.transfer_id}"
+        stage_data: dict[str, Any] = {
+            "transfer_id": record.transfer_id,
+            "file_name": safe_file.name,
+            "file_size": file_size,
+            "sha256": sha256_digest,
+            "transfer_port": bound_port,
+            "transfer_url": transfer_url,
+        }
+        if (
+            self.http_transfer_server is not None
+            and hasattr(self.http_transfer_server, "issue_transfer_token")
+        ):
+            stage_data["transfer_token"] = self.http_transfer_server.issue_transfer_token(
+                record.transfer_id, device_id
+            )
 
         response = SnowMessage.create_response(
             correlation_id=message.id,
             payload={
                 "status": "success",
                 "action": "desktop_file_stage_download",
-                "data": {
-                    "transfer_id": record.transfer_id,
-                    "file_name": safe_file.name,
-                    "file_size": file_size,
-                    "sha256": sha256_digest,
-                    "transfer_port": bound_port,
-                    "transfer_url": transfer_url,
-                },
+                "data": stage_data,
             },
         )
         await client.websocket.send(response.to_json())

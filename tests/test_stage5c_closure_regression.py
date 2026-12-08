@@ -397,10 +397,10 @@ class TestStage5CUpdaterMediaAndVersionUnit(unittest.TestCase):
             self.assertEqual(err["status"], "INVALID_VOLUME_LEVEL")
 
     def test_apk_7_1_0_priority_and_version_alignment(self) -> None:
-        self.assertEqual(snow.__version__, "7.1.3")
-        self.assertEqual(CoreConfig().version, "7.1.3")
-        self.assertEqual(CoreConfig.from_env().version, "7.1.3")
-        self.assertEqual(CURRENT_VERSION, "7.1.3")
+        self.assertEqual(snow.__version__, "7.1.4")
+        self.assertEqual(CoreConfig().version, "7.1.4")
+        self.assertEqual(CoreConfig.from_env().version, "7.1.4")
+        self.assertEqual(CURRENT_VERSION, "7.1.4")
         self.assertEqual(ACTION_TO_CAPABILITY["clipboard_buffer_pin"], CAPABILITY_DESKTOP_CLIPBOARD_WRITE)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -410,14 +410,14 @@ class TestStage5CUpdaterMediaAndVersionUnit(unittest.TestCase):
             apk50 = pkg_out / "SNOW-Mobile-5.0.0.apk"
             apk5 = pkg_out / "SNOW-Mobile-5.1.0.apk"
             apk52 = pkg_out / "SNOW-Mobile-5.2.0.apk"
-            apk71 = pkg_out / "SNOW-Mobile-7.1.3.apk"
+            apk71 = pkg_out / "SNOW-Mobile-7.1.4.apk"
             apk4.write_bytes(b"PK41")
             apk50.write_bytes(b"PK50")
             apk5.write_bytes(b"PK51")
             apk52.write_bytes(b"PK52")
             apk71.write_bytes(b"PK71")
 
-            cfg = CoreConfig(version="7.1.3")
+            cfg = CoreConfig(version="7.1.4")
             db = DatabaseManager(Path(tmp) / "t.db")
             http_srv = SnowHttpTransferServer(
                 config=cfg,

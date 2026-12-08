@@ -2089,6 +2089,80 @@ class SnowIpcServer:
                 "error": res.get("error"),
             }, now_authed
 
+        if op == "peer_file_send":
+            if not ctx or ctx.principal != ExecutionPrincipal.OWNER_MANUAL:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": "peer_file_send requires OWNER_MANUAL authority.",
+                }, now_authed
+            cs = self.core_server
+            if cs is None or not hasattr(cs, "peer_file_send"):
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "UNSUPPORTED_OPERATION",
+                    "error": "Remote PC file send is unavailable on this Core instance.",
+                }, now_authed
+            res = await cs.peer_file_send(
+                device_id=str(payload.get("device_id") or ""),
+                file_path=str(payload.get("file_path") or ""),
+                file_name=str(payload.get("file_name") or ""),
+                precomputed_sha256=str(payload.get("precomputed_sha256") or ""),
+                precomputed_size=payload.get("precomputed_size"),
+                staged_handoff=bool(payload.get("staged_handoff", False)),
+            )
+            res_data = res.get("data") if isinstance(res.get("data"), dict) else {
+                k: v for k, v in res.items() if k not in ("success", "status", "error")
+            }
+            return {
+                "version": IPC_PROTOCOL_VERSION,
+                "request_id": request_id,
+                "success": bool(res.get("success", False)),
+                "status": res.get("status", "ERROR"),
+                "data": res_data,
+                "error": res.get("error"),
+            }, now_authed
+
+        if op == "peer_file_receive":
+            if not ctx or ctx.principal != ExecutionPrincipal.OWNER_MANUAL:
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "POLICY_DENIED",
+                    "error": "peer_file_receive requires OWNER_MANUAL authority.",
+                }, now_authed
+            cs = self.core_server
+            if cs is None or not hasattr(cs, "peer_file_receive"):
+                return {
+                    "version": IPC_PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "success": False,
+                    "status": "UNSUPPORTED_OPERATION",
+                    "error": "Remote PC file download is unavailable on this Core instance.",
+                }, now_authed
+            res = await cs.peer_file_receive(
+                device_id=str(payload.get("device_id") or ""),
+                file_name=str(payload.get("file_name") or ""),
+                subpath=str(payload.get("subpath") or ""),
+                file_path=str(payload.get("file_path") or ""),
+            )
+            res_data = res.get("data") if isinstance(res.get("data"), dict) else {
+                k: v for k, v in res.items() if k not in ("success", "status", "error")
+            }
+            return {
+                "version": IPC_PROTOCOL_VERSION,
+                "request_id": request_id,
+                "success": bool(res.get("success", False)),
+                "status": res.get("status", "ERROR"),
+                "data": res_data,
+                "error": res.get("error"),
+            }, now_authed
+
         if op == "android_file_receive":
             res = await self._handle_android_file_receive(payload, ctx=ctx)
             return {
@@ -3556,7 +3630,7 @@ class SnowIpcServer:
             transport_badge=eff_badge,
             pinned_host=eff_host,
         )
-        record.awaiting_receiver_ack = True
+        record.awaiting_receiver_ack = bool(async_transfer)
         if is_web_temp_staged:
             record.staged_cleanup_path = str(safe_path)
 

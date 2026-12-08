@@ -616,7 +616,7 @@ fun SettingsScreen(
                                 color = colors.textPrimary
                             )
                             Text(
-                                text = updateStatusText.ifBlank { "v7.1.3 • Up to date" },
+                                text = updateStatusText.ifBlank { "v7.1.4 • Up to date" },
                                 style = SnowTypography.bodySmall,
                                 color = colors.textSecondary
                             )

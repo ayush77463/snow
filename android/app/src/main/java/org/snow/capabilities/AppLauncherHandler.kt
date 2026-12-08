@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.snow.security.SafeLog
@@ -86,6 +87,21 @@ class AppLauncherHandler(private val context: Context) {
         private const val TAG = "AppLauncherHandler"
         const val DEFAULT_APP_LIMIT = 50
         const val MAX_APP_LIMIT = 100
+    }
+
+    internal var canDrawOverlaysOverride: (() -> Boolean)? = null
+    internal var canPostNotificationsOverride: (() -> Boolean)? = null
+    internal var notificationPosterOverride: ((title: String, content: String, intent: Intent, isSilent: Boolean) -> Boolean)? = null
+    internal var launchIntentResolverOverride: ((packageName: String) -> Intent?)? = null
+
+    fun canLaunchFromBackgroundOverlay(): Boolean {
+        canDrawOverlaysOverride?.let { return it.invoke() }
+        return try {
+            (Build.VERSION.SDK_INT in 1 until Build.VERSION_CODES.Q) ||
+                android.provider.Settings.canDrawOverlays(context)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     suspend fun listApps(limit: Int = DEFAULT_APP_LIMIT): Map<String, Any?> = withContext(Dispatchers.IO) {
@@ -176,7 +192,7 @@ class AppLauncherHandler(private val context: Context) {
             null
         }
         val launchIntent = try {
-            pm?.getLaunchIntentForPackage(cleanPackage)
+            launchIntentResolverOverride?.invoke(cleanPackage) ?: pm?.getLaunchIntentForPackage(cleanPackage)
         } catch (e: Exception) {
             null
         }
@@ -193,6 +209,12 @@ class AppLauncherHandler(private val context: Context) {
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
         val inForeground = ClipboardHandler.isAppInForeground
+        val label = try {
+            pm?.getApplicationLabel(pm.getApplicationInfo(cleanPackage, 0))?.toString()
+                ?.takeIf { it.isNotBlank() } ?: cleanPackage
+        } catch (_: Exception) {
+            cleanPackage
+        }
 
         if (inForeground) {
             try {
@@ -203,8 +225,10 @@ class AppLauncherHandler(private val context: Context) {
                     "success" to true,
                     "status" to "success",
                     "delivery_mode" to deliveryMode,
+                    "requires_user_tap" to false,
                     "package_name" to cleanPackage,
-                    "message" to "Successfully launched application '$cleanPackage'."
+                    "app_name" to label,
+                    "message" to "Successfully launched application '$label'."
                 )
             } catch (e: ActivityNotFoundException) {
                 SafeLog.w(TAG, "ActivityNotFoundException launching '$cleanPackage': ${e.message}")
@@ -215,49 +239,68 @@ class AppLauncherHandler(private val context: Context) {
                 )
             } catch (e: SecurityException) {
                 SafeLog.w(TAG, "SecurityException launching '$cleanPackage': ${e.message}")
-                if (inForeground || !ActionNotificationHelper.canPostNotifications(context)) {
-                    return@withContext mapOf(
-                        "success" to false,
-                        "status" to "PERMISSION_DENIED",
-                        "error" to "Permission denied launching '$cleanPackage': ${e.message}",
-                        "remediation_hint" to "Enable Background App Launch or check application permissions in Android Settings."
-                    )
-                }
+                return@withContext mapOf(
+                    "success" to false,
+                    "status" to "PERMISSION_DENIED",
+                    "error" to "Permission denied launching '$cleanPackage': ${e.message}",
+                    "remediation_hint" to "Enable Background App Launch or check application permissions in Android Settings."
+                )
             } catch (e: Exception) {
                 SafeLog.e(TAG, "Unexpected error launching '$cleanPackage': ${e.message}", e)
-                if (inForeground || !ActionNotificationHelper.canPostNotifications(context)) {
-                    return@withContext mapOf(
-                        "success" to false,
-                        "status" to "error",
-                        "error" to "Failed launching '$cleanPackage': ${e.message}"
-                    )
-                }
+                return@withContext mapOf(
+                    "success" to false,
+                    "status" to "error",
+                    "error" to "Failed launching '$cleanPackage': ${e.message}"
+                )
+            }
+        }
+
+        // Background launch: only attempt direct Activity start when overlay permission is granted
+        if (canLaunchFromBackgroundOverlay()) {
+            try {
+                context.startActivity(launchIntent)
+                val deliveryMode = "DIRECT_BACKGROUND_OVERLAY"
+                SafeLog.i(TAG, "Successfully launched application '$cleanPackage' ($deliveryMode).")
+                return@withContext mapOf(
+                    "success" to true,
+                    "status" to "success",
+                    "delivery_mode" to deliveryMode,
+                    "requires_user_tap" to false,
+                    "package_name" to cleanPackage,
+                    "app_name" to label,
+                    "message" to "Successfully launched application '$label'."
+                )
+            } catch (t: Throwable) {
+                SafeLog.w(
+                    TAG,
+                    "Background overlay launch blocked for '$cleanPackage'; falling back to notification: ${t.message}"
+                )
             }
         }
 
         // Background activity launch fallback: require user tap via notification
-        if (ActionNotificationHelper.canPostNotifications(context)) {
-            val label = try {
-                pm?.getApplicationLabel(pm.getApplicationInfo(cleanPackage, 0))?.toString() ?: cleanPackage
-            } catch (_: Exception) {
-                cleanPackage
-            }
-
-            val posted = ActionNotificationHelper.postActionNotification(
-                context = context,
-                title = "SNOW: Tap to open $label",
-                content = "Tap to open application on this device.",
-                intent = launchIntent
-            )
+        val canPost = canPostNotificationsOverride?.invoke() ?: ActionNotificationHelper.canPostNotifications(context)
+        if (canPost) {
+            val notifTitle = "SNOW: Tap to open $label"
+            val notifContent = "Tap notification on phone to open $label"
+            val posted = notificationPosterOverride?.invoke(notifTitle, notifContent, launchIntent, false)
+                ?: ActionNotificationHelper.postActionNotification(
+                    context = context,
+                    title = notifTitle,
+                    content = notifContent,
+                    intent = launchIntent
+                )
 
             if (posted) {
-                SafeLog.i(TAG, "Posted action notification for background launch of '$cleanPackage'.")
+                SafeLog.i(TAG, "Posted action notification for background launch of '$cleanPackage' (NOTIFICATION_TAP_REQUIRED).")
                 return@withContext mapOf(
                     "success" to true,
                     "status" to "success",
                     "delivery_mode" to "NOTIFICATION_TAP_REQUIRED",
+                    "requires_user_tap" to true,
                     "package_name" to cleanPackage,
-                    "message" to "Application is in background. Tap the notification on your phone to open '$label'."
+                    "app_name" to label,
+                    "message" to "Tap notification on phone to open $label"
                 )
             }
         }
@@ -266,6 +309,10 @@ class AppLauncherHandler(private val context: Context) {
         return@withContext mapOf(
             "success" to false,
             "status" to "FOREGROUND_REQUIRED",
+            "delivery_mode" to "BLOCKED",
+            "requires_user_tap" to true,
+            "package_name" to cleanPackage,
+            "app_name" to label,
             "error" to "Background activity launch restricted by Android OS. Notification permission is required for tap-to-open launch.",
             "remediation_hint" to "Enable Notifications for SNOW in Android Settings to open requested apps via tap-to-open notification."
         )

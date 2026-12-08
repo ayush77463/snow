@@ -1,6 +1,6 @@
-# SNOW (`v7.1.0`)
+# SNOW (`v7.1.4`)
 
-[![Version](https://img.shields.io/badge/version-7.1.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-7.1.4-blue.svg)](pyproject.toml)
 [![Branch](https://img.shields.io/badge/branch-master__snow-informational.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13-brightgreen.svg)](pyproject.toml)
 [![Android](https://img.shields.io/badge/android-API%2026--34-green.svg)](android/README.md)
@@ -14,7 +14,7 @@ SNOW (Synthesized Node Orchestration Wireless) is a self-hosted, local-first bri
 ### Connectivity
 - Priority transport switching follows USB ADB, Mobile Hotspot, Wi-Fi LAN, and finally E2E TLS 1.3 Remote Relay, with Make-Before-Break probing and transfer pinning.
 - Pairing supports zero-PIN QR v2 codes or 2-step SNOW ID (`SNW-XXXX-XXXX` / `SNW-NET-XXXXXXXX`) with a 6-digit PIN, backed by persistent Ed25519 keys and SHA-256 TLS certificate pinning.
-- Multi-peer support covers Windows-to-Android and Android-to-Android mesh sessions, plus an optional payload-blind Relay Hub you can self-host (`src/snow/relay/`).
+- Multi-peer support covers symmetric Windows-to-Windows PC, Windows-to-Android, and Android-to-Android mesh sessions under a single Network Head, plus an optional payload-blind Relay Hub you can self-host (`src/snow/relay/`).
 
 ### MCP & AI Assistants
 - Windows exposes 70 MCP tools through local `FastMCP` (`stdio`) and a local Streamable HTTP gateway (`:8771`, `/mcp` or `/u/<SNOW_ID>/mcp`) with OAuth 2.1 PKCE (`S256`) and 1-click owner approval.
@@ -41,9 +41,9 @@ SNOW (Synthesized Node Orchestration Wireless) is a self-hosted, local-first bri
 ### 1. Install or Run From Source
 
 **Option A: Release installers**
-1. Download `SNOW-Setup-7.1.0.exe` and `SNOW-Mobile-7.1.0.apk` from the `v7.1.0` release (local builds go to `packaging/output/`).
-2. Run `SNOW-Setup-7.1.0.exe` on Windows (installs per-user under `%LOCALAPPDATA%\Programs\SNOW`, no admin rights needed) and start SNOW or `snow-tray.exe`.
-3. Install `SNOW-Mobile-7.1.0.apk` on Android 8.0+ or download it over LAN from the Windows dashboard's APK QR flow.
+1. Download `SNOW-Setup-7.1.4.exe` and `SNOW-Mobile-7.1.4.apk` from the `v7.1.4` release (local builds go to `packaging/output/`).
+2. Run `SNOW-Setup-7.1.4.exe` on Windows (installs per-user under `%LOCALAPPDATA%\Programs\SNOW`, no admin rights needed) and start SNOW or `snow-tray.exe`.
+3. Install `SNOW-Mobile-7.1.4.apk` on Android 8.0+ or download it over LAN from the Windows dashboard's APK QR flow.
 
 **Option B: Run from source (Windows + Python 3.13)**
 ```powershell
@@ -88,7 +88,7 @@ See [docs/PUBLIC_MCP_HOSTING.md](docs/PUBLIC_MCP_HOSTING.md) and [docs/MCP_HOSTI
 ## Known Limitations
 
 - Desktop Core only supports Windows 10/11 on Python 3.13 right now; the mobile app targets Android 8.0+ (`minSdk 26`, `targetSdk 34`). There is no macOS or Linux desktop core yet, though the Relay Hub container runs on Linux/Docker.
-- `SNOW-Mobile-7.1.0.apk` is signed with APK Signature Scheme v2, whereas `SNOW-Setup-7.1.0.exe` is currently unsigned (`NotSigned` for Authenticode) and checked by PE header + SHA-256 in SNOW's updater. Windows SmartScreen will prompt until the installer is signed with a code-signing certificate.
+- `SNOW-Mobile-7.1.4.apk` is signed with APK Signature Scheme v2, whereas `SNOW-Setup-7.1.4.exe` is currently unsigned (`NotSigned` for Authenticode) and checked by PE header + SHA-256 in SNOW's updater. Windows SmartScreen will prompt until the installer is signed with a code-signing certificate.
 - Android OS policies still apply: clipboard reads require SNOW to be in the foreground, camera and screen sharing require explicit user/MediaProjection prompts, background app/URL launches post a notification instead of stealing focus, and deep Doze can pause idle sockets until reconnect backoff runs.
 - Over the Remote Relay, files are capped at 100 MiB (100 MiB/hour default rolling quota) and live screen sharing is throttled to 512 KiB/frame at up to 5 FPS (1280px max edge). Render's free plan sleeps when idle and wakes on the first incoming request.
 

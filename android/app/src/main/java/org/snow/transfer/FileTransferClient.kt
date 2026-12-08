@@ -65,6 +65,10 @@ open class FileTransferClient(
     @Volatile
     var targetHostDeviceLookup: ((serverHost: String) -> String?)? = null
     @Volatile
+    var targetDeviceTokenLookup: ((deviceId: String) -> String?)? = null
+    @Volatile
+    var fallbackTargetForDeviceProvider: (suspend (failedHost: String, failedRoute: org.snow.network.TransportRoute, targetDeviceId: String?) -> Pair<String, Int>?)? = null
+    @Volatile
     var onTransferSessionStarted: ((transferId: String, fileName: String, direction: String, serverHost: String) -> Unit)? = null
     @Volatile
     var maxRelayTransferBytes: Long = DEFAULT_MAX_RELAY_TRANSFER_BYTES
@@ -272,10 +276,11 @@ open class FileTransferClient(
     private suspend fun queryUploadResumeOffset(
         serverHost: String,
         transferPort: Int,
-        transferId: String
+        transferId: String,
+        targetDeviceId: String? = null
     ): Long? {
         val url = "${getBaseUrl(serverHost, transferPort)}/api/v1/transfers/upload/$transferId/status"
-        val token = getAuthToken(serverHost) ?: ""
+        val token = getAuthToken(serverHost, targetDeviceId) ?: ""
         val req = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $token")
@@ -283,7 +288,7 @@ open class FileTransferClient(
             .get()
             .build()
         return try {
-            clientForHost(serverHost).newCall(req).execute().use { resp ->
+            clientForHost(serverHost, targetDeviceId).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string() ?: "{}")
                 json.optLong("current_offset", 0L).coerceAtLeast(0L)
@@ -327,18 +332,32 @@ open class FileTransferClient(
         screenHttpClient.writeTimeoutMillis
     )
 
-    private fun screenClientForHost(serverHost: String?): OkHttpClient {
-        val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() } ?: return screenHttpClient
+    private fun resolveEffectiveTargetDeviceId(
+        serverHost: String? = null,
+        explicitTargetDeviceId: String? = null
+    ): String? {
+        val explicit = explicitTargetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicit != null) return explicit
+        val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanHost != null) {
+            targetHostDeviceLookup?.invoke(cleanHost)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return targetDeviceIdProvider?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun screenClientForHost(serverHost: String?, targetDeviceId: String? = null): OkHttpClient {
         if (hasCustomClient || !useTls) return screenHttpClient
-        val resolvedDevId = targetHostDeviceLookup?.invoke(cleanHost)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return screenHttpClient
+        val explicit = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() }
+        val hostMatched = cleanHost?.let { targetHostDeviceLookup?.invoke(it)?.trim()?.takeIf { id -> id.isNotEmpty() } }
+        val resolvedDevId = explicit ?: hostMatched ?: return screenHttpClient
         val currentDefaultId = targetDeviceIdProvider?.invoke()?.trim()
-        if (resolvedDevId.equals(currentDefaultId, ignoreCase = true)) {
+        if (explicit == null && resolvedDevId.equals(currentDefaultId, ignoreCase = true)) {
             return screenHttpClient
         }
-        return perDeviceScreenClients.computeIfAbsent(resolvedDevId) { devId ->
+        return perDeviceScreenClients.computeIfAbsent(resolvedDevId.lowercase()) {
             val storage = certPinStorage ?: EncryptedCertPinStorage(context)
-            val idProvider: () -> String? = { devId }
+            val idProvider: () -> String? = { resolvedDevId }
             val trustManager = SnowTrustManager(pinStorage = storage, targetDeviceIdProvider = idProvider)
             val sslContext = TlsConfig.createSslContext(trustManager)
             screenHttpClient.newBuilder()
@@ -348,18 +367,20 @@ open class FileTransferClient(
         }
     }
 
-    private fun clientForHost(serverHost: String?): OkHttpClient {
-        val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() } ?: return httpClient
+    @JvmOverloads
+    fun clientForHost(serverHost: String? = null, targetDeviceId: String? = null): OkHttpClient {
         if (hasCustomClient || !useTls) return httpClient
-        val resolvedDevId = targetHostDeviceLookup?.invoke(cleanHost)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return httpClient
+        val explicit = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() }
+        val hostMatched = cleanHost?.let { targetHostDeviceLookup?.invoke(it)?.trim()?.takeIf { id -> id.isNotEmpty() } }
+        val resolvedDevId = explicit ?: hostMatched ?: return httpClient
         val currentDefaultId = targetDeviceIdProvider?.invoke()?.trim()
-        if (resolvedDevId.equals(currentDefaultId, ignoreCase = true)) {
+        if (explicit == null && resolvedDevId.equals(currentDefaultId, ignoreCase = true)) {
             return httpClient
         }
-        return perDeviceClients.computeIfAbsent(resolvedDevId) { devId ->
+        return perDeviceClients.computeIfAbsent(resolvedDevId.lowercase()) {
             val storage = certPinStorage ?: EncryptedCertPinStorage(context)
-            val idProvider: () -> String? = { devId }
+            val idProvider: () -> String? = { resolvedDevId }
             val trustManager = SnowTrustManager(pinStorage = storage, targetDeviceIdProvider = idProvider)
             val sslContext = TlsConfig.createSslContext(trustManager)
             httpClient.newBuilder()
@@ -369,15 +390,39 @@ open class FileTransferClient(
         }
     }
 
-    private fun getAuthToken(serverHost: String? = null): String? {
+    @JvmOverloads
+    fun getAuthToken(serverHost: String? = null, targetDeviceId: String? = null): String? {
+        val storage = tokenStorage
+        val explicitId = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicitId != null) {
+            storage?.getTokenForDevice(explicitId)?.takeIf { it.isNotBlank() }?.let { return it }
+            targetDeviceTokenLookup?.invoke(explicitId)?.takeIf { it.isNotBlank() }?.let { return it }
+            if (storage != null && storage.listStoredDeviceIds().isEmpty() && targetDeviceTokenLookup == null) {
+                return storage.getToken()
+            }
+            return null
+        }
+
         val cleanHost = serverHost?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanHost != null) {
+            val hostDevId = targetHostDeviceLookup?.invoke(cleanHost)?.trim()?.takeIf { it.isNotEmpty() }
+            if (hostDevId != null) {
+                storage?.getTokenForDevice(hostDevId)?.takeIf { it.isNotBlank() }?.let { return it }
+                targetDeviceTokenLookup?.invoke(hostDevId)?.takeIf { it.isNotBlank() }?.let { return it }
+                targetHostTokenLookup?.invoke(cleanHost)?.takeIf { it.isNotBlank() }?.let { return it }
+                if (storage != null && storage.listStoredDeviceIds().isEmpty() && targetDeviceTokenLookup == null) {
+                    return storage.getToken()
+                }
+                return null
+            }
             targetHostTokenLookup?.invoke(cleanHost)?.takeIf { it.isNotBlank() }?.let { return it }
         }
-        val storage = tokenStorage ?: return null
+
+        if (storage == null) return null
         val targetId = targetDeviceIdProvider?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
         if (targetId != null) {
-            storage.getTokenForDevice(targetId)?.let { return it }
+            storage.getTokenForDevice(targetId)?.takeIf { it.isNotBlank() }?.let { return it }
+            targetDeviceTokenLookup?.invoke(targetId)?.takeIf { it.isNotBlank() }?.let { return it }
             if (storage.listStoredDeviceIds().isEmpty()) {
                 return storage.getToken()
             }
@@ -398,7 +443,8 @@ open class FileTransferClient(
         serverHost: String,
         transferPort: Int,
         fileName: String,
-        sha256: String
+        sha256: String,
+        targetDeviceId: String? = null
     ): DuplicateCheckResult = withContext(Dispatchers.IO) {
         val baseUrl = getBaseUrl(serverHost, transferPort)
         val url = "$baseUrl/api/v1/transfers/check-duplicate"
@@ -408,7 +454,7 @@ open class FileTransferClient(
             put("sha256", sha256)
         }.toString()
 
-        val token = getAuthToken(serverHost) ?: ""
+        val token = getAuthToken(serverHost, targetDeviceId) ?: ""
         val request = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $token")
@@ -417,7 +463,7 @@ open class FileTransferClient(
             .build()
 
         try {
-            clientForHost(serverHost).newCall(request).execute().use { response ->
+            clientForHost(serverHost, targetDeviceId).newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     SafeLog.w(TAG, "Duplicate check failed with HTTP ${response.code}")
                     return@withContext DuplicateCheckResult(false, false, null)
@@ -445,7 +491,8 @@ open class FileTransferClient(
         fileName: String,
         fileSize: Long,
         sha256: String,
-        direction: String = "UPLOAD"
+        direction: String = "UPLOAD",
+        targetDeviceId: String? = null
     ): Pair<String, Long>? = withContext(Dispatchers.IO) {
         val baseUrl = getBaseUrl(serverHost, transferPort)
         val url = "$baseUrl/api/v1/transfers/init"
@@ -457,7 +504,7 @@ open class FileTransferClient(
             put("direction", direction)
         }.toString()
 
-        val token = getAuthToken(serverHost) ?: ""
+        val token = getAuthToken(serverHost, targetDeviceId) ?: ""
         val request = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $token")
@@ -466,7 +513,7 @@ open class FileTransferClient(
             .build()
 
         try {
-            clientForHost(serverHost).newCall(request).execute().use { response ->
+            clientForHost(serverHost, targetDeviceId).newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     SafeLog.w(TAG, "Transfer initialization failed: HTTP ${response.code}")
                     return@withContext null
@@ -492,6 +539,39 @@ open class FileTransferClient(
         transferPort: Int,
         file: File,
         onProgress: ((TransferProgress) -> Unit)? = null
+    ): TransferResult = uploadFileInternal(
+        serverHost = serverHost,
+        transferPort = transferPort,
+        file = file,
+        targetDeviceId = null,
+        onProgress = onProgress
+    )
+
+    open suspend fun uploadFile(
+        serverHost: String,
+        transferPort: Int,
+        file: File,
+        targetDeviceId: String?,
+        onProgress: ((TransferProgress) -> Unit)? = null
+    ): TransferResult {
+        if (targetDeviceId.isNullOrBlank()) {
+            return uploadFile(serverHost, transferPort, file, onProgress)
+        }
+        return uploadFileInternal(
+            serverHost = serverHost,
+            transferPort = transferPort,
+            file = file,
+            targetDeviceId = targetDeviceId,
+            onProgress = onProgress
+        )
+    }
+
+    private suspend fun uploadFileInternal(
+        serverHost: String,
+        transferPort: Int,
+        file: File,
+        targetDeviceId: String? = null,
+        onProgress: ((TransferProgress) -> Unit)? = null
     ): TransferResult = withContext(Dispatchers.IO) {
         val fileName = file.name
         val fileSize = file.length()
@@ -506,14 +586,14 @@ open class FileTransferClient(
         }
 
         // 1. Check duplicate
-        val dupResult = checkDuplicate(activeHost, activePort, fileName, sha256)
+        val dupResult = checkDuplicate(activeHost, activePort, fileName, sha256, targetDeviceId = targetDeviceId)
         if (dupResult.alreadyExists) {
             SafeLog.i(TAG, "File '$fileName' already exists on desktop core with matching SHA-256.")
             return@withContext TransferResult.Duplicate(fileName, sha256)
         }
 
         // 2. Initialize transfer session
-        val init = initTransfer(activeHost, activePort, fileName, fileSize, sha256, "UPLOAD")
+        val init = initTransfer(activeHost, activePort, fileName, fileSize, sha256, "UPLOAD", targetDeviceId = targetDeviceId)
             ?: return@withContext TransferResult.Error(null, "Failed to initialize upload session.")
         val transferId = init.first
         var resumeOffset = init.second
@@ -524,7 +604,7 @@ open class FileTransferClient(
 
         var activeRoute = initialRoute
         var activeBadge = initialBadge
-        val peerKey = targetDeviceIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: activeHost
+        val peerKey = resolveEffectiveTargetDeviceId(activeHost, targetDeviceId) ?: activeHost
         transportOrchestrator?.pinTransfer(transferId, peerKey, activeRoute, activeHost, activePort)
 
         var lastError: TransferResult.Error? = null
@@ -540,7 +620,9 @@ open class FileTransferClient(
                     if (isCancelledFor(transferId)) {
                         return@withContext TransferResult.Error(transferId, "Transfer cancelled")
                     }
-                    fallbackTargetProvider?.invoke(activeHost, activeRoute)?.let { (fbHost, fbPort) ->
+                    val fb = fallbackTargetForDeviceProvider?.invoke(activeHost, activeRoute, targetDeviceId)
+                        ?: fallbackTargetProvider?.invoke(activeHost, activeRoute)
+                    fb?.let { (fbHost, fbPort) ->
                         if (fbHost.isNotBlank() && (fbHost != activeHost || fbPort != activePort)) {
                             activeHost = fbHost
                             activePort = fbPort
@@ -553,7 +635,7 @@ open class FileTransferClient(
                     checkRelayQuotaPreflight(activeRoute, fileSize)?.let { quotaMsg ->
                         return@withContext TransferResult.Error(transferId, quotaMsg, 413)
                     }
-                    queryUploadResumeOffset(activeHost, activePort, transferId)?.let { serverOffset ->
+                    queryUploadResumeOffset(activeHost, activePort, transferId, targetDeviceId = targetDeviceId)?.let { serverOffset ->
                         resumeOffset = serverOffset.coerceIn(0L, fileSize)
                     }
                 }
@@ -602,7 +684,7 @@ open class FileTransferClient(
                     }
                 }
 
-                val token = getAuthToken(activeHost) ?: ""
+                val token = getAuthToken(activeHost, targetDeviceId) ?: ""
                 val reqBuilder = Request.Builder()
                     .url(uploadUrl)
                     .addHeader("Authorization", "Bearer $token")
@@ -617,7 +699,7 @@ open class FileTransferClient(
                 }
 
                 val request = reqBuilder.post(requestBody).build()
-                val call = clientForHost(activeHost).newCall(request)
+                val call = clientForHost(activeHost, targetDeviceId).newCall(request)
                 activeCall.set(call)
                 activeCallsById[transferId] = call
 
@@ -686,6 +768,7 @@ open class FileTransferClient(
         uri: Uri,
         fileName: String,
         fileSize: Long,
+        targetDeviceId: String? = null,
         onProgress: ((TransferProgress) -> Unit)? = null
     ): TransferResult = uploadUriStream(
         serverHost = serverHost,
@@ -693,6 +776,7 @@ open class FileTransferClient(
         fileName = fileName,
         fileSize = fileSize,
         streamOpener = { context.contentResolver.openInputStream(uri) },
+        targetDeviceId = targetDeviceId,
         onProgress = onProgress
     )
 
@@ -702,6 +786,7 @@ open class FileTransferClient(
         fileName: String,
         fileSize: Long,
         streamOpener: () -> InputStream?,
+        targetDeviceId: String? = null,
         onProgress: ((TransferProgress) -> Unit)? = null
     ): TransferResult = withContext(Dispatchers.IO) {
         var activeHost = serverHost
@@ -714,13 +799,13 @@ open class FileTransferClient(
             ?: return@withContext TransferResult.Error(null, "Unable to read URI stream for digest.")
 
         // Duplicate check
-        val dupResult = checkDuplicate(activeHost, activePort, fileName, sha256)
+        val dupResult = checkDuplicate(activeHost, activePort, fileName, sha256, targetDeviceId = targetDeviceId)
         if (dupResult.alreadyExists) {
             return@withContext TransferResult.Duplicate(fileName, sha256)
         }
 
         // Init transfer
-        val init = initTransfer(activeHost, activePort, fileName, fileSize, sha256, "UPLOAD")
+        val init = initTransfer(activeHost, activePort, fileName, fileSize, sha256, "UPLOAD", targetDeviceId = targetDeviceId)
             ?: return@withContext TransferResult.Error(null, "Failed to initialize upload session.")
         val transferId = init.first
         var resumeOffset = init.second
@@ -731,7 +816,7 @@ open class FileTransferClient(
 
         var activeRoute = initialRoute
         var activeBadge = initialBadge
-        val peerKey = targetDeviceIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: activeHost
+        val peerKey = resolveEffectiveTargetDeviceId(activeHost, targetDeviceId) ?: activeHost
         transportOrchestrator?.pinTransfer(transferId, peerKey, activeRoute, activeHost, activePort)
         var lastError: TransferResult.Error? = null
 
@@ -746,7 +831,9 @@ open class FileTransferClient(
                 if (isCancelledFor(transferId)) {
                     return@withContext TransferResult.Error(transferId, "Transfer cancelled")
                 }
-                fallbackTargetProvider?.invoke(activeHost, activeRoute)?.let { (fbHost, fbPort) ->
+                val fb = fallbackTargetForDeviceProvider?.invoke(activeHost, activeRoute, targetDeviceId)
+                    ?: fallbackTargetProvider?.invoke(activeHost, activeRoute)
+                fb?.let { (fbHost, fbPort) ->
                     if (fbHost.isNotBlank() && (fbHost != activeHost || fbPort != activePort)) {
                         activeHost = fbHost
                         activePort = fbPort
@@ -759,7 +846,7 @@ open class FileTransferClient(
                 checkRelayQuotaPreflight(activeRoute, fileSize)?.let { quotaMsg ->
                     return@withContext TransferResult.Error(transferId, quotaMsg, 413)
                 }
-                queryUploadResumeOffset(activeHost, activePort, transferId)?.let { serverOffset ->
+                queryUploadResumeOffset(activeHost, activePort, transferId, targetDeviceId = targetDeviceId)?.let { serverOffset ->
                     resumeOffset = serverOffset.coerceIn(0L, fileSize)
                 }
             }
@@ -810,7 +897,7 @@ open class FileTransferClient(
                 }
             }
 
-            val token = getAuthToken(activeHost) ?: ""
+            val token = getAuthToken(activeHost, targetDeviceId) ?: ""
             val reqBuilder = Request.Builder()
                 .url(uploadUrl)
                 .addHeader("Authorization", "Bearer $token")
@@ -825,7 +912,7 @@ open class FileTransferClient(
             }
 
             val request = reqBuilder.post(requestBody).build()
-            val call = clientForHost(activeHost).newCall(request)
+            val call = clientForHost(activeHost, targetDeviceId).newCall(request)
             activeCall.set(call)
             activeCallsById[transferId] = call
 
@@ -897,6 +984,7 @@ open class FileTransferClient(
         destinationFile: File,
         expectedSha256: String,
         resume: Boolean = true,
+        targetDeviceId: String? = null,
         onProgress: ((TransferProgress) -> Unit)? = null
     ): TransferResult = withContext(Dispatchers.IO) {
         val partFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
@@ -911,7 +999,7 @@ open class FileTransferClient(
         var resolvedRoutePair = resolveSocketRouteAndBadge(activeHost)
         var activeRoute = resolvedRoutePair.first
         var activeBadge = resolvedRoutePair.second
-        val peerKey = targetDeviceIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: activeHost
+        val peerKey = resolveEffectiveTargetDeviceId(activeHost, targetDeviceId) ?: activeHost
         transportOrchestrator?.pinTransfer(transferId, peerKey, activeRoute, activeHost, activePort)
 
         var lastError: TransferResult.Error? = null
@@ -930,7 +1018,9 @@ open class FileTransferClient(
                         partFile.delete()
                         return@withContext TransferResult.Error(transferId, "Transfer cancelled")
                     }
-                    fallbackTargetProvider?.invoke(activeHost, activeRoute)?.let { (fbHost, fbPort) ->
+                    val fb = fallbackTargetForDeviceProvider?.invoke(activeHost, activeRoute, targetDeviceId)
+                        ?: fallbackTargetProvider?.invoke(activeHost, activeRoute)
+                    fb?.let { (fbHost, fbPort) ->
                         if (fbHost.isNotBlank() && (fbHost != activeHost || fbPort != activePort)) {
                             activeHost = fbHost
                             activePort = fbPort
@@ -945,7 +1035,7 @@ open class FileTransferClient(
                 val baseUrl = getBaseUrl(activeHost, activePort)
                 val downloadUrl = "$baseUrl/api/v1/transfers/download/$transferId"
                 val resumeOffset = if (resume && partFile.exists()) partFile.length() else 0L
-                val token = getAuthToken(activeHost) ?: ""
+                val token = getAuthToken(activeHost, targetDeviceId) ?: ""
                 val reqBuilder = Request.Builder()
                     .url(downloadUrl)
                     .addHeader("Authorization", "Bearer $token")
@@ -957,7 +1047,7 @@ open class FileTransferClient(
                 }
 
             val request = reqBuilder.get().build()
-            val call = clientForHost(activeHost).newCall(request)
+            val call = clientForHost(activeHost, targetDeviceId).newCall(request)
             activeCall.set(call)
             activeCallsById[transferId] = call
 

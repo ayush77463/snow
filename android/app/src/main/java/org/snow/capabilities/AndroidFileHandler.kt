@@ -877,7 +877,55 @@ class AndroidFileHandler @JvmOverloads constructor(
                 put("relay_source_id", defaultSourcePeerId)
             }
         }
-        handleFileReceiveRequest(forwardData, serverHost = "relay", defaultTransferPort = 8766)
+        val primaryRes = handleFileReceiveRequest(forwardData, serverHost = "relay", defaultTransferPort = 8766)
+        if (primaryRes["status"] != "error") {
+            return@withContext primaryRes
+        }
+
+        // Fallback: serve cached clipboard preview images over relay when requested via clipboard_buffer_apply
+        val safeLeaf = File(derivedName).name
+        if (safeLeaf == derivedName && !derivedName.contains("..") && !derivedName.contains("/") && !derivedName.contains("\\")) {
+            val clipDir = ClipboardHandler.getClipboardCacheDir(context)
+            val clipFile = File(clipDir, safeLeaf)
+            val canonicalDir = runCatching { clipDir.canonicalFile }.getOrNull()
+            val canonicalFile = runCatching { clipFile.canonicalFile }.getOrNull()
+            if (canonicalDir != null && canonicalFile != null &&
+                canonicalFile.parentFile == canonicalDir &&
+                canonicalFile.exists() && canonicalFile.isFile && canonicalFile.length() > 0
+            ) {
+                val rc = relayClientProvider()
+                val effRelayPeer = (forwardData["relay_source_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: rc?.targetPeerId?.trim()?.takeIf { it.isNotBlank() }
+                    ?: ""
+                if (rc != null && rc.isSessionAndTunnelVerified() && effRelayPeer.isNotBlank()) {
+                    val txId = (forwardData["transfer_id"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "cliprf_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                    val sha = FileTransferClient.computeSha256(canonicalFile)
+                    val relayRes = rc.sendFileViaRelay(
+                        targetPeerId = effRelayPeer,
+                        sourceFile = canonicalFile,
+                        transferId = txId,
+                        kind = "clipboard_image",
+                        fileName = canonicalFile.name,
+                        sha256 = sha
+                    )
+                    val st = (relayRes["status"] as? String)?.lowercase().orEmpty()
+                    if (st == "ok" || st == "accepted" || st == "success") {
+                        return@withContext mapOf(
+                            "status" to "success",
+                            "transfer_id" to txId,
+                            "file_name" to canonicalFile.name,
+                            "bytes_uploaded" to canonicalFile.length(),
+                            "sha256" to sha,
+                            "transport" to "remote_relay",
+                            "route_badge" to "Remote • Uses Data",
+                            "relay_staged" to true
+                        )
+                    }
+                }
+            }
+        }
+        primaryRes
     }
 
     /**

@@ -259,7 +259,10 @@ class AndroidCapabilityDispatcher(
                 }
             }
             "launch_app" -> {
-                if (!ClipboardHandler.isAppInForeground && !ActionNotificationHelper.canPostNotifications(context)) {
+                if (!ClipboardHandler.isAppInForeground &&
+                    !appLauncherHandler.canLaunchFromBackgroundOverlay() &&
+                    !ActionNotificationHelper.canPostNotifications(context)
+                ) {
                     return mapOf(
                         "success" to false,
                         "status" to "FOREGROUND_REQUIRED",
@@ -666,8 +669,10 @@ class AndroidCapabilityDispatcher(
             "desktop_file_stage_download", "file_stage_download" -> {
                 val handler = stageDownloadHandler
                 if (handler != null) {
-                    val srcId = (data?.get("relay_source_id") as? String)?.trim()
-                        ?: (data?.get("device_id") as? String)?.trim()
+                    val srcId = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: (data?.get("peer_device_id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: (data?.get("origin_device_id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: (data?.get("device_id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
                         ?: serverHost
                     handler.invoke(srcId, data ?: emptyMap())
                 } else {
@@ -768,9 +773,10 @@ class AndroidCapabilityDispatcher(
             return Pair(mapOf("status" to "success", "ignored_echo" to true), null)
         }
         val sourceCaller = (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+            ?: (data?.get("peer_device_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
             ?: originDeviceId?.takeIf { it.isNotBlank() }
             ?: serverHost
-        if (repo != null && repo.hasSeenClipboardEvent(eventId, originDeviceId)) {
+        if (repo != null && repo.isClipboardEventSeen(eventId, originDeviceId ?: sourceCaller)) {
             SafeLog.i(TAG, "Suppressed duplicate inbound clipboard_push (event=$eventId, origin=$originDeviceId).")
             return Pair(mapOf("status" to "success", "ignored_duplicate" to true), null)
         }
@@ -854,12 +860,16 @@ class AndroidCapabilityDispatcher(
 
             if (dlRes == null) {
                 if (!isRelayCtx && transferClient != null && !transferId.isNullOrBlank() && serverHost.isNotBlank()) {
+                    val dlTargetId = (data?.get("peer_device_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                        ?: (data?.get("relay_source_id") as? String)?.trim()?.takeIf { it.isNotBlank() }
+                        ?: originDeviceId?.takeIf { it.isNotBlank() }
                     dlRes = transferClient.downloadFile(
                         serverHost = serverHost,
                         transferPort = transferPort,
                         transferId = transferId,
                         destinationFile = localFile,
-                        expectedSha256 = sha256
+                        expectedSha256 = sha256,
+                        targetDeviceId = dlTargetId
                     )
                 }
                 if (dlRes !is FileTransferClient.TransferResult.Success && !transferId.isNullOrBlank() && rc != null && rc.isSessionAndTunnelVerified()) {
@@ -897,6 +907,29 @@ class AndroidCapabilityDispatcher(
             }
             return try {
                 val resolvedMime = if (ext == "jpg") "image/jpeg" else "image/png"
+                val effSha = sha256.ifBlank { dlRes.sha256 }
+                val computedCanonical = CanonicalImageDigest.computeFromFile(dlRes.file)
+                    ?: (data?.get("canonical_sha256") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                val itemId = (data?.get("item_id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: eventId.ifBlank { "cb_${effSha.take(16)}" }
+                val effectiveOrigin = originDeviceId?.takeIf { it.isNotBlank() } ?: sourceCaller
+
+                // Record dedup & cache preview BEFORE writing system clipboard so listeners never echo it
+                repo?.recordIncomingClipboardImageSha256(effSha, computedCanonical)
+                repo?.markClipboardEventSeen(eventId.ifBlank { itemId }, effectiveOrigin)
+                repo?.cacheAndStoreIncomingClipboardImage(
+                    itemId = itemId,
+                    sourceFile = dlRes.file,
+                    ext = ext,
+                    sourceDevice = sourceCaller,
+                    sizeBytes = dlRes.file.length(),
+                    eventId = eventId.ifBlank { itemId },
+                    seq = seq,
+                    originDeviceId = effectiveOrigin,
+                    sha256 = effSha,
+                    mimeType = resolvedMime
+                )
+
                 if (imageClipApplierOverride != null) {
                     withContext(Dispatchers.Main) {
                         imageClipApplierOverride.invoke(dlRes.file, resolvedMime)
@@ -924,16 +957,10 @@ class AndroidCapabilityDispatcher(
                         isUserInitiated = isUserInitiated
                     )
                 }
-                val computedCanonical = CanonicalImageDigest.computeFromFile(dlRes.file)
-                    ?: (data?.get("canonical_sha256") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-                repo?.recordIncomingClipboardImageSha256(
-                    sha256.ifBlank { dlRes.sha256 },
-                    computedCanonical
-                )
                 if (seq > 0L && eventId.isNotBlank()) {
                     repo?.sendClipboardAck(seq, eventId)
                 }
-                repo?.onInboundPeerClipboardEvent(sourceCaller, "clipboard_push", data ?: emptyMap())
+                repo?.onInboundPeerClipboardEvent(sourceCaller, "clipboard_push", data ?: emptyMap(), skipSeenCheck = true)
                 SafeLog.i(TAG, "Pushed image to Android clipboard via FileProvider ($resolvedMime).")
                 Pair(mapOf("status" to "success", "type" to "image"), null)
             } catch (e: Exception) {
@@ -949,15 +976,18 @@ class AndroidCapabilityDispatcher(
                 SnowError(code = ErrorCode.INVALID_PAYLOAD, message = "Clipboard text missing or exceeds 64 KiB limit.")
             )
         }
+        val effectiveOrigin = originDeviceId?.takeIf { it.isNotBlank() } ?: sourceCaller
+        // Record dedup BEFORE writing system clipboard so OnPrimaryClipChangedListener cannot echo it
+        repo?.recordIncomingClipboardText(text)
+        repo?.markClipboardEventSeen(eventId, effectiveOrigin)
         val effectiveClipboard = clipboardHandlerOverride ?: clipboardHandler
         val res = effectiveClipboard.pushClipboard(text)
         return if (res["status"] == "success" || res["success"] == true) {
             try {
-                repo?.recordIncomingClipboardText(text)
                 if (seq > 0L && eventId.isNotBlank()) {
                     repo?.sendClipboardAck(seq, eventId)
                 }
-                repo?.onInboundPeerClipboardEvent(sourceCaller, "clipboard_push", data ?: emptyMap())
+                repo?.onInboundPeerClipboardEvent(sourceCaller, "clipboard_push", data ?: emptyMap(), skipSeenCheck = true)
             } catch (_: Exception) {}
             Pair(res, null)
         } else {
@@ -1057,7 +1087,12 @@ class AndroidCapabilityDispatcher(
         audioVolumeSetterOverride?.let { override ->
             return override.invoke(normStream, levelPercent.coerceIn(0, 100))
         }
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val appCtx = try {
+            context.applicationContext ?: context
+        } catch (_: Throwable) {
+            context
+        }
+        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             ?: return mapOf("status" to "error", "error" to "AUDIO_UNAVAILABLE", "message" to "AudioManager is unavailable.")
         val streamType = when (normStream) {
             "ring" -> AudioManager.STREAM_RING
@@ -1065,11 +1100,12 @@ class AndroidCapabilityDispatcher(
             "notification" -> AudioManager.STREAM_NOTIFICATION
             else -> AudioManager.STREAM_MUSIC
         }
+        val uiFlags = if (ClipboardHandler.isAppInForeground) AudioManager.FLAG_SHOW_UI else 0
         return try {
             val bounded = levelPercent.coerceIn(0, 100)
             val maxVol = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
             val targetIdx = kotlin.math.round((bounded * maxVol) / 100.0).toInt().coerceIn(0, maxVol)
-            am.setStreamVolume(streamType, targetIdx, AudioManager.FLAG_SHOW_UI)
+            am.setStreamVolume(streamType, targetIdx, uiFlags)
             mapOf(
                 "status" to "success",
                 "success" to true,
@@ -1129,7 +1165,12 @@ class AndroidCapabilityDispatcher(
                         )
                     )
                 }
-                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val appCtx = try {
+                    context.applicationContext ?: context
+                } catch (_: Throwable) {
+                    context
+                }
+                val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                     ?: return Pair(null, SnowError(code = ErrorCode.INTERNAL_ERROR, message = "AudioManager unavailable."))
                 val targetConst = when (modeRaw) {
                     "normal" -> AudioManager.RINGER_MODE_NORMAL

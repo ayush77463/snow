@@ -723,6 +723,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
     internal var tokenStorageOverrideForTest: org.snow.security.TokenStorage? = null
     internal var certPinStorageOverrideForTest: org.snow.security.CertPinStorage? = null
     internal var peerHostCertStorageOverrideForTest: org.snow.security.PeerHostCertStorage? = null
+    internal var peerHostTokenStorageOverrideForTest: org.snow.security.TokenStorage? = null
 
     internal val activeTokenStorage: org.snow.security.TokenStorage
         get() = tokenStorageOverrideForTest ?: tokenStorage
@@ -730,6 +731,47 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         get() = certPinStorageOverrideForTest ?: certPinStorage
     internal val activePeerHostCertStorage: org.snow.security.PeerHostCertStorage
         get() = peerHostCertStorageOverrideForTest ?: org.snow.security.EncryptedFilePeerHostCertStorage(appContext)
+
+    internal fun activePeerHostTokenStorageOrNull(): org.snow.security.TokenStorage? {
+        peerHostTokenStorageOverrideForTest?.let { return it }
+        serviceRef?.peerHostTokenStorageOverrideForTest?.let { return it }
+        if (tokenStorageOverrideForTest != null) return null
+        return runCatching {
+            SharedPreferencesTokenStorage(
+                appContext,
+                prefName = SharedPreferencesTokenStorage.PEER_HOST_PREFS_NAME
+            )
+        }.getOrNull()
+    }
+
+    internal fun persistMutualPeerCredentials(
+        peerDeviceId: String,
+        authToken: String?,
+        certFingerprint: String? = null,
+        peerSnowId: String? = null
+    ) {
+        val cleanId = peerDeviceId.trim()
+        if (cleanId.isEmpty()) return
+        val cleanSnow = peerSnowId?.trim()?.uppercase()?.takeIf {
+            it.isNotBlank() && !it.equals(cleanId, ignoreCase = true)
+        }
+        val tok = authToken?.trim()?.takeIf { it.isNotBlank() }
+        if (tok != null) {
+            activeTokenStorage.saveTokenForDevice(cleanId, tok)
+            activePeerHostTokenStorageOrNull()?.saveTokenForDevice(cleanId, tok)
+            if (cleanSnow != null) {
+                activeTokenStorage.saveTokenForDevice(cleanSnow, tok)
+                activePeerHostTokenStorageOrNull()?.saveTokenForDevice(cleanSnow, tok)
+            }
+        }
+        val cleanFp = certFingerprint?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase()
+        if (cleanFp != null && cleanFp.length == 64 && cleanFp.all { it in '0'..'9' || it in 'A'..'F' }) {
+            activeCertPinStorage.pinFingerprintForDevice(cleanId, cleanFp)
+            if (cleanSnow != null) {
+                activeCertPinStorage.pinFingerprintForDevice(cleanSnow, cleanFp)
+            }
+        }
+    }
 
     val safFolderManager: SafFolderManager by lazy { SafFolderManager(appContext) }
     val pairingFlow: PairingFlow by lazy { PairingFlow(identity, activeTokenStorage) }
@@ -950,10 +992,33 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             targetHostDeviceLookup = { host ->
                 resolveDeviceIdForHost(host)
             }
+            targetDeviceTokenLookup = { devId ->
+                resolveTransferTokenForDevice(devId)
+            }
             onTransferSessionStarted = { tid, fname, dir, host ->
                 onTransferSessionStartedFromClient(tid, fname, dir, host)
             }
         }
+    }
+
+    internal fun resolveTransferTokenForDevice(deviceId: String): String? {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return null
+        activeTokenStorage.getTokenForDevice(cleanId)?.takeIf { it.isNotBlank() }?.let { return it }
+        activePeerHostTokenStorageOrNull()?.getTokenForDevice(cleanId)?.takeIf { it.isNotBlank() }?.let { return it }
+        val savedMatch = _savedDevices.value.firstOrNull {
+            it.deviceId.equals(cleanId, ignoreCase = true) ||
+                (!it.snowId.isNullOrBlank() && it.snowId.equals(cleanId, ignoreCase = true))
+        }
+        savedMatch?.deviceId?.takeIf { !it.equals(cleanId, ignoreCase = true) }?.let { altId ->
+            activeTokenStorage.getTokenForDevice(altId)?.takeIf { it.isNotBlank() }?.let { return it }
+            activePeerHostTokenStorageOrNull()?.getTokenForDevice(altId)?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        savedMatch?.snowId?.takeIf { it.isNotBlank() && !it.equals(cleanId, ignoreCase = true) }?.let { sid ->
+            activeTokenStorage.getTokenForDevice(sid)?.takeIf { it.isNotBlank() }?.let { return it }
+            activePeerHostTokenStorageOrNull()?.getTokenForDevice(sid)?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
     }
 
     internal fun resolveDeviceIdForHost(serverHost: String): String? {
@@ -984,12 +1049,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
         val devId = matchedSess?.deviceId ?: matchedSaved?.deviceId
         if (!devId.isNullOrBlank()) {
-            activeTokenStorage.getTokenForDevice(devId)?.takeIf { it.isNotBlank() }?.let { return it }
-            val peerHostTokens = SharedPreferencesTokenStorage(
-                appContext,
-                prefName = SharedPreferencesTokenStorage.PEER_HOST_PREFS_NAME
-            )
-            peerHostTokens.getTokenForDevice(devId)?.takeIf { it.isNotBlank() }?.let { return it }
+            resolveTransferTokenForDevice(devId)?.let { return it }
         }
         return null
     }
@@ -1313,6 +1373,11 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         return prefs.getString("head_name_${networkId.trim().uppercase()}", "")?.trim().orEmpty()
     }
 
+    fun getStoredHeadEpoch(networkId: String): Long {
+        val prefs = appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE)
+        return prefs.getLong("head_epoch_${networkId.trim().uppercase()}", 0L)
+    }
+
     fun getStoredNetworkLinks(networkId: String): List<SnowNetworkLinkSummary> {
         val cleanNet = networkId.trim().uppercase()
         if (!cleanNet.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))) return emptyList()
@@ -1407,16 +1472,30 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         headDeviceId: String? = null,
         headSnowId: String? = null,
         headDeviceName: String? = null,
-        approvalPolicy: String? = null
+        approvalPolicy: String? = null,
+        headEpoch: Long? = null
     ) {
         val cleanNet = networkId.trim().uppercase()
         if (!cleanNet.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))) return
         val prefs = appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE)
+        val curEpoch = prefs.getLong("head_epoch_$cleanNet", 0L)
+        val curHead = prefs.getString("head_dev_$cleanNet", "")?.trim().orEmpty()
+        val incomingHead = headDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val allowHeadUpdate = incomingHead != null && (
+            curHead.isBlank() ||
+                (headEpoch != null && headEpoch >= curEpoch) ||
+                (headEpoch == null && curEpoch == 0L)
+            )
         prefs.edit().apply {
             networkName?.trim()?.takeIf { it.isNotBlank() }?.let { putString("name_$cleanNet", it) }
-            headDeviceId?.trim()?.takeIf { it.isNotBlank() }?.let { putString("head_dev_$cleanNet", it) }
-            headSnowId?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { putString("head_snow_$cleanNet", it) }
-            headDeviceName?.trim()?.takeIf { it.isNotBlank() }?.let { putString("head_name_$cleanNet", it) }
+            if (allowHeadUpdate) {
+                putString("head_dev_$cleanNet", incomingHead)
+                headSnowId?.trim()?.uppercase()?.takeIf { it.isNotBlank() }?.let { putString("head_snow_$cleanNet", it) }
+                headDeviceName?.trim()?.takeIf { it.isNotBlank() }?.let { putString("head_name_$cleanNet", it) }
+                if (headEpoch != null && headEpoch >= curEpoch) {
+                    putLong("head_epoch_$cleanNet", headEpoch)
+                }
+            }
             approvalPolicy?.trim()?.takeIf { it.isNotBlank() }?.let { putString("policy_$cleanNet", normalizeApprovalPolicy(it)) }
         }.apply()
     }
@@ -1533,7 +1612,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         headDeviceName: String? = null,
         approvalPolicy: String? = null,
         members: List<Map<String, Any?>> = emptyList(),
-        linkedNetworks: List<Map<String, Any?>> = emptyList()
+        linkedNetworks: List<Map<String, Any?>> = emptyList(),
+        headEpoch: Long? = null
     ) {
         val cleanNet = networkId.trim().uppercase()
         if (!cleanNet.matches(Regex("^SNW-NET-[A-Z0-9]{8}$"))) return
@@ -1543,7 +1623,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             headDeviceId = headDeviceId,
             headSnowId = headSnowId,
             headDeviceName = headDeviceName,
-            approvalPolicy = approvalPolicy
+            approvalPolicy = approvalPolicy,
+            headEpoch = headEpoch
         )
         for (rawLnk in linkedNetworks) {
             val peerNet = (rawLnk["peer_network_id"] as? String)?.trim()?.uppercase().orEmpty()
@@ -1680,24 +1761,48 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 val membersList = (data["members"] as? List<*>)?.mapNotNull { it as? Map<String, Any?> }.orEmpty()
                 @Suppress("UNCHECKED_CAST")
                 val linksList = (data["linked_networks"] as? List<*>)?.mapNotNull { it as? Map<String, Any?> }.orEmpty()
+                val remoteEpoch = (data["head_epoch"] as? Number)?.toLong()
+                val remoteHead = (data["head_device_id"] as? String)?.trim().orEmpty()
+                val localEpochBefore = getStoredHeadEpoch(netId)
+                val localHeadBefore = getStoredHeadDeviceId(netId)
                 applyNonCredentialNetworkRoster(
                     networkId = netId,
                     networkName = data["network_name"] as? String,
-                    headDeviceId = data["head_device_id"] as? String,
+                    headDeviceId = remoteHead.ifBlank { null },
                     headSnowId = data["head_snow_id"] as? String,
                     headDeviceName = data["head_device_name"] as? String,
                     approvalPolicy = data["approval_policy"] as? String,
                     members = membersList,
-                    linkedNetworks = linksList
+                    linkedNetworks = linksList,
+                    headEpoch = remoteEpoch
                 )
+                if (localEpochBefore > 0L && (remoteEpoch ?: 0L) < localEpochBefore &&
+                    localHeadBefore.isNotBlank() && !remoteHead.equals(localHeadBefore, ignoreCase = true)
+                ) {
+                    val pushPayload = mapOf(
+                        "network_id" to netId,
+                        "new_head_device_id" to localHeadBefore,
+                        "new_head_snow_id" to getStoredHeadSnowId(netId),
+                        "new_head_device_name" to getStoredHeadDeviceName(netId),
+                        "head_epoch" to localEpochBefore
+                    )
+                    sendToActivePeerOrRelay("network_head_transfer", pushPayload, targetDeviceId = callerDeviceId) {}
+                }
                 refreshRelayRoutingAsync()
-                mapOf("status" to "success", "action" to "network_roster_sync", "network_id" to netId) to null
+                mapOf(
+                    "status" to "success",
+                    "action" to "network_roster_sync",
+                    "network_id" to netId,
+                    "head_device_id" to getStoredHeadDeviceId(netId),
+                    "head_epoch" to getStoredHeadEpoch(netId)
+                ) to null
             }
             "network_head_transfer" -> {
                 val netId = (data["network_id"] as? String)?.trim()?.uppercase().orEmpty()
                 val newHeadDev = (data["new_head_device_id"] as? String)?.trim().orEmpty()
                 val newHeadSnow = (data["new_head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
                 val newHeadName = (data["new_head_device_name"] as? String)?.trim().orEmpty()
+                val incomingEpoch = (data["head_epoch"] as? Number)?.toLong()
                 if (!netId.matches(Regex("^SNW-NET-[A-Z0-9]{8}$")) || newHeadDev.isEmpty()) {
                     return null to org.snow.protocol.SnowError(org.snow.protocol.ErrorCode.INVALID_PAYLOAD, "Requires network_id and new_head_device_id.")
                 }
@@ -1706,18 +1811,45 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     return null to org.snow.protocol.SnowError(org.snow.protocol.ErrorCode.UNAUTHORIZED, "Head transfer rejected for non-member network.")
                 }
                 val curHead = getStoredHeadDeviceId(netId)
-                if (curHead.isNotBlank() && !curHead.equals(callerDeviceId, ignoreCase = true) && !callerDeviceId.equals(identity.deviceId, ignoreCase = true)) {
+                val curEpoch = getStoredHeadEpoch(netId)
+                if (incomingEpoch != null && incomingEpoch < curEpoch) {
+                    return mapOf(
+                        "status" to "success",
+                        "action" to "network_head_transfer",
+                        "network_id" to netId,
+                        "head_device_id" to curHead.ifBlank { newHeadDev },
+                        "head_epoch" to curEpoch,
+                        "stale_ignored" to true
+                    ) to null
+                }
+                if (curHead.isNotBlank() &&
+                    !curHead.equals(callerDeviceId, ignoreCase = true) &&
+                    !callerDeviceId.equals(identity.deviceId, ignoreCase = true) &&
+                    (incomingEpoch == null || incomingEpoch <= curEpoch)
+                ) {
                     return null to org.snow.protocol.SnowError(org.snow.protocol.ErrorCode.UNAUTHORIZED, "Only the current Network Head may transfer Head authority.")
+                }
+                val nextEpoch = if (newHeadDev.equals(curHead, ignoreCase = true) && incomingEpoch == curEpoch) {
+                    curEpoch
+                } else {
+                    maxOf(incomingEpoch ?: (curEpoch + 1L), curEpoch + 1L)
                 }
                 persistNetworkMetadata(
                     networkId = netId,
                     headDeviceId = newHeadDev,
                     headSnowId = newHeadSnow.ifBlank { null },
-                    headDeviceName = newHeadName.ifBlank { null }
+                    headDeviceName = newHeadName.ifBlank { null },
+                    headEpoch = nextEpoch
                 )
                 syncNetworksStateFromLocalData()
                 refreshRelayRoutingAsync()
-                mapOf("status" to "success", "action" to "network_head_transfer", "network_id" to netId, "head_device_id" to newHeadDev) to null
+                mapOf(
+                    "status" to "success",
+                    "action" to "network_head_transfer",
+                    "network_id" to netId,
+                    "head_device_id" to newHeadDev,
+                    "head_epoch" to nextEpoch
+                ) to null
             }
             "network_link_revoke" -> {
                 val localNet = (data["local_network_id"] as? String)?.trim()?.uppercase().orEmpty()
@@ -1773,11 +1905,13 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             onComplete?.invoke(false, "Selected device is not an active member of $cleanNet.")
             return
         }
+        val nextEpoch = getStoredHeadEpoch(cleanNet) + 1L
         persistNetworkMetadata(
             networkId = cleanNet,
             headDeviceId = memberMatch.deviceId,
             headSnowId = memberMatch.snowId.orEmpty(),
-            headDeviceName = memberMatch.deviceName
+            headDeviceName = memberMatch.deviceName,
+            headEpoch = nextEpoch
         )
         syncNetworksStateFromLocalData()
         refreshRelayRoutingAsync()
@@ -1785,8 +1919,19 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             "network_id" to cleanNet,
             "new_head_device_id" to memberMatch.deviceId,
             "new_head_snow_id" to (memberMatch.snowId ?: ""),
-            "new_head_device_name" to memberMatch.deviceName
+            "new_head_device_name" to memberMatch.deviceName,
+            "head_epoch" to nextEpoch
         )
+        val broadcastMembers = _savedDevices.value.filter {
+            !it.relationship.equals("direct_peer", ignoreCase = true) &&
+                !it.relationship.equals("external_network", ignoreCase = true) &&
+                it.networkId.equals(cleanNet, ignoreCase = true) &&
+                !it.deviceId.equals(memberMatch.deviceId, ignoreCase = true) &&
+                !it.deviceId.equals(identity.deviceId, ignoreCase = true)
+        }
+        broadcastMembers.forEach { otherMember ->
+            sendToActivePeerOrRelay("network_head_transfer", transferPayload, targetDeviceId = otherMember.deviceId) {}
+        }
         val sent = sendToActivePeerOrRelay("network_head_transfer", transferPayload, targetDeviceId = memberMatch.deviceId) { resp ->
             repoScope.launch(Dispatchers.Main) {
                 if (resp.isSuccess) {
@@ -1877,20 +2022,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         appContext.getSharedPreferences("snow_network_memberships", Context.MODE_PRIVATE)
             .edit().putString("policy_$cleanNet", normPolicy).apply()
         syncNetworksStateFromLocalData()
-        sendToActivePeerOrRelay(
-            "network_policy_update",
-            mapOf("network_id" to cleanNet, "approval_policy" to normPolicy)
-        ) { resp ->
-            repoScope.launch(Dispatchers.Main) {
-                if (resp.isSuccess) {
-                    refreshNetworksAndProposals()
-                    onComplete?.invoke(true, "Policy updated to $normPolicy.")
-                } else {
-                    val err = resp.error?.message ?: "Updated locally; remote sync skipped."
-                    onComplete?.invoke(true, err)
-                }
-            }
-        }
+        onComplete?.invoke(true, "Single-Head control is active for $cleanNet.")
     }
 
     fun createMembershipProposal(
@@ -1958,6 +2090,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
 
     fun refreshNetworksAndProposals() {
         syncNetworksStateFromLocalData()
+        if (_pendingMembershipProposals.value.isNotEmpty()) {
+            _pendingMembershipProposals.value = emptyList()
+            syncMergedPendingApprovals()
+        }
         if (_uiConnectionState.value != ConnectionState.CONNECTED && resolveTargetPeerContext() == null) {
             return
         }
@@ -1973,6 +2109,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     val headDev = (m["head_device_id"] as? String)?.trim().orEmpty()
                     val headSnow = (m["head_snow_id"] as? String)?.trim()?.uppercase().orEmpty()
                     val headName = (m["head_device_name"] as? String)?.trim().orEmpty()
+                    val remoteEpoch = (m["head_epoch"] as? Number)?.toLong()
+                    val localEpochBefore = getStoredHeadEpoch(nid)
+                    val localHeadBefore = getStoredHeadDeviceId(nid)
                     val memberIds = (m["members"] as? List<*>)?.mapNotNull {
                         when (it) {
                             is Map<*, *> -> (it["device_id"] as? String)?.trim()
@@ -1991,16 +2130,28 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                             status = (lm["status"] as? String)?.trim()?.uppercase() ?: "ACTIVE"
                         )
                     }.orEmpty()
-                    persistNetworkMetadata(nid, netName, headDev, headSnow, headName, pol)
+                    persistNetworkMetadata(nid, netName, headDev, headSnow, headName, pol, headEpoch = remoteEpoch)
+                    if (localEpochBefore > 0L && (remoteEpoch ?: 0L) < localEpochBefore &&
+                        localHeadBefore.isNotBlank() && !headDev.equals(localHeadBefore, ignoreCase = true)
+                    ) {
+                        val pushPayload = mapOf(
+                            "network_id" to nid,
+                            "new_head_device_id" to localHeadBefore,
+                            "new_head_snow_id" to getStoredHeadSnowId(nid),
+                            "new_head_device_name" to getStoredHeadDeviceName(nid),
+                            "head_epoch" to localEpochBefore
+                        )
+                        sendToActivePeerOrRelay("network_head_transfer", pushPayload) {}
+                    }
                     for (lnk in rawLinks) saveOrUpdateNetworkLink(nid, lnk)
                     SnowNetworkSummary(
                         networkId = nid,
                         approvalPolicy = pol,
                         memberDeviceIds = memberIds,
                         networkName = netName.ifBlank { getStoredNetworkName(nid) },
-                        headDeviceId = headDev.ifBlank { getStoredHeadDeviceId(nid) },
-                        headSnowId = headSnow.ifBlank { getStoredHeadSnowId(nid) },
-                        headDeviceName = headName.ifBlank { getStoredHeadDeviceName(nid) },
+                        headDeviceId = getStoredHeadDeviceId(nid).ifBlank { headDev },
+                        headSnowId = getStoredHeadSnowId(nid).ifBlank { headSnow },
+                        headDeviceName = getStoredHeadDeviceName(nid).ifBlank { headName },
                         linkedNetworks = rawLinks.ifEmpty { getStoredNetworkLinks(nid).filter { it.status.equals("ACTIVE", true) } }
                     )
                 }
@@ -2008,29 +2159,6 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     persistNetworkIdsSet((getAllEffectiveNetworkIds() + parsedNets.map { it.networkId }).distinct())
                     _networksState.value = parsedNets
                 }
-            }
-        }
-        sendToActivePeerOrRelay("network_proposals_list", emptyMap()) { resp ->
-            if (resp.isSuccess) {
-                val container = (resp.payload?.get("data") as? Map<*, *>) ?: resp.payload
-                val rawProps = container?.get("proposals") as? List<*> ?: emptyList<Any>()
-                val parsedProps = rawProps.mapNotNull { entry ->
-                    val m = entry as? Map<*, *> ?: return@mapNotNull null
-                    val pid = (m["proposal_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    PendingMembershipProposal(
-                        proposalId = pid,
-                        networkId = (m["network_id"] as? String)?.trim()?.uppercase().orEmpty(),
-                        candidateDeviceId = (m["candidate_device_id"] as? String)?.trim().orEmpty(),
-                        candidateName = (m["candidate_name"] as? String)?.trim().orEmpty(),
-                        candidateSnowId = (m["candidate_snow_id"] as? String)?.trim()?.uppercase().orEmpty(),
-                        sponsorDeviceId = (m["sponsor_device_id"] as? String)?.trim().orEmpty(),
-                        sponsorName = (m["sponsor_name"] as? String)?.trim().orEmpty(),
-                        approvalPolicy = (m["approval_policy"] as? String)?.trim()?.lowercase() ?: "all_members",
-                        createdAt = (m["created_at"] as? String).orEmpty()
-                    )
-                }
-                _pendingMembershipProposals.value = parsedProps
-                syncMergedPendingApprovals()
             }
         }
     }
@@ -2451,15 +2579,17 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         val cleanId = event.peerDeviceId.trim()
         if (cleanId.isEmpty()) return
         val existingTok = activeTokenStorage.getTokenForDevice(cleanId)
-        if (existingTok.isNullOrBlank() && !event.authToken.isNullOrBlank()) {
-            activeTokenStorage.saveTokenForDevice(cleanId, event.authToken)
+        val effToken = if (existingTok.isNullOrBlank() || event.isNewPairing) {
+            event.authToken?.takeIf { it.isNotBlank() } ?: existingTok
+        } else {
+            existingTok
         }
-        val cleanPeerFp = event.peerCertFingerprint?.replace(":", "")?.replace(" ", "")?.trim()?.uppercase()
-        if (cleanPeerFp != null && cleanPeerFp.length == 64 && cleanPeerFp.all { it in '0'..'9' || it in 'A'..'F' }) {
-            if (activeCertPinStorage.getPinnedFingerprintForDevice(cleanId) == null) {
-                activeCertPinStorage.pinFingerprintForDevice(cleanId, cleanPeerFp)
-            }
-        }
+        persistMutualPeerCredentials(
+            peerDeviceId = cleanId,
+            authToken = effToken,
+            certFingerprint = event.peerCertFingerprint,
+            peerSnowId = event.peerSnowId
+        )
         val isPhone = event.peerDeviceType.equals("android", ignoreCase = true) ||
             event.peerDeviceType.equals("phone", ignoreCase = true)
         val effTransferPort = if (event.transferPort > 0) {
@@ -2526,8 +2656,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
 
         // 1. Outbound WebSocket client session
         val activeClient = serviceRef?.client
-        val clientConn = _connectionState.value
-        val clientAuth = _authState.value as? AuthState.Authenticated
+        val clientConn = activeClient?.connectionState?.value ?: _connectionState.value
+        val clientAuth = (activeClient?.authState?.value as? AuthState.Authenticated)
+            ?: (_authState.value as? AuthState.Authenticated)
         if (clientConn == ConnectionState.CONNECTED && clientAuth != null) {
             val outId = clientAuth.peerDeviceId?.trim()?.takeIf { it.isNotBlank() }
                 ?: activeClient?.activeTargetDeviceId()?.takeIf { it.isNotBlank() }
@@ -2554,6 +2685,40 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 networkId = clientAuth.peerNetworkId ?: savedMatch?.networkId ?: getEffectiveNetworkId(),
                 transportKind = "outbound",
                 isInbound = false
+            )
+        }
+
+        // 1b. Secondary pooled outbound WebSocket client sessions (multi-peer B<->A + B<->C)
+        serviceRef?.peerClients?.forEach { (poolKey, pWs) ->
+            val pAuth = pWs.authState.value as? AuthState.Authenticated ?: return@forEach
+            if (pWs.connectionState.value != ConnectionState.CONNECTED) return@forEach
+            val pOutId = pAuth.peerDeviceId?.trim()?.takeIf { it.isNotBlank() }
+                ?: pWs.activeTargetDeviceId()?.takeIf { it.isNotBlank() }
+                ?: poolKey
+            val pSaved = _savedDevices.value.firstOrNull {
+                it.deviceId.equals(pOutId, ignoreCase = true) ||
+                    (!pAuth.peerSnowId.isNullOrBlank() && it.snowId.equals(pAuth.peerSnowId, ignoreCase = true))
+            }
+            val pRawType = pAuth.peerDeviceType?.trim()?.lowercase()
+                ?: pSaved?.deviceType?.trim()?.lowercase()
+                ?: if (pWs.currentTargetPort == org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT) "phone" else "pc"
+            val pIsPhone = pRawType == "android" || pRawType == "phone"
+            val pTransferPort = pSaved?.transferPort?.takeIf { it > 0 }
+                ?: if (pIsPhone) org.snow.network.AndroidPeerHostManager.DEFAULT_MEDIA_PORT else 8766
+            map.putIfAbsent(
+                pOutId,
+                ConnectedPeerSession(
+                    deviceId = pOutId,
+                    deviceName = pAuth.peerDeviceName?.takeIf { it.isNotBlank() } ?: pSaved?.deviceName ?: "Connected Peer",
+                    deviceType = if (pIsPhone) "phone" else "pc",
+                    snowId = pAuth.peerSnowId ?: pSaved?.snowId,
+                    host = pWs.currentTargetHost.takeIf { it.isNotBlank() } ?: pSaved?.host.orEmpty(),
+                    port = pWs.currentTargetPort,
+                    transferPort = pTransferPort,
+                    networkId = pAuth.peerNetworkId ?: pSaved?.networkId ?: getEffectiveNetworkId(),
+                    transportKind = "outbound",
+                    isInbound = false
+                )
             )
         }
 
@@ -2630,10 +2795,13 @@ class SnowUiRepository private constructor(private val appContext: Context) {
     ): ConnectionState {
         val base = resolveUiConnectionState(transport, auth)
         if (base == ConnectionState.CONNECTED) return ConnectionState.CONNECTED
+        val hasPooled = serviceRef?.peerClients?.values?.any {
+            it.connectionState.value == ConnectionState.CONNECTED && it.authState.value is AuthState.Authenticated
+        } == true
         val hasInbound = inboundPeerSessions.isNotEmpty() ||
             (serviceRef?.peerHostManager?.listAuthenticatedPeers()?.isNotEmpty() == true)
         val hasRelay = serviceRef?.relayClient?.isSessionAndTunnelVerified() == true
-        return if (hasInbound || hasRelay) ConnectionState.CONNECTED else base
+        return if (hasPooled || hasInbound || hasRelay) ConnectionState.CONNECTED else base
     }
 
     internal fun resolveTargetPeerContext(explicitTargetId: String? = null): ConnectedPeerSession? {
@@ -2650,6 +2818,27 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             val matchedSaved = _savedDevices.value.firstOrNull {
                 it.deviceId.equals(desiredId, ignoreCase = true) ||
                     (!it.snowId.isNullOrBlank() && it.snowId.equals(desiredId, ignoreCase = true))
+            }
+            serviceRef?.getConnectedPeerClient(desiredId)?.let { pWs ->
+                val pAuth = pWs.authState.value as AuthState.Authenticated
+                val pId = pAuth.peerDeviceId?.takeIf { it.isNotBlank() } ?: pWs.activeTargetDeviceId() ?: desiredId
+                val pRawType = pAuth.peerDeviceType?.trim()?.lowercase()
+                    ?: matchedSaved?.deviceType?.trim()?.lowercase()
+                    ?: if (pWs.currentTargetPort == org.snow.network.AndroidPeerHostManager.DEFAULT_HOST_PORT) "phone" else "pc"
+                val pIsPhone = pRawType == "android" || pRawType == "phone"
+                return ConnectedPeerSession(
+                    deviceId = pId,
+                    deviceName = pAuth.peerDeviceName?.takeIf { it.isNotBlank() } ?: matchedSaved?.deviceName ?: pId,
+                    deviceType = if (pIsPhone) "phone" else "pc",
+                    snowId = pAuth.peerSnowId ?: matchedSaved?.snowId,
+                    host = pWs.currentTargetHost.takeIf { it.isNotBlank() } ?: matchedSaved?.host.orEmpty(),
+                    port = pWs.currentTargetPort,
+                    transferPort = matchedSaved?.transferPort?.takeIf { it > 0 }
+                        ?: if (pIsPhone) org.snow.network.AndroidPeerHostManager.DEFAULT_MEDIA_PORT else 8766,
+                    networkId = pAuth.peerNetworkId ?: matchedSaved?.networkId ?: getEffectiveNetworkId(),
+                    transportKind = "outbound",
+                    isInbound = false
+                )
             }
             val activeClient = serviceRef?.client
             val activeAuth = _authState.value as? AuthState.Authenticated
@@ -2728,7 +2917,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             return ((innerData as? Map<String, Any?>) ?: payload) to null
         }
 
-        // 1. Direct outbound client match (or when no specific alternate target is selected)
+        // 1. Direct matching primary outbound client
         if (client != null && client.connectionState.value == ConnectionState.CONNECTED && clientAuth != null) {
             val outboundPeerId = clientAuth.peerDeviceId?.takeIf { it.isNotBlank() } ?: client.activeTargetDeviceId()
             val matchesDirect = resolvedId == null ||
@@ -2745,7 +2934,20 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             }
         }
 
-        // 2. Direct inbound peer connected to AndroidPeerHostServer
+        // 2. Direct matching pooled outbound client (service.peerClients[resolvedId])
+        if (svc != null && resolvedId != null) {
+            val pooledClient = svc.getConnectedPeerClient(resolvedId)
+            if (pooledClient != null) {
+                val deferred = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Any?>?, String?>>()
+                pooledClient.sendRequest(action, data) { resp ->
+                    deferred.complete(decodeWsReply(resp, unwrapRelay = false))
+                }
+                return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
+                    ?: (null to "Request '$action' timed out.")
+            }
+        }
+
+        // 3. Direct inbound peer connected to AndroidPeerHostServer
         if (svc != null && resolvedId != null) {
             val hostPeers = svc.peerHostManager.listAuthenticatedPeers()
             if (hostPeers.any { it.equals(resolvedId, ignoreCase = true) }) {
@@ -2753,7 +2955,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             }
         }
 
-        // 3. Verified remote relay tunnel (direct E2E tunnel to any pinned peer or fallback hub relay)
+        // 4. Verified E2E relayClient tunnel strictly for the matching target (never unrelated peer sockets)
         val rc = svc?.relayClient
         if (rc != null && rc.isSessionAndTunnelVerified()) {
             val targetId = resolvedId ?: rc.targetPeerId.trim().takeIf { it.isNotBlank() }
@@ -2762,41 +2964,16 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     !rc.resolveExpectedPeerFingerprint(targetId).isNullOrBlank() ||
                     rc.targetPeerId.equals(targetId, ignoreCase = true)
                 )
-            val deferred = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Any?>?, String?>>()
-            val sent = if (hasDirectTunnel && targetId != null) {
-                rc.sendRequest(targetId, action, data) { resp ->
+            if (hasDirectTunnel && targetId != null) {
+                val deferred = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Any?>?, String?>>()
+                val sent = rc.sendRequest(targetId, action, data) { resp ->
                     deferred.complete(decodeWsReply(resp, unwrapRelay = false))
                 }
-            } else {
-                val relayHubPeer = rc.targetPeerId.trim().takeIf { it.isNotBlank() }
-                    ?: _savedDevices.value.firstOrNull { rc.isPeerTunnelEstablished(it.deviceId) }?.deviceId
-                if (relayHubPeer != null && targetId != null) {
-                    rc.sendRequest(
-                        relayHubPeer,
-                        "peer_relay_request",
-                        mapOf("target_device_id" to targetId, "action" to action, "data" to data, "hop_limit" to 2)
-                    ) { resp ->
-                        deferred.complete(decodeWsReply(resp, unwrapRelay = true))
-                    }
-                } else false
+                if (sent) {
+                    return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
+                        ?: (null to "Remote relay request '$action' timed out.")
+                }
             }
-            if (sent) {
-                return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
-                    ?: (null to "Remote relay request '$action' timed out.")
-            }
-        }
-
-        // 4. Fallback mesh relay through connected outbound client (e.g. targeting another mesh peer through PC/PeerHost)
-        if (client != null && client.connectionState.value == ConnectionState.CONNECTED && clientAuth != null && resolvedId != null) {
-            val deferred = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Any?>?, String?>>()
-            client.sendRequest(
-                "peer_relay_request",
-                mapOf("target_device_id" to resolvedId, "action" to action, "data" to data, "hop_limit" to 2)
-            ) { resp ->
-                deferred.complete(decodeWsReply(resp, unwrapRelay = true))
-            }
-            return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
-                ?: (null to "Relayed request '$action' timed out.")
         }
 
         return null to "Peer device is not connected."
@@ -2804,7 +2981,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
 
     /**
      * Unified request helper: prefers direct connected local WSS client for its matching peer,
-     * falling back transparently to multiplexed Render Hub E2E relay or Peer Host channels.
+     * checking primary client -> pooled peerClients -> inbound peerHostManager -> verified relayClient tunnel.
      */
     internal fun sendToActivePeerOrRelay(
         action: String,
@@ -2822,13 +2999,22 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             val matchesOutbound = effectiveTargetId == null ||
                 outboundPeerId.equals(effectiveTargetId, ignoreCase = true) ||
                 (!clientAuth.peerSnowId.isNullOrBlank() && clientAuth.peerSnowId.equals(effectiveTargetId, ignoreCase = true)) ||
-                (targetCtx != null && targetCtx.transportKind == "outbound")
+                (targetCtx != null && targetCtx.transportKind == "outbound" && targetCtx.host.equals(client.currentTargetHost, ignoreCase = true))
             if (matchesOutbound) {
                 client.sendRequest(action, data, onResponse)
                 return true
             }
         }
+        val pooledMatch = if (effectiveTargetId != null) serviceRef?.getConnectedPeerClient(effectiveTargetId) else null
+        if (pooledMatch != null) {
+            pooledMatch.sendRequest(action, data, onResponse)
+            return true
+        }
+        val hasAnyPooled = serviceRef?.peerClients?.values?.any {
+            it.connectionState.value == ConnectionState.CONNECTED && it.authState.value is AuthState.Authenticated
+        } == true
         if (_uiConnectionState.value != ConnectionState.CONNECTED &&
+            !hasAnyPooled &&
             serviceRef?.relayClient?.isSessionAndTunnelVerified() != true &&
             (serviceRef?.peerHostManager?.listAuthenticatedPeers()?.isEmpty() != false)
         ) {
@@ -3156,23 +3342,41 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         val prefs = appContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         prefs.edit().putString("last_connected_host", cleanHost).putInt("last_connected_port", port).apply()
 
+        val activePrimaryId = (serviceRef?.client?.authState?.value as? AuthState.Authenticated)
+            ?.peerDeviceId?.takeIf { it.isNotBlank() }
+            ?: serviceRef?.client?.activeTargetDeviceId()
+        val usePooledOutbound = !resolvedTargetId.isNullOrBlank() &&
+            serviceRef?.client?.connectionState?.value == ConnectionState.CONNECTED &&
+            serviceRef?.client?.authState?.value is AuthState.Authenticated &&
+            !activePrimaryId.isNullOrBlank() &&
+            !activePrimaryId.equals(resolvedTargetId, ignoreCase = true)
+
         // Reset retry counter and manual-disconnect lock on explicit manual connection attempt
         SnowForegroundService.setDisconnectedByUser(appContext, false)
         serviceRef?.client?.autoReconnectEnabled = prefs.getBoolean(PREF_KEY_AUTO_CONNECT_ENABLED, true)
         connectionAttemptCount = 0
-        connectedHost = cleanHost
+        if (!usePooledOutbound) {
+            connectedHost = cleanHost
+        }
         Triple(cleanHost, port, resolvedTargetId).also {
             lastConnectRequestForTest = it
             connectRequestsForTest.add(it)
         }
-        _connectedEndpoint.value = null
-        _connectionState.value = ConnectionState.CONNECTING
-        _uiConnectionState.value = ConnectionState.CONNECTING
+        if (!usePooledOutbound) {
+            _connectedEndpoint.value = null
+            _connectionState.value = ConnectionState.CONNECTING
+            _uiConnectionState.value = ConnectionState.CONNECTING
+        }
         appendLog("INFO", TAG, "Connecting to $cleanHost:$port...")
 
         val testLauncher = connectLauncherForTest
         if (testLauncher != null) {
             testLauncher.invoke(cleanHost, port, resolvedTargetId, handshakeMode)
+            return
+        }
+
+        if (usePooledOutbound && serviceRef != null && resolvedTargetId != null) {
+            serviceRef?.connectPeerClient(cleanHost, port, resolvedTargetId, handshakeMode)
             return
         }
 
@@ -3306,6 +3510,13 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         _revocationNotice.value = reason?.takeIf { it.isNotBlank() } ?: "Device access revoked by PC host."
     }
 
+    private fun resolveOutboundClientForTarget(targetDeviceId: String?): org.snow.network.SnowWebSocketClient? {
+        val svc = serviceRef ?: return activeClient()
+        val clean = targetDeviceId?.trim()?.takeIf { it.isNotBlank() } ?: return svc.client
+        svc.getPeerClient(clean)?.let { return it }
+        return svc.client
+    }
+
     @JvmOverloads
     fun pairDeviceWithHandshakeToken(
         handshakeToken: String,
@@ -3314,7 +3525,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         pairingMode: String = _selectedPairingMode.value,
         onStateChanged: ((PairingState) -> Unit)? = null
     ) {
-        val client = activeClient()
+        val client = resolveOutboundClientForTarget(targetDeviceId) ?: activeClient()
         if (client == null) {
             appendLog("WARN", TAG, "Cannot complete QR handshake pairing: WebSocket client not connected.")
             onStateChanged?.invoke(PairingState.Error("WebSocket client not connected."))
@@ -3331,59 +3542,15 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 } else {
                     state.peerNetworkId ?: networkId
                 }
-                client.setAuthenticated(
-                    sessionId = state.sessionId,
-                    trustTier = state.trustTier,
-                    peerDeviceName = state.desktopName,
-                    peerDeviceType = state.deviceType,
-                    peerDeviceId = state.desktopId,
-                    peerSnowId = state.peerSnowId,
-                    permissionProfile = state.permissionProfile,
-                    peerNetworkId = effectiveNet
-                )
-                _authState.value = AuthState.Authenticated(
-                    sessionId = state.sessionId,
-                    trustTier = state.trustTier,
-                    peerDeviceName = state.desktopName,
-                    peerDeviceType = state.deviceType,
-                    peerDeviceId = state.desktopId,
-                    peerSnowId = state.peerSnowId,
-                    permissionProfile = state.permissionProfile,
-                    peerNetworkId = effectiveNet
-                )
-            }
-            onStateChanged?.invoke(state)
-        }
-    }
-
-    @JvmOverloads
-    fun pairDevice(
-        pin: String,
-        pairingMode: String = _selectedPairingMode.value,
-        onStateChanged: ((PairingState) -> Unit)? = null
-    ) {
-        val client = activeClient()
-        if (client == null) {
-            appendLog("WARN", TAG, "Cannot pair: WebSocket client not connected.")
-            onStateChanged?.invoke(PairingState.ConnectionLost("Cannot pair: WebSocket client not connected."))
-            return
-        }
-        val cleanPin = pin.trim()
-        if (!pairingFlow.validatePin(cleanPin)) {
-            appendLog("WARN", TAG, "PIN must be exactly 6 numeric digits.")
-            onStateChanged?.invoke(PairingState.Error("PIN must be exactly 6 numeric digits."))
-            return
-        }
-        val activeTarget = client.activeTargetDeviceId()
-        appendLog("INFO", TAG, "Submitting pairing request...")
-        pairingFlow.submitPin(cleanPin, client, activeTarget, pairingMode) { state ->
-            appendLog("INFO", TAG, "Pairing state changed: $state")
-            if (state is PairingState.Paired) {
-                applyNegotiatedNetworkOutcome(state)
-                val effectiveNet = if (state.relationship == "direct_peer" || state.relationship == "external_network" || state.networkConflict) {
-                    if (state.relationship == "direct_peer") null else getEffectiveNetworkId()
-                } else {
-                    state.peerNetworkId
+                val finalPeerId = state.desktopId.takeIf { it.isNotBlank() && it != "unknown" } ?: activeTarget.orEmpty()
+                if (finalPeerId.isNotBlank()) {
+                    persistMutualPeerCredentials(
+                        peerDeviceId = finalPeerId,
+                        authToken = state.authToken,
+                        certFingerprint = activeCertPinStorage.getPinnedFingerprintForDevice(finalPeerId)
+                            ?: activeTarget?.let { activeCertPinStorage.getPinnedFingerprintForDevice(it) },
+                        peerSnowId = state.peerSnowId
+                    )
                 }
                 client.setAuthenticated(
                     sessionId = state.sessionId,
@@ -3395,7 +3562,78 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     permissionProfile = state.permissionProfile,
                     peerNetworkId = effectiveNet
                 )
-                _authState.value = AuthState.Authenticated(
+                if (client === serviceRef?.client) {
+                    _authState.value = AuthState.Authenticated(
+                        sessionId = state.sessionId,
+                        trustTier = state.trustTier,
+                        peerDeviceName = state.desktopName,
+                        peerDeviceType = state.deviceType,
+                        peerDeviceId = state.desktopId,
+                        peerSnowId = state.peerSnowId,
+                        permissionProfile = state.permissionProfile,
+                        peerNetworkId = effectiveNet
+                    )
+                }
+                val isPhonePeer = state.deviceType.equals("android", ignoreCase = true) ||
+                    state.deviceType.equals("phone", ignoreCase = true)
+                if (isPhonePeer) {
+                    serviceRef?.startPeerHost(preserveActivePairingCredentials = true)
+                }
+                refreshUnifiedConnectedPeers()
+            }
+            onStateChanged?.invoke(state)
+        }
+    }
+
+    @JvmOverloads
+    fun pairDevice(
+        pin: String,
+        pairingMode: String = _selectedPairingMode.value,
+        onStateChanged: ((PairingState) -> Unit)? = null
+    ) {
+        pairDeviceForTarget(pin, pairingMode, null, onStateChanged)
+    }
+
+    internal fun pairDeviceForTarget(
+        pin: String,
+        pairingMode: String = _selectedPairingMode.value,
+        targetDeviceId: String? = null,
+        onStateChanged: ((PairingState) -> Unit)? = null
+    ) {
+        val client = resolveOutboundClientForTarget(targetDeviceId) ?: activeClient()
+        if (client == null) {
+            appendLog("WARN", TAG, "Cannot pair: WebSocket client not connected.")
+            onStateChanged?.invoke(PairingState.ConnectionLost("Cannot pair: WebSocket client not connected."))
+            return
+        }
+        val cleanPin = pin.trim()
+        if (!pairingFlow.validatePin(cleanPin)) {
+            appendLog("WARN", TAG, "PIN must be exactly 6 numeric digits.")
+            onStateChanged?.invoke(PairingState.Error("PIN must be exactly 6 numeric digits."))
+            return
+        }
+        val activeTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() } ?: client.activeTargetDeviceId()
+        appendLog("INFO", TAG, "Submitting pairing request...")
+        pairingFlow.submitPin(cleanPin, client, activeTarget, pairingMode) { state ->
+            appendLog("INFO", TAG, "Pairing state changed: $state")
+            if (state is PairingState.Paired) {
+                applyNegotiatedNetworkOutcome(state)
+                val effectiveNet = if (state.relationship == "direct_peer" || state.relationship == "external_network" || state.networkConflict) {
+                    if (state.relationship == "direct_peer") null else getEffectiveNetworkId()
+                } else {
+                    state.peerNetworkId
+                }
+                val finalPeerId = state.desktopId.takeIf { it.isNotBlank() && it != "unknown" } ?: activeTarget.orEmpty()
+                if (finalPeerId.isNotBlank()) {
+                    persistMutualPeerCredentials(
+                        peerDeviceId = finalPeerId,
+                        authToken = state.authToken,
+                        certFingerprint = activeCertPinStorage.getPinnedFingerprintForDevice(finalPeerId)
+                            ?: activeTarget?.let { activeCertPinStorage.getPinnedFingerprintForDevice(it) },
+                        peerSnowId = state.peerSnowId
+                    )
+                }
+                client.setAuthenticated(
                     sessionId = state.sessionId,
                     trustTier = state.trustTier,
                     peerDeviceName = state.desktopName,
@@ -3405,6 +3643,24 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     permissionProfile = state.permissionProfile,
                     peerNetworkId = effectiveNet
                 )
+                if (client === serviceRef?.client) {
+                    _authState.value = AuthState.Authenticated(
+                        sessionId = state.sessionId,
+                        trustTier = state.trustTier,
+                        peerDeviceName = state.desktopName,
+                        peerDeviceType = state.deviceType,
+                        peerDeviceId = state.desktopId,
+                        peerSnowId = state.peerSnowId,
+                        permissionProfile = state.permissionProfile,
+                        peerNetworkId = effectiveNet
+                    )
+                }
+                val isPhonePeer = state.deviceType.equals("android", ignoreCase = true) ||
+                    state.deviceType.equals("phone", ignoreCase = true)
+                if (isPhonePeer) {
+                    serviceRef?.startPeerHost(preserveActivePairingCredentials = true)
+                }
+                refreshUnifiedConnectedPeers()
             }
             onStateChanged?.invoke(state)
         }
@@ -3439,11 +3695,15 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             val affectedNet = targetDevice.networkId?.trim()?.uppercase()
             synchronized(savedDevicesLock) {
                 removeSavedDevice(targetDevice.deviceId)
-                tokenStorage.clearTokenForDevice(targetDevice.deviceId)
-                certPinStorage.clearPinnedFingerprintForDevice(targetDevice.deviceId)
+                serviceRef?.disconnectPeerClient(targetDevice.deviceId)
+                activeTokenStorage.clearTokenForDevice(targetDevice.deviceId)
+                activePeerHostTokenStorageOrNull()?.clearTokenForDevice(targetDevice.deviceId)
+                activeCertPinStorage.clearPinnedFingerprintForDevice(targetDevice.deviceId)
                 targetDevice.snowId?.let {
-                    tokenStorage.clearTokenForDevice(it)
-                    certPinStorage.clearPinnedFingerprintForDevice(it)
+                    serviceRef?.disconnectPeerClient(it)
+                    activeTokenStorage.clearTokenForDevice(it)
+                    activePeerHostTokenStorageOrNull()?.clearTokenForDevice(it)
+                    activeCertPinStorage.clearPinnedFingerprintForDevice(it)
                 }
                 if (_pendingNetworkDecision.value?.peerDeviceId.equals(targetDevice.deviceId, ignoreCase = true)) {
                     _pendingNetworkDecision.value = null
@@ -3457,8 +3717,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             }
         } else {
             clearSavedDevices()
-            tokenStorage.clearAllTokens()
-            certPinStorage.clearAllPinnedFingerprints()
+            serviceRef?.peerClients?.keys?.toList()?.forEach { serviceRef?.disconnectPeerClient(it) }
+            activeTokenStorage.clearAllTokens()
+            activePeerHostTokenStorageOrNull()?.clearAllTokens()
+            activeCertPinStorage.clearAllPinnedFingerprints()
             appContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
                 .edit().remove(PREF_KEY_ADOPTED_NETWORK_ID).apply()
             _adoptedNetworkId.value = null
@@ -3734,7 +3996,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 it.isPhone
         }
         if (recordedPhone) {
-            serviceRef?.startPeerHost()
+            serviceRef?.startPeerHost(preserveActivePairingCredentials = true)
         }
     }
 
@@ -3977,8 +4239,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 while (System.currentTimeMillis() < deadlineMs) {
                     kotlinx.coroutines.delay(50)
                     steps++
-                    val state = _connectionState.value
-                    val auth = _authState.value
+                    val targetWs = serviceRef?.getPeerClient(nodeId)
+                    val isPooledWs = targetWs != null && targetWs !== serviceRef?.client
+                    val state = if (isPooledWs) targetWs!!.connectionState.value else _connectionState.value
+                    val auth = if (isPooledWs) targetWs!!.authState.value else _authState.value
                     if (state == ConnectionState.CONNECTED && auth is AuthState.Authenticated) {
                         appendLog("INFO", TAG, "Device already authenticated with host. Onboarding complete.")
                         recordSuccessfulConnection(
@@ -4053,7 +4317,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                             return@launch
                         } else {
                             appendLog("INFO", TAG, "Connection established; auto-submitting pairing PIN from QR...")
-                            pairDevice(pin, _selectedPairingMode.value, onQrPairingResult)
+                            pairDeviceForTarget(pin, _selectedPairingMode.value, nodeId, onQrPairingResult)
                         }
                         val (ok, pairErr) = pairingOutcome.await()
                         finishQr(ok, pairErr)
@@ -4491,14 +4755,16 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         val deadline = System.currentTimeMillis() + 5000L
         while (System.currentTimeMillis() < deadline) {
             kotlinx.coroutines.delay(60L)
-            val st = _connectionState.value
-            val au = _authState.value
+            val targetWs = serviceRef?.getPeerClient(peer.deviceId)
+            val isPooledWs = targetWs != null && targetWs !== serviceRef?.client
+            val st = if (isPooledWs) targetWs!!.connectionState.value else _connectionState.value
+            val au = if (isPooledWs) targetWs!!.authState.value else _authState.value
             if (st == ConnectionState.CONNECTED && au is AuthState.Authenticated) {
                 return Triple(true, "Connected to ${peer.deviceName}.", null)
             }
             if (st == ConnectionState.CONNECTED && au is AuthState.ConnectedUnauthenticated) {
                 val deferred = kotlinx.coroutines.CompletableDeferred<Triple<Boolean, String, Int?>>()
-                pairDevice(cleanPin) { pState ->
+                pairDeviceForTarget(cleanPin, _selectedPairingMode.value, peer.deviceId) { pState ->
                     when (pState) {
                         is PairingState.Paired -> deferred.complete(Triple(true, "Paired & connected to ${pState.desktopName}.", null))
                         is PairingState.WrongPin -> deferred.complete(Triple(false, pState.message, pState.remainingAttempts))
@@ -5662,21 +5928,24 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         targetDeviceId: String? = null,
         onResult: (List<Pair<String, String>>, String?) -> Unit
     ) {
-        val targetCtx = resolveTargetPeerContext(targetDeviceId)
-        val savedDev = (targetDeviceId?.let { id ->
-            _savedDevices.value.firstOrNull { it.deviceId.equals(id, true) || (!it.snowId.isNullOrBlank() && it.snowId.equals(id, true)) }
-        }) ?: activeSelectedDevice()
+        val explicitTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val targetCtx = resolveTargetPeerContext(explicitTarget)
+        val savedDev = if (explicitTarget != null) {
+            _savedDevices.value.firstOrNull { it.deviceId.equals(explicitTarget, true) || (!it.snowId.isNullOrBlank() && it.snowId.equals(explicitTarget, true)) }
+        } else {
+            activeSelectedDevice()
+        }
         val devType = resolveTargetDeviceType(savedDev, _uiConnectionState.value)
-        if (devType == TargetDeviceType.NONE && targetCtx == null) {
+        if ((explicitTarget != null && targetCtx == null) || (devType == TargetDeviceType.NONE && targetCtx == null)) {
             onResult(emptyList(), "Not connected to peer device.")
             return
         }
         val effectiveIsAndroid = when {
+            targetCtx != null -> targetCtx.deviceType.equals("phone", true) || targetCtx.deviceType.equals("android", true)
             savedDev != null && devType != TargetDeviceType.NONE -> devType == TargetDeviceType.ANDROID_PEER
-            else -> devType == TargetDeviceType.ANDROID_PEER ||
-                (targetCtx?.deviceType.equals("phone", true) || targetCtx?.deviceType.equals("android", true))
+            else -> devType == TargetDeviceType.ANDROID_PEER
         }
-        val effectiveTargetId = targetCtx?.deviceId ?: savedDev?.deviceId ?: targetDeviceId
+        val effectiveTargetId = targetCtx?.deviceId ?: explicitTarget ?: savedDev?.deviceId
 
         if (!effectiveIsAndroid) {
             // Windows uses preset curated app launcher buttons; optionally probe desktop_app_list without failing
@@ -5733,21 +6002,24 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             onComplete(false, "Application target cannot be empty.")
             return
         }
-        val targetCtx = resolveTargetPeerContext(targetDeviceId)
-        val savedDev = (targetDeviceId?.let { id ->
-            _savedDevices.value.firstOrNull { it.deviceId.equals(id, true) || (!it.snowId.isNullOrBlank() && it.snowId.equals(id, true)) }
-        }) ?: activeSelectedDevice()
+        val explicitTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val targetCtx = resolveTargetPeerContext(explicitTarget)
+        val savedDev = if (explicitTarget != null) {
+            _savedDevices.value.firstOrNull { it.deviceId.equals(explicitTarget, true) || (!it.snowId.isNullOrBlank() && it.snowId.equals(explicitTarget, true)) }
+        } else {
+            activeSelectedDevice()
+        }
         val devType = resolveTargetDeviceType(savedDev, _uiConnectionState.value)
-        if (devType == TargetDeviceType.NONE && targetCtx == null) {
+        if ((explicitTarget != null && targetCtx == null) || (devType == TargetDeviceType.NONE && targetCtx == null)) {
             onComplete(false, "Not connected to peer device.")
             return
         }
         val effectiveIsAndroid = when {
+            targetCtx != null -> targetCtx.deviceType.equals("phone", true) || targetCtx.deviceType.equals("android", true)
             savedDev != null && devType != TargetDeviceType.NONE -> devType == TargetDeviceType.ANDROID_PEER
-            else -> devType == TargetDeviceType.ANDROID_PEER ||
-                (targetCtx?.deviceType.equals("phone", true) || targetCtx?.deviceType.equals("android", true))
+            else -> devType == TargetDeviceType.ANDROID_PEER
         }
-        val effectiveTargetId = targetCtx?.deviceId ?: savedDev?.deviceId ?: targetDeviceId
+        val effectiveTargetId = targetCtx?.deviceId ?: explicitTarget ?: savedDev?.deviceId
 
         val (action, payload) = if (effectiveIsAndroid) {
             "launch_app" to mapOf("package_name" to cleanTarget, "principal" to "OWNER_MANUAL")
@@ -5755,11 +6027,21 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             "desktop_app_launch" to mapOf("app_name" to cleanTarget)
         }
         repoScope.launch {
-            val (_, err) = dispatchBidirectionalPeerAction(effectiveTargetId, action, payload)
+            val (resMap, err) = dispatchBidirectionalPeerAction(effectiveTargetId, action, payload)
             withContext(Dispatchers.Main) {
                 if (err == null) {
-                    appendLog("INFO", TAG, "Launched '$cleanTarget' on peer [${effectiveTargetId ?: "active"}]")
-                    onComplete(true, null)
+                    val dataMap = (resMap?.get("data") as? Map<*, *>) ?: resMap
+                    val deliveryMode = (dataMap?.get("delivery_mode") as? String)?.trim().orEmpty()
+                    val appLabel = ((dataMap?.get("app_label") as? String)
+                        ?: (dataMap?.get("app_name") as? String))?.trim()?.takeIf { it.isNotBlank() } ?: cleanTarget
+                    if (deliveryMode.equals("NOTIFICATION_TAP_REQUIRED", ignoreCase = true)) {
+                        val notice = "Tap notification on phone to open $appLabel"
+                        appendLog("INFO", TAG, "$notice [${effectiveTargetId ?: "active"}]")
+                        onComplete(true, notice)
+                    } else {
+                        appendLog("INFO", TAG, "Launched '$cleanTarget' on peer [${effectiveTargetId ?: "active"}]")
+                        onComplete(true, null)
+                    }
                 } else {
                     val userErr = when {
                         err.contains("NOTIFICATION_TAP_REQUIRED", ignoreCase = true) ->
@@ -5781,8 +6063,9 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         targetDeviceId: String? = null,
         onComplete: (Boolean, String?) -> Unit
     ) {
-        val targetCtx = resolveTargetPeerContext(targetDeviceId)
-        if (_uiConnectionState.value != ConnectionState.CONNECTED && targetCtx == null) {
+        val explicitTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val targetCtx = resolveTargetPeerContext(explicitTarget)
+        if ((explicitTarget != null && targetCtx == null) || (_uiConnectionState.value != ConnectionState.CONNECTED && targetCtx == null)) {
             onComplete(false, "Not connected to peer device.")
             return
         }
@@ -7381,21 +7664,26 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     val cleanPeerSnowId = (pState.peerSnowId ?: hostSnowId)?.trim()?.uppercase()?.takeIf {
                         org.snow.security.DeviceKeyIdentity.SNOW_ID_REGEX.matches(it)
                     }
-                    val peerHostTokStore = SharedPreferencesTokenStorage(
-                        appContext,
-                        prefName = SharedPreferencesTokenStorage.PEER_HOST_PREFS_NAME
-                    )
                     pState.authToken?.takeIf { it.isNotBlank() }?.let { tok ->
-                        activeTokenStorage.saveTokenForDevice(hostDevId, tok)
-                        peerHostTokStore.saveTokenForDevice(hostDevId, tok)
+                        persistMutualPeerCredentials(
+                            peerDeviceId = hostDevId,
+                            authToken = tok,
+                            certFingerprint = hostFp,
+                            peerSnowId = cleanPeerSnowId
+                        )
                         if (!finalPeerId.equals(hostDevId, ignoreCase = true)) {
-                            activeTokenStorage.saveTokenForDevice(finalPeerId, tok)
-                            peerHostTokStore.saveTokenForDevice(finalPeerId, tok)
+                            persistMutualPeerCredentials(
+                                peerDeviceId = finalPeerId,
+                                authToken = tok,
+                                certFingerprint = hostFp,
+                                peerSnowId = cleanPeerSnowId
+                            )
                         }
-                    }
-                    activeCertPinStorage.pinFingerprintForDevice(hostDevId, hostFp)
-                    if (!finalPeerId.equals(hostDevId, ignoreCase = true)) {
-                        activeCertPinStorage.pinFingerprintForDevice(finalPeerId, hostFp)
+                    } ?: run {
+                        persistMutualPeerCredentials(hostDevId, null, hostFp, cleanPeerSnowId)
+                        if (!finalPeerId.equals(hostDevId, ignoreCase = true)) {
+                            persistMutualPeerCredentials(finalPeerId, null, hostFp, cleanPeerSnowId)
+                        }
                     }
                     applyNegotiatedNetworkOutcome(pState, hubRouteNetId.takeIf { it.isNotBlank() })
                     val netAct = pState.networkAction?.trim()?.uppercase().orEmpty()
@@ -7436,7 +7724,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     val isPhonePeer = effectiveDeviceType.equals("android", ignoreCase = true) ||
                         effectiveDeviceType.equals("phone", ignoreCase = true)
                     if (isPhonePeer) {
-                        serviceRef?.startPeerHost()
+                        serviceRef?.startPeerHost(preserveActivePairingCredentials = true)
                     }
                     // Close bootstrap tunnel before authenticating permanent Hub routing & E2E tunnel.
                     rc.disconnect()
@@ -7544,8 +7832,59 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
     }
 
+    internal fun isClipboardEventSeen(eventId: String?, originDeviceId: String? = null): Boolean {
+        val clean = eventId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val cleanOrigin = originDeviceId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val compositeKey = if (cleanOrigin != null) "$cleanOrigin::$clean" else clean
+        synchronized(seenClipboardEventIdsLock) {
+            return localOriginatedClipboardEventIds.contains(clean) ||
+                seenClipboardEventIds.contains(compositeKey)
+        }
+    }
+
+    internal fun markClipboardEventSeen(eventId: String?, originDeviceId: String? = null): Boolean =
+        markAndCheckSeenClipboardEventId(eventId, originDeviceId)
+
     internal fun hasSeenClipboardEvent(eventId: String?, originDeviceId: String? = null): Boolean =
         markAndCheckSeenClipboardEventId(eventId, originDeviceId)
+
+    internal fun cacheAndStoreIncomingClipboardImage(
+        itemId: String,
+        sourceFile: File,
+        ext: String = "png",
+        sourceDevice: String,
+        originDeviceId: String,
+        sha256: String,
+        eventId: String = itemId,
+        sizeBytes: Long = -1L,
+        seq: Long = 0L,
+        mimeType: String = if (ext.equals("jpg", true) || ext.equals("jpeg", true)) "image/jpeg" else "image/png"
+    ): File {
+        val cacheDir = org.snow.capabilities.ClipboardHandler.getClipboardCacheDir(appContext)
+        val cacheFile = clipboardImageCacheFile(cacheDir, itemId, ext)
+        org.snow.capabilities.ClipboardHandler.pruneImageCache(cacheDir, preserveFileName = cacheFile.name)
+        if (sourceFile.canonicalPath != cacheFile.canonicalPath) {
+            sourceFile.copyTo(cacheFile, overwrite = true)
+        }
+        val effectiveSizeBytes = if (sizeBytes > 0L) sizeBytes else cacheFile.length()
+        val entry = ClipboardItemDto(
+            itemId = itemId,
+            type = "image",
+            sourceDevice = sourceDevice,
+            previewText = "Image (${(effectiveSizeBytes / 1024L).coerceAtLeast(1L)} KB)",
+            sizeBytes = effectiveSizeBytes,
+            timestamp = System.currentTimeMillis() / 1000.0,
+            isPinned = false,
+            eventId = eventId.ifBlank { itemId },
+            seq = seq,
+            originDeviceId = originDeviceId,
+            sha256 = sha256,
+            mimeType = mimeType
+        )
+        storeLocalClipboardDto(entry)
+        _clipboardThumbnailVersion.value = _clipboardThumbnailVersion.value + 1
+        return cacheFile
+    }
 
     internal data class BroadcastClipboardTarget(
         val deviceId: String,
@@ -7582,6 +7921,14 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         if (client != null && client.connectionState.value == ConnectionState.CONNECTED && clientAuth != null) {
             val outId = clientAuth.peerDeviceId?.takeIf { it.isNotBlank() } ?: client.activeTargetDeviceId()
             addTarget(outId, clientAuth.peerDeviceType, client.currentTargetPort, isInbound = false)
+        }
+
+        serviceRef?.peerClients?.forEach { (poolKey, pWs) ->
+            val pAuth = pWs.authState.value as? AuthState.Authenticated
+            if (pWs.connectionState.value == ConnectionState.CONNECTED && pAuth != null) {
+                val outId = pAuth.peerDeviceId?.takeIf { it.isNotBlank() } ?: pWs.activeTargetDeviceId() ?: poolKey
+                addTarget(outId, pAuth.peerDeviceType, pWs.currentTargetPort, isInbound = false)
+            }
         }
 
         serviceRef?.peerHostManager?.listAuthenticatedPeerInfos()?.forEach { p ->
@@ -7745,6 +8092,40 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 }
                 val dto = _clipboardBufferItems.value.firstOrNull { it.itemId == itemId }
                     ?: return null to "NOT_FOUND: Clipboard item '$itemId' not found."
+                val stageOnly = (params["stage_only"] as? Boolean) == true
+                if (dto.type == "image" && stageOnly) {
+                    val caller = (params["relay_source_id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: identity.deviceId
+                    val stagedRes = serviceRef?.peerHostManager?.stageClipboardBufferItemForPeer(
+                        peerDeviceId = caller,
+                        data = params,
+                        dispatcher = serviceRef?.capabilityDispatcher
+                    )
+                    if (stagedRes != null && stagedRes.second == null && stagedRes.first != null) {
+                        return stagedRes.first to null
+                    }
+                    val cacheDir = org.snow.capabilities.ClipboardHandler.getClipboardCacheDir(appContext)
+                    val imgFile = findCachedClipboardImageFile(cacheDir, itemId)
+                        ?: return null to (stagedRes?.second?.message ?: "NOT_FOUND: Clipboard image '$itemId' not cached locally.")
+                    val sha = FileTransferClient.computeSha256(imgFile)
+                    val mime = dto.mimeType.ifBlank {
+                        if (imgFile.extension.equals("jpg", true) || imgFile.extension.equals("jpeg", true)) "image/jpeg" else "image/png"
+                    }
+                    return mapOf(
+                        "status" to "success",
+                        "success" to true,
+                        "action" to "clipboard_buffer_apply",
+                        "item_id" to itemId,
+                        "type" to "image",
+                        "staged" to false,
+                        "stage_only" to true,
+                        "relay_staged" to false,
+                        "file_name" to imgFile.name,
+                        "file_size" to imgFile.length(),
+                        "size_bytes" to imgFile.length(),
+                        "sha256" to sha,
+                        "mime_type" to mime
+                    ) to null
+                }
                 val fullText = localClipboardFullTextById[itemId] ?: dto.previewText
                 val target = (params["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
                 if (target == "pc") {
@@ -7769,6 +8150,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                         "peer_count" to sent.first
                     ) to null
                 }
+                // Record dedup BEFORE writing system clipboard to prevent instant-sync echo loop
+                recordIncomingClipboardText(fullText)
                 val handler = serviceRef?.capabilityDispatcher?.clipboardHandler
                 if (handler != null) {
                     val res = handler.pushClipboard(fullText)
@@ -7782,7 +8165,6 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                         cm.setPrimaryClip(ClipData.newPlainText("SNOW", fullText))
                     }
                 }
-                recordIncomingClipboardText(fullText)
                 mapOf(
                     "status" to "success",
                     "success" to true,
@@ -8097,7 +8479,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             val transferClient = resolveOrCreateTransferClient(requireConnectedAuth = false)
             if (!isRelayMode && transferClient != null && peerCtx != null && peerCtx.host.isNotBlank()) {
                 val port = peerCtx.transferPort.takeIf { it in 1..65535 } ?: resolveActiveTransferPort(resolvedPeerId)
-                val upRes = transferClient.uploadFile(peerCtx.host, port, stagingFile)
+                val upRes = transferClient.uploadFile(peerCtx.host, port, stagingFile, targetDeviceId = resolvedPeerId)
                 if (upRes is FileTransferClient.TransferResult.Success || upRes is FileTransferClient.TransferResult.Duplicate) {
                     return mapOf(
                         "status" to "success",
@@ -8147,17 +8529,30 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         }
     }
 
-    internal fun onInboundPeerClipboardEvent(callerDeviceId: String, action: String, data: Map<String, Any?>) {
+    @JvmOverloads
+    internal fun onInboundPeerClipboardEvent(
+        callerDeviceId: String,
+        action: String,
+        data: Map<String, Any?>,
+        skipSeenCheck: Boolean = false
+    ) {
         val originId = (data["origin_device_id"] as? String)?.trim().orEmpty()
         val eventId = (data["event_id"] as? String)?.trim().orEmpty()
+        val effOrigin = originId.ifBlank { callerDeviceId }
         if (originId.equals(identity.deviceId, ignoreCase = true)) {
             SafeLog.i(TAG, "Suppressed self-origin inbound clipboard event (event=$eventId).")
             return
         }
-        if (markAndCheckSeenClipboardEventId(eventId, originId.ifBlank { callerDeviceId })) {
+        if (skipSeenCheck) {
+            if (eventId.isNotBlank()) {
+                markAndCheckSeenClipboardEventId(eventId, effOrigin)
+            }
+        } else if (eventId.isNotBlank() && markAndCheckSeenClipboardEventId(eventId, effOrigin)) {
             SafeLog.i(TAG, "Suppressed duplicate inbound clipboard event=$eventId.")
             return
         }
+        val instantSyncEnabled = appContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .getBoolean(PREF_KEY_INSTANT_SYNC, true)
         val clipType = (data["type"] as? String)?.trim()?.lowercase() ?: "text"
         val text = (data["text"] as? String) ?: (data["content"] as? String) ?: ""
         val sha = (data["sha256"] as? String)?.trim().orEmpty()
@@ -8167,31 +8562,31 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             val entry = ClipboardItemDto(
                 itemId = eventId.ifBlank { "cb_${System.currentTimeMillis()}" },
                 type = "text",
-                sourceDevice = originId.ifBlank { callerDeviceId },
+                sourceDevice = effOrigin,
                 previewText = text.take(160),
                 sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
                 timestamp = System.currentTimeMillis() / 1000.0,
                 isPinned = false,
                 eventId = eventId,
-                originDeviceId = originId.ifBlank { callerDeviceId }
+                originDeviceId = effOrigin
             )
             storeLocalClipboardDto(entry, text)
         } else if (clipType == "image" && sha.isNotEmpty()) {
             recordIncomingClipboardImageSha256(sha, canonicalSha)
         }
-        // Propagate to remaining connected peers (excluding caller and origin to prevent echo loops)
-        if (action == "clipboard_push" && text.isNotEmpty()) {
+        // Propagate to remaining connected peers ONLY if instant sync is enabled and original event_id is present (never invent a new event_id)
+        if (instantSyncEnabled && action == "clipboard_push" && text.isNotEmpty() && eventId.isNotBlank()) {
             val forwardPayload = mapOf(
                 "type" to "text",
                 "text" to text,
                 "content" to text,
-                "origin_device_id" to originId.ifBlank { callerDeviceId },
-                "event_id" to eventId.ifBlank { "cb_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
+                "origin_device_id" to effOrigin,
+                "event_id" to eventId
             )
             repoScope.launch(Dispatchers.IO) {
                 broadcastClipboardToAllPeers(
                     textPayload = forwardPayload,
-                    excludeDeviceIds = setOf(callerDeviceId, originId)
+                    excludeDeviceIds = setOf(callerDeviceId, effOrigin)
                 )
             }
         }
@@ -8317,6 +8712,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             originDeviceId = identity.deviceId
         )
         storeLocalClipboardDto(localEntry, text)
+        recordIncomingClipboardText(text)
+        markAndCheckSeenClipboardEventId(eventId, identity.deviceId)
 
         appendLog("INFO", TAG, "Broadcasting clipboard across connected peers...")
         repoScope.launch {
@@ -8331,7 +8728,6 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             )
             withContext(Dispatchers.Main) {
                 if (okCount > 0) {
-                    recordIncomingClipboardText(text)
                     appendLog("INFO", TAG, "Clipboard pushed to $okCount peer(s).")
                     onComplete(true, null)
                 } else {
@@ -8476,7 +8872,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             transferClient.uploadFile(
                 serverHost = targetHost,
                 transferPort = transferPort,
-                file = stagedFile
+                file = stagedFile,
+                targetDeviceId = peerCtx?.deviceId
             )
         }
         handleUploadedClipboardImage(
@@ -8501,7 +8898,21 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         onComplete: (Boolean, String?) -> Unit
     ) {
         val eventId = "cb_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        // Record dedup BEFORE uploading/dispatching to prevent delayed echo loops while transfers are in flight
+        recordIncomingClipboardImageSha256(localSha256, localCanonical)
         markAndCheckSeenClipboardEventId(eventId, identity.deviceId)
+        val ext = if (stagedFile.extension.equals("jpg", true) || stagedFile.extension.equals("jpeg", true)) "jpg" else "png"
+        runCatching {
+            cacheAndStoreIncomingClipboardImage(
+                itemId = eventId,
+                sourceFile = stagedFile,
+                ext = ext,
+                sourceDevice = identity.deviceName,
+                originDeviceId = identity.deviceId,
+                sha256 = localSha256,
+                eventId = eventId
+            )
+        }
         val targets = collectAllBroadcastClipboardTargets()
         if (targets.isEmpty()) {
             withContext(Dispatchers.Main) { onComplete(false, "Not connected to any peer device.") }
@@ -8527,14 +8938,16 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             val action = if (target.isAndroid) "clipboard_push" else "desktop_clipboard_set"
             var uploadedMeta: Map<String, Any?>? = null
             if (sess?.transportKind != "relay" && tc != null && host.isNotBlank()) {
-                val upRes = tc.uploadFile(serverHost = host, transferPort = port, file = stagedFile)
+                val upRes = tc.uploadFile(serverHost = host, transferPort = port, file = stagedFile, targetDeviceId = target.deviceId)
                 when (upRes) {
                     is FileTransferClient.TransferResult.Success -> {
                         uploadedMeta = buildMap {
                             put("type", "image")
+                            put("item_id", eventId)
                             put("transfer_id", upRes.transferId)
                             put("sha256", upRes.sha256)
                             put("file_name", stagedFile.name)
+                            put("size", fileSize)
                             put("transfer_port", port)
                             put("origin_device_id", identity.deviceId)
                             put("event_id", eventId)
@@ -8545,8 +8958,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     is FileTransferClient.TransferResult.Duplicate -> {
                         uploadedMeta = buildMap {
                             put("type", "image")
+                            put("item_id", eventId)
                             put("sha256", upRes.sha256)
                             put("file_name", stagedFile.name)
+                            put("size", fileSize)
                             put("transfer_port", port)
                             put("origin_device_id", identity.deviceId)
                             put("event_id", eventId)
@@ -8574,6 +8989,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 if (st == "ok" || st == "accepted" || st == "success") {
                     uploadedMeta = buildMap {
                         put("type", "image")
+                        put("item_id", eventId)
                         put("transfer_id", clipTxId)
                         put("sha256", localSha256)
                         put("file_name", stagedFile.name)
@@ -8601,7 +9017,6 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         SafeStagingManager.cleanupStagedFile(stagedFile)
         withContext(Dispatchers.Main) {
             if (okCount > 0) {
-                recordIncomingClipboardImageSha256(localSha256, localCanonical)
                 appendLog("INFO", TAG, "Image pushed to $okCount peer(s).")
                 onComplete(true, "Image pushed")
             } else {
@@ -8753,7 +9168,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                             transferPort = transferPort,
                             transferId = transferId,
                             destinationFile = localFile,
-                            expectedSha256 = sha256
+                            expectedSha256 = sha256,
+                            targetDeviceId = peerCtx?.deviceId
                         )
                     }
                     if (dlRes !is FileTransferClient.TransferResult.Success && rc != null && rc.isSessionAndTunnelVerified()) {
@@ -8787,6 +9203,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                                     "${appContext.packageName}.fileprovider",
                                     dlRes.file
                                 )
+                                recordIncomingClipboardImageSha256(sha256.ifBlank { dlRes.sha256 }, pulledCanonical)
+                                val pulledEventId = (data["event_id"] as? String)?.trim()
+                                val pulledOriginId = (data["origin_device_id"] as? String)?.trim() ?: peerCtx?.deviceId
+                                if (!pulledEventId.isNullOrBlank()) {
+                                    markAndCheckSeenClipboardEventId(pulledEventId, pulledOriginId)
+                                }
                                 val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 val clip = ClipData.newUri(appContext.contentResolver, "Image", contentUri)
                                 cm.setPrimaryClip(clip)
@@ -8797,7 +9219,6 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                                     "image/png",
                                     isUserInitiated = true
                                 )
-                                recordIncomingClipboardImageSha256(sha256.ifBlank { dlRes.sha256 }, pulledCanonical)
                                 appendLog("INFO", TAG, "Pulled image from peer to clipboard.")
                                 onComplete(true, "Image pulled to phone clipboard.")
                             } catch (e: Exception) {
@@ -8916,52 +9337,68 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                 onComplete(false, "Image exceeds 15 MiB clipboard limit")
                 return
             }
-            val transferClient = _fileTransferClient
+            val transferClient = resolveOrCreateTransferClient(requireConnectedAuth = false)
+            val fallbackPort = resolveActiveTransferPort(peerCtx?.deviceId)
             val targetHost = peerCtx?.host?.takeIf { it.isNotBlank() && !DiscoveryManager.isRelayEndpoint(it) }
                 ?: client?.currentTargetHost?.takeIf { it.isNotBlank() } ?: connectedHost
             val targetDevice = identity.deviceId
             sendToActivePeerOrRelay("clipboard_buffer_apply", mapOf("item_id" to item.itemId, "target" to targetDevice, "stage_only" to true), peerCtx?.deviceId) { resp ->
                 if (resp.isSuccess) {
                     val data = resp.payload?.get("data") as? Map<*, *> ?: resp.payload
-                    val transferId = data?.get("transfer_id") as? String
+                    val transferId = (data?.get("transfer_id") as? String)?.takeIf { it.isNotBlank() }
+                    val remoteFileName = (data?.get("file_name") as? String)?.takeIf { it.isNotBlank() }
                     val sha256 = (data?.get("sha256") as? String) ?: ""
-                    val transferPort = (data?.get("transfer_port") as? Number)?.toInt() ?: 8766
+                    val transferPort = (data?.get("transfer_port") as? Number)?.toInt()?.takeIf { it > 0 } ?: fallbackPort
                     val mimeType = data?.get("mime_type") as? String
                     val eventId = (data?.get("event_id") as? String) ?: item.eventId
                     val seq = (data?.get("seq") as? Number)?.toLong() ?: item.seq
-                    if (transferId != null && (targetHost.isNotBlank() || serviceRef?.relayClient?.isSessionAndTunnelVerified() == true)) {
+                    val relayPullId = transferId ?: "clipapply_${item.itemId}"
+                    if ((transferId != null && targetHost.isNotBlank()) ||
+                        ((transferId != null || remoteFileName != null) && serviceRef?.relayClient?.isSessionAndTunnelVerified() == true)
+                    ) {
                         repoScope.launch(Dispatchers.IO) {
                             val cacheDir = org.snow.capabilities.ClipboardHandler.getClipboardCacheDir(appContext)
                             val ext = if (mimeType?.contains("jpeg") == true || mimeType?.contains("jpg") == true) "jpg" else "png"
                             val localFile = clipboardImageCacheFile(cacheDir, item.itemId, ext)
                             org.snow.capabilities.ClipboardHandler.pruneImageCache(cacheDir, preserveFileName = localFile.name)
 
-                            var dlRes: FileTransferClient.TransferResult? = if (transferClient != null && targetHost.isNotBlank() && !DiscoveryManager.isRelayEndpoint(targetHost)) {
+                            var dlRes: FileTransferClient.TransferResult? = if (transferId != null && transferClient != null && targetHost.isNotBlank() && !DiscoveryManager.isRelayEndpoint(targetHost)) {
                                 transferClient.downloadFile(
                                     serverHost = targetHost,
                                     transferPort = transferPort,
                                     transferId = transferId,
                                     destinationFile = localFile,
-                                    expectedSha256 = sha256
+                                    expectedSha256 = sha256,
+                                    targetDeviceId = peerCtx?.deviceId
                                 )
                             } else null
                             val rc = serviceRef?.relayClient
                             if (dlRes !is FileTransferClient.TransferResult.Success && rc != null && rc.isSessionAndTunnelVerified()) {
                                 val pullPeer = peerCtx?.deviceId ?: rc.targetPeerId
                                 if (pullPeer.isNotBlank()) {
-                                    rc.sendRequestAwait(pullPeer, "relay_file_pull", mapOf("transfer_id" to transferId, "sha256" to sha256, "file_name" to localFile.name), 15_000L)
+                                    rc.sendRequestAwait(
+                                        pullPeer,
+                                        "relay_file_pull",
+                                        mapOf(
+                                            "transfer_id" to relayPullId,
+                                            "sha256" to sha256,
+                                            "file_name" to (remoteFileName ?: localFile.name),
+                                            "kind" to "clipboard_image"
+                                        ),
+                                        15_000L
+                                    )
                                     val waitEnd = System.currentTimeMillis() + 10_000L
-                                    var staged = stagedIncomingClipRelayFiles.remove(transferId)
-                                        ?: serviceRef?.capabilityDispatcher?.consumeStagedClipboardFile(transferId)
+                                    var staged = stagedIncomingClipRelayFiles.remove(relayPullId)
+                                        ?: serviceRef?.capabilityDispatcher?.consumeStagedClipboardFile(relayPullId)
                                     while (staged == null && System.currentTimeMillis() < waitEnd) {
                                         kotlinx.coroutines.delay(60L)
-                                        staged = stagedIncomingClipRelayFiles.remove(transferId)
-                                            ?: serviceRef?.capabilityDispatcher?.consumeStagedClipboardFile(transferId)
+                                        staged = stagedIncomingClipRelayFiles.remove(relayPullId)
+                                            ?: serviceRef?.capabilityDispatcher?.consumeStagedClipboardFile(relayPullId)
                                     }
                                     if (staged != null) {
                                         staged.first.copyTo(localFile, overwrite = true)
                                         try { staged.first.delete() } catch (_: Exception) {}
-                                        dlRes = FileTransferClient.TransferResult.Success(transferId = transferId, sha256 = staged.second, file = localFile)
+                                        dlRes = FileTransferClient.TransferResult.Success(transferId = relayPullId, sha256 = staged.second, file = localFile)
                                     }
                                 }
                             }
@@ -8977,6 +9414,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                                     ?: (data?.get("canonical_sha256") as? String)
                                 repoScope.launch(Dispatchers.Main) {
                                     try {
+                                        recordIncomingClipboardImageSha256(sha256.ifBlank { dlRes.sha256 }, appliedCanonical)
+                                        if (eventId.isNotBlank()) {
+                                            markAndCheckSeenClipboardEventId(eventId, item.originDeviceId.ifBlank { peerCtx?.deviceId })
+                                        }
                                         val contentUri = androidx.core.content.FileProvider.getUriForFile(
                                             appContext,
                                             "${appContext.packageName}.fileprovider",
@@ -8991,8 +9432,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                                         cm.setPrimaryClip(clip)
                                         org.snow.capabilities.ClipboardHandler.grantImeUriPermission(appContext, contentUri)
                                         org.snow.capabilities.ClipboardHandler.postShareFallbackNotification(appContext, contentUri, resolvedMime, isUserInitiated = true)
+                                        _clipboardThumbnailVersion.value = _clipboardThumbnailVersion.value + 1
 
-                                        recordIncomingClipboardImageSha256(sha256.ifBlank { dlRes.sha256 }, appliedCanonical)
                                         if (seq > 0L && eventId.isNotBlank()) {
                                             sendClipboardAck(seq, eventId, client)
                                         }
@@ -9039,10 +9480,13 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                     }
                     repoScope.launch(Dispatchers.Main) {
                         try {
+                            recordIncomingClipboardText(textContent)
+                            if (item.eventId.isNotBlank()) {
+                                markAndCheckSeenClipboardEventId(item.eventId, item.originDeviceId.ifBlank { peerCtx?.deviceId })
+                            }
                             val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             val clip = ClipData.newPlainText("SNOW Shared Clipboard", textContent)
                             cm.setPrimaryClip(clip)
-                            recordIncomingClipboardText(textContent)
                             if (item.seq > 0L && item.eventId.isNotBlank()) {
                                 sendClipboardAck(item.seq, item.eventId, client)
                             }
@@ -9200,7 +9644,8 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                         transferPort = transferPort,
                         transferId = transferId,
                         destinationFile = localFile,
-                        expectedSha256 = sha256
+                        expectedSha256 = sha256,
+                        targetDeviceId = peerCtx?.deviceId
                     )
                 } else null
                 repoScope.launch(Dispatchers.Main) {
@@ -9323,22 +9768,25 @@ class SnowUiRepository private constructor(private val appContext: Context) {
         targetDeviceId: String? = null,
         onResult: (List<PcFileItem>?, String?) -> Unit
     ) {
-        val peerCtx = resolveTargetPeerContext(targetDeviceId)
-        val savedDev = (targetDeviceId?.let { id ->
-            _savedDevices.value.firstOrNull { it.deviceId.equals(id, true) || (!it.snowId.isNullOrBlank() && it.snowId.equals(id, true)) }
-        }) ?: activeSelectedDevice()
+        val explicitTarget = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val peerCtx = resolveTargetPeerContext(explicitTarget)
+        val savedDev = if (explicitTarget != null) {
+            _savedDevices.value.firstOrNull { it.deviceId.equals(explicitTarget, true) || (!it.snowId.isNullOrBlank() && it.snowId.equals(explicitTarget, true)) }
+        } else {
+            activeSelectedDevice()
+        }
         val devType = resolveTargetDeviceType(savedDev, _uiConnectionState.value)
-        if (devType == TargetDeviceType.NONE && peerCtx == null) {
+        if ((explicitTarget != null && peerCtx == null) || (devType == TargetDeviceType.NONE && peerCtx == null)) {
             onResult(null, "Not connected to peer device.")
             return
         }
         val effectiveIsAndroid = when {
+            peerCtx != null -> peerCtx.deviceType.equals("phone", ignoreCase = true) ||
+                peerCtx.deviceType.equals("android", ignoreCase = true)
             savedDev != null && devType != TargetDeviceType.NONE -> devType == TargetDeviceType.ANDROID_PEER
-            else -> devType == TargetDeviceType.ANDROID_PEER ||
-                peerCtx?.deviceType.equals("phone", ignoreCase = true) ||
-                peerCtx?.deviceType.equals("android", ignoreCase = true)
+            else -> devType == TargetDeviceType.ANDROID_PEER
         }
-        val effectiveTargetId = peerCtx?.deviceId ?: savedDev?.deviceId ?: targetDeviceId
+        val effectiveTargetId = peerCtx?.deviceId ?: explicitTarget ?: savedDev?.deviceId
 
         val action = if (effectiveIsAndroid) "file_list" else "desktop_file_list"
         val params = mutableMapOf<String, Any?>()
@@ -9604,6 +10052,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                             transferId = transferId,
                             destinationFile = stagedFile,
                             expectedSha256 = sha256,
+                            targetDeviceId = effectiveTargetId,
                             onProgress = { progress ->
                                 mutateActiveTransfers { list ->
                                     list.map { cur ->
@@ -9870,6 +10319,7 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                         uri = uri,
                         fileName = fileName,
                         fileSize = fileSize,
+                        targetDeviceId = effectiveTargetId,
                         onProgress = { progress ->
                             mutateActiveTransfers { list ->
                                 list.map { cur ->
@@ -10237,7 +10687,10 @@ class SnowUiRepository private constructor(private val appContext: Context) {
             ?: client?.currentTargetHost?.takeIf { it.isNotBlank() && !DiscoveryManager.isRelayEndpoint(it) }
             ?: connectedHost.takeIf { !DiscoveryManager.isRelayEndpoint(it) }
             ?: ""
-        if (targetHost.isBlank() || transferClient == null) return
+        val rc = serviceRef?.relayClient
+        val canDirect = targetHost.isNotBlank() && transferClient != null && peerCtx?.transportKind != "relay"
+        val canRelay = rc != null && rc.isSessionAndTunnelVerified()
+        if (!canDirect && !canRelay) return
 
         val cacheDir = org.snow.capabilities.ClipboardHandler.getClipboardCacheDir(appContext)
         items.filter { it.type == "image" && it.itemId.isNotBlank() && it.sizeBytes in 1L..MAX_CLIPBOARD_IMAGE_BYTES }
@@ -10256,11 +10709,12 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                         return@sendToActivePeerOrRelay
                     }
                     val data = resp.payload?.get("data") as? Map<*, *> ?: resp.payload
-                    val transferId = data?.get("transfer_id") as? String
+                    val transferId = (data?.get("transfer_id") as? String)?.takeIf { it.isNotBlank() }
+                    val remoteFileName = (data?.get("file_name") as? String)?.takeIf { it.isNotBlank() }
                     val sha256 = (data?.get("sha256") as? String) ?: ""
-                    val transferPort = (data?.get("transfer_port") as? Number)?.toInt() ?: fallbackPort
+                    val transferPort = (data?.get("transfer_port") as? Number)?.toInt()?.takeIf { it > 0 } ?: fallbackPort
                     val mimeType = data?.get("mime_type") as? String
-                    if (transferId.isNullOrBlank()) {
+                    if (transferId.isNullOrBlank() && remoteFileName.isNullOrBlank()) {
                         inFlightThumbnails.remove(item.itemId)
                         return@sendToActivePeerOrRelay
                     }
@@ -10268,13 +10722,46 @@ class SnowUiRepository private constructor(private val appContext: Context) {
                         try {
                             val ext = if (mimeType?.contains("jpeg") == true || mimeType?.contains("jpg") == true) "jpg" else "png"
                             val localFile = clipboardImageCacheFile(cacheDir, item.itemId, ext)
-                            val dlRes = transferClient.downloadFile(
-                                serverHost = targetHost,
-                                transferPort = transferPort,
-                                transferId = transferId,
-                                destinationFile = localFile,
-                                expectedSha256 = sha256
-                            )
+                            var dlRes: FileTransferClient.TransferResult? = if (canDirect && transferId != null) {
+                                transferClient!!.downloadFile(
+                                    serverHost = targetHost,
+                                    transferPort = transferPort,
+                                    transferId = transferId,
+                                    destinationFile = localFile,
+                                    expectedSha256 = sha256,
+                                    targetDeviceId = peerCtx?.deviceId
+                                )
+                            } else null
+                            if (dlRes !is FileTransferClient.TransferResult.Success && rc != null && rc.isSessionAndTunnelVerified()) {
+                                val pullPeer = peerCtx?.deviceId ?: rc.targetPeerId
+                                val relayTxId = transferId ?: "clippref_${item.itemId}"
+                                if (pullPeer.isNotBlank()) {
+                                    rc.sendRequestAwait(
+                                        pullPeer,
+                                        "relay_file_pull",
+                                        mapOf(
+                                            "transfer_id" to relayTxId,
+                                            "sha256" to sha256,
+                                            "file_name" to (remoteFileName ?: localFile.name),
+                                            "kind" to "clipboard_image"
+                                        ),
+                                        15_000L
+                                    )
+                                    val waitEnd = System.currentTimeMillis() + 10_000L
+                                    var staged = stagedIncomingClipRelayFiles.remove(relayTxId)
+                                        ?: serviceRef?.capabilityDispatcher?.consumeStagedClipboardFile(relayTxId)
+                                    while (staged == null && System.currentTimeMillis() < waitEnd) {
+                                        kotlinx.coroutines.delay(60L)
+                                        staged = stagedIncomingClipRelayFiles.remove(relayTxId)
+                                            ?: serviceRef?.capabilityDispatcher?.consumeStagedClipboardFile(relayTxId)
+                                    }
+                                    if (staged != null) {
+                                        staged.first.copyTo(localFile, overwrite = true)
+                                        try { staged.first.delete() } catch (_: Exception) {}
+                                        dlRes = FileTransferClient.TransferResult.Success(transferId = relayTxId, sha256 = staged.second, file = localFile)
+                                    }
+                                }
+                            }
                             if (dlRes is FileTransferClient.TransferResult.Success) {
                                 _clipboardThumbnailVersion.value = _clipboardThumbnailVersion.value + 1
                             }

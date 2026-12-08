@@ -121,8 +121,6 @@ fun DevicesScreen(
     transportSnapshots: Map<String, org.snow.network.DeviceTransportSnapshot> = emptyMap(),
     onSwitchDeviceTransport: (deviceId: String, mode: String) -> Unit = { _, _ -> },
     networks: List<org.snow.ui.SnowNetworkSummary> = emptyList(),
-    onUpdateNetworkPolicy: (networkId: String, policy: String) -> Unit = { _, _ -> },
-    onProposeNetworkMember: (networkId: String, deviceId: String) -> Unit = { _, _ -> },
     localDeviceId: String = "",
     onTransferNetworkHead: (networkId: String, targetDeviceId: String) -> Unit = { _, _ -> },
     onUnlinkNetwork: (localNetworkId: String, peerNetworkId: String) -> Unit = { _, _ -> },
@@ -158,132 +156,175 @@ fun DevicesScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Multi-Network Membership & Pending Merge Conflict Banner
+        // Unified Single-Head Active Network Card & Merge Conflict Banner
         item {
             val displayNetworks = networks.ifEmpty {
                 myNetworkId?.takeIf { it.isNotBlank() }?.let { listOf(org.snow.ui.SnowNetworkSummary(it)) } ?: emptyList()
             }
+            val activeNet = displayNetworks.firstOrNull {
+                !myNetworkId.isNullOrBlank() && it.networkId.equals(myNetworkId, ignoreCase = true)
+            } ?: displayNetworks.firstOrNull()
             SnowCard(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 16.dp
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (displayNetworks.isEmpty()) {
+                    if (activeNet == null) {
                         Text(
                             text = "Standalone (pair-only / not in a shared network yet)",
                             style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textSecondary
                         )
                     } else {
+                        val isLocalHead = activeNet.headDeviceId.isNotBlank() &&
+                            localDeviceId.isNotBlank() &&
+                            activeNet.headDeviceId.equals(localDeviceId, ignoreCase = true)
+                        val headDisplay = when {
+                            activeNet.headDeviceName.isNotBlank() -> activeNet.headDeviceName
+                            activeNet.headSnowId.isNotBlank() -> activeNet.headSnowId
+                            activeNet.headDeviceId.isNotBlank() -> activeNet.headDeviceId
+                            else -> "Unassigned"
+                        }
+                        val memberDevices = savedDevices.filter { dev ->
+                            !dev.relationship.equals("direct_peer", ignoreCase = true) &&
+                                !dev.relationship.equals("external_network", ignoreCase = true) &&
+                                dev.networkId.equals(activeNet.networkId, ignoreCase = true)
+                        }
+                        val allMemberIds = buildList<String> {
+                            if (localDeviceId.isNotBlank()) add(localDeviceId)
+                            activeNet.memberDeviceIds.forEach { id ->
+                                val clean = id.trim()
+                                if (clean.isNotBlank() && none { it.equals(clean, ignoreCase = true) }) {
+                                    add(clean)
+                                }
+                            }
+                            memberDevices.forEach { dev ->
+                                if (none { it.equals(dev.deviceId, ignoreCase = true) }) {
+                                    add(dev.deviceId)
+                                }
+                            }
+                        }
+                        val otherMembers = allMemberIds.filterNot {
+                            localDeviceId.isNotBlank() && it.equals(localDeviceId, ignoreCase = true)
+                        }
+
                         Text(
-                            text = "Active Networks (${displayNetworks.size})",
+                            text = "Active Network",
                             style = SnowTypography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = colors.textMuted
                         )
-                        displayNetworks.forEach { net ->
-                            val isLocalHead = net.headDeviceId.isNotBlank() &&
-                                localDeviceId.isNotBlank() &&
-                                net.headDeviceId.equals(localDeviceId, ignoreCase = true)
-                            val headDisplay = when {
-                                isLocalHead -> "You (${net.headDeviceName.ifBlank { "This Device" }})"
-                                net.headDeviceName.isNotBlank() -> net.headDeviceName
-                                net.headSnowId.isNotBlank() -> net.headSnowId
-                                net.headDeviceId.isNotBlank() -> net.headDeviceId
-                                else -> "Unassigned"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = activeNet.networkName.ifBlank { "SNOW Network" },
+                                    style = SnowTypography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.textPrimary
+                                )
+                                Text(
+                                    text = activeNet.networkId,
+                                    style = SnowTypography.labelMedium,
+                                    color = colors.accentCyan
+                                )
                             }
-                            val policyLabel = when (net.approvalPolicy) {
-                                "head_only" -> "Head Only"
-                                "owner_only" -> "Owner Only"
-                                else -> "All Members Vote"
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Network Head: $headDisplay",
+                                style = SnowTypography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                            if (isLocalHead) {
+                                Surface(
+                                    color = colors.accentCyan.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "You",
+                                        style = SnowTypography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = colors.accentCyan,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
+                        }
+
+                        Text(
+                            text = "Members (${allMemberIds.size})",
+                            style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textPrimary
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            allMemberIds.forEach { memId ->
+                                val isSelf = localDeviceId.isNotBlank() && memId.equals(localDeviceId, ignoreCase = true)
+                                val savedMatch = savedDevices.firstOrNull { it.deviceId.equals(memId, ignoreCase = true) }
+                                val memLabel = when {
+                                    isSelf -> "This Phone (You)"
+                                    savedMatch != null -> savedMatch.deviceName
+                                    else -> memId
+                                }
+                                val isMemHead = activeNet.headDeviceId.equals(memId, ignoreCase = true)
+                                Text(
+                                    text = if (isMemHead) "• $memLabel (Head)" else "• $memLabel",
+                                    style = SnowTypography.bodySmall,
+                                    color = colors.textSecondary
+                                )
+                            }
+                        }
+
+                        if (isLocalHead && otherMembers.isNotEmpty()) {
+                            Text(
+                                text = "Transfer Head",
+                                style = SnowTypography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textMuted
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (net.networkName.isNotBlank()) "${net.networkId} • ${net.networkName}" else net.networkId,
-                                        style = SnowTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.accentCyan
-                                    )
-                                    Text(
-                                        text = "${net.memberDeviceIds.size} peer(s) • Head: $headDisplay • $policyLabel",
-                                        style = SnowTypography.bodySmall,
-                                        color = colors.textSecondary
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                otherMembers.take(3).forEach { memId ->
+                                    val memName = savedDevices.firstOrNull {
+                                        it.deviceId.equals(memId, ignoreCase = true)
+                                    }?.deviceName ?: memId.take(10)
                                     TrustTierPill(
-                                        label = "All Vote",
-                                        selected = net.approvalPolicy == "all_members",
-                                        onClick = { onUpdateNetworkPolicy(net.networkId, "all_members") }
-                                    )
-                                    TrustTierPill(
-                                        label = "Head",
-                                        selected = net.approvalPolicy == "head_only",
-                                        onClick = { onUpdateNetworkPolicy(net.networkId, "head_only") }
-                                    )
-                                    TrustTierPill(
-                                        label = "Owner",
-                                        selected = net.approvalPolicy == "owner_only",
-                                        onClick = { onUpdateNetworkPolicy(net.networkId, "owner_only") }
+                                        label = "Transfer Head → ${memName.take(12)}",
+                                        selected = false,
+                                        onClick = { onTransferNetworkHead(activeNet.networkId, memId) }
                                     )
                                 }
                             }
-                            if (isLocalHead && net.memberDeviceIds.isNotEmpty()) {
+                        }
+
+                        if (activeNet.linkedNetworks.isNotEmpty()) {
+                            Text(
+                                text = "Linked Networks",
+                                style = SnowTypography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textMuted
+                            )
+                            activeNet.linkedNetworks.forEach { lnk ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    net.memberDeviceIds.filterNot {
-                                        it.equals(localDeviceId, ignoreCase = true)
-                                    }.take(3).forEach { memId ->
-                                        val memName = savedDevices.firstOrNull {
-                                            it.deviceId.equals(memId, ignoreCase = true)
-                                        }?.deviceName ?: memId.take(10)
-                                        TrustTierPill(
-                                            label = "Transfer Head → ${memName.take(12)}",
-                                            selected = false,
-                                            onClick = { onTransferNetworkHead(net.networkId, memId) }
-                                        )
-                                    }
-                                }
-                            }
-                            if (net.linkedNetworks.isNotEmpty()) {
-                                net.linkedNetworks.forEach { lnk ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Linked: ${lnk.peerNetworkId}${if (lnk.peerNetworkName.isNotBlank()) " (${lnk.peerNetworkName})" else ""}",
-                                            style = SnowTypography.bodySmall,
-                                            color = colors.textSecondary,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                    Text(
+                                        text = "${lnk.peerNetworkName.ifBlank { lnk.peerNetworkId }} (${lnk.peerNetworkId})",
+                                        style = SnowTypography.bodySmall,
+                                        color = colors.textSecondary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isLocalHead) {
                                         TrustTierPill(
                                             label = "Unlink",
                                             selected = false,
-                                            onClick = { onUnlinkNetwork(net.networkId, lnk.peerNetworkId) }
-                                        )
-                                    }
-                                }
-                            }
-                            val inviteCandidates = savedDevices.filter { dev ->
-                                dev.deviceId !in net.memberDeviceIds
-                            }
-                            if (inviteCandidates.isNotEmpty()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    inviteCandidates.take(3).forEach { cand ->
-                                        TrustTierPill(
-                                            label = "+ Invite ${cand.deviceName.take(12)}",
-                                            selected = false,
-                                            onClick = { onProposeNetworkMember(net.networkId, cand.deviceId) }
+                                            onClick = { onUnlinkNetwork(activeNet.networkId, lnk.peerNetworkId) }
                                         )
                                     }
                                 }

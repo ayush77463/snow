@@ -225,6 +225,6 @@ class M46AdaptiveUiAndSettingsTest {
         assertTrue(appSrc.contains("repository.connectSnowIdStep2WithPin("))
         assertTrue(appSrc.contains("repository.cancelTransfer("))
         assertTrue(appSrc.contains("repository.dismissTransfer("))
-        assertTrue(appSrc.contains("7.1.3"))
+        assertTrue(appSrc.contains("7.1.4"))
     }
 }

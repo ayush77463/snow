@@ -188,8 +188,8 @@ class Stage6ARegressionTest {
         assertTrue(discoverySrc.contains("onWakeTargetMatched"))
 
         val gradleSrc = resolveModuleFile("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("versionCode = 9"))
-        assertTrue(gradleSrc.contains("versionName = \"7.1.3\""))
+        assertTrue(gradleSrc.contains("versionCode = 10"))
+        assertTrue(gradleSrc.contains("versionName = \"7.1.4\""))
 
         val settingsSrc = resolveModuleFile("src/main/java/org/snow/ui/settings/SettingsScreen.kt").readText()
         assertTrue(settingsSrc.contains("ColorOS") || settingsSrc.contains("Restricted"))

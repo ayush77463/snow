@@ -2,7 +2,7 @@
 ; Builds a self-contained, user-level or system-wide Windows installer.
 
 #define MyAppName "SNOW"
-#define MyAppVersion "7.1.3"
+#define MyAppVersion "7.1.4"
 #define MyAppPublisher "SNOW Project"
 #define MyAppURL "https://github.com/ayush77463/snow"
 #define MyAppExeName "snow.exe"

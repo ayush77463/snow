@@ -230,11 +230,11 @@ class Milestone3BSection5TransportUiPlayProtectTest {
         assertTrue(settingsSrc.contains("Application Updates"))
 
         val appLauncherSrc = resolveModuleFile("src/main/java/org/snow/capabilities/AppLauncherHandler.kt").readText()
-        assertFalse(appLauncherSrc.contains("canDrawOverlays"))
+        assertTrue(appLauncherSrc.contains("DIRECT_BACKGROUND_OVERLAY"))
         assertTrue(appLauncherSrc.contains("NOTIFICATION_TAP_REQUIRED"))
 
         val dispatcherSrc = resolveModuleFile("src/main/java/org/snow/capabilities/AndroidCapabilityDispatcher.kt").readText()
-        assertFalse(dispatcherSrc.contains("canDrawOverlays"))
+        assertTrue(dispatcherSrc.contains("canLaunchFromBackgroundOverlay"))
 
         // M4.6: AndroidFileHandler checks Environment.isExternalStorageManager() for OWNER_MANUAL full storage only;
         // AI_MCP stays sandboxed to Transfer Folder (SAF), and stubCtx without Android 11 runtime defaults false.

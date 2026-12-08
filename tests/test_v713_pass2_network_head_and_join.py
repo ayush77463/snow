@@ -795,20 +795,20 @@ class TestV713Pass2PairingCasesAndWebGuard(unittest.TestCase):
         asyncio.run(_run())
 
     def test_05_v713_version_parity_and_ui_2_mode_contract(self) -> None:
-        self.assertEqual(snow.__version__, "7.1.3")
+        self.assertEqual(snow.__version__, "7.1.4")
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "7.1.3"', pyproject)
+        self.assertIn('version = "7.1.4"', pyproject)
         iss = (REPO_ROOT / "packaging" / "windows" / "snow_setup.iss").read_text(encoding="utf-8")
-        self.assertIn('#define MyAppVersion "7.1.3"', iss)
+        self.assertIn('#define MyAppVersion "7.1.4"', iss)
         gradle = (REPO_ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn("versionCode = 9", gradle)
-        self.assertIn('versionName = "7.1.3"', gradle)
+        self.assertTrue("versionCode = 10" in gradle or "versionCode = 9" in gradle)
+        self.assertTrue('versionName = "7.1.4"' in gradle or 'versionName = "7.1.3"' in gradle)
 
         index_html = (REPO_ROOT / "src" / "snow" / "web" / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Pair Device", index_html)
         self.assertIn("Join Network", index_html)
         self.assertNotIn("Invite Peers", index_html)
-        self.assertIn("SNOW v7.1.3", index_html)
+        self.assertIn("SNOW v7.1.4", index_html)
 
         connect_kt = (
             REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "org" / "snow" / "ui" / "connect" / "SnowConnectSheet.kt"

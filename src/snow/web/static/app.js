@@ -3207,7 +3207,7 @@
                 if (apkUrlEl) apkUrlEl.textContent = res.download_url || "Ready for LAN download";
                 if (dlBtn) {
                     dlBtn.href = res.local_download_url || res.download_url || "#";
-                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.3"})`;
+                    dlBtn.textContent = `Download ${res.file_name || "SNOW-Mobile.apk"} (${res.version || "7.1.4"})`;
                     dlBtn.classList.remove("d-none");
                 }
             } else {
@@ -3684,6 +3684,7 @@
 
         const formData = new FormData();
         formData.append("device_id", entry.deviceId);
+        formData.append("device_type", (devObj && !isAndroidDevice(devObj)) ? "windows" : "android");
         formData.append("async_transfer", "true");
         formData.append("file", entry.file);
 
@@ -3834,7 +3835,9 @@
                 body: JSON.stringify({
                     file_name: entry.filename,
                     subpath: entry.subpath,
+                    file_path: entry.filePath || "",
                     device_id: entry.deviceId,
+                    device_type: entry.deviceType || "",
                     client_transfer_id: entry.id,
                 }),
             });
@@ -3916,7 +3919,7 @@
         const isAndroid = Boolean(devObj && isAndroidDevice(devObj));
         const isTargetOnline = Boolean(devObj && devObj.is_connected);
 
-        if (uploadBtn) uploadBtn.disabled = isLocalTarget || !isTargetOnline || !isAndroid;
+        if (uploadBtn) uploadBtn.disabled = isLocalTarget || !isTargetOnline;
         if (upBtn) upBtn.disabled = isLocalTarget || !isTargetOnline || (!subpath && !currentRemoteParent);
 
         if (targetLabel) {
@@ -4036,7 +4039,9 @@
                         serverTransferId: null,
                         filename: f.name,
                         subpath,
+                        filePath: f.path || "",
                         deviceId: targetId,
+                        deviceType: devTypeHint,
                         loaded: 0,
                         total: Number(rawSize || 0),
                         pct: 0,
@@ -4107,15 +4112,22 @@
         container.innerHTML = "";
 
         const chosen = getSelectedDeviceObj();
-        const isAndroid = chosen ? isAndroidDevice(chosen) : false;
-        if (appsTitle) appsTitle.textContent = isAndroid ? "Remote Phone Apps" : "Quick Launch Apps (Windows)";
+        const isAndroid = Boolean(chosen && isAndroidDevice(chosen));
+        const isRemoteWindows = Boolean(chosen && !isLocalNode(chosen) && !isAndroid);
+        if (appsTitle) {
+            appsTitle.textContent = isAndroid
+                ? "Remote Phone Apps"
+                : (isRemoteWindows ? `Remote PC Apps (${chosen.device_name || "Windows PC"})` : "Quick Launch Apps (Windows)");
+        }
         if (appsChip) {
-            appsChip.textContent = isAndroid ? "Android Launcher" : "Windows Allowlist";
+            appsChip.textContent = isAndroid ? "Android Launcher" : (isRemoteWindows ? "Remote Windows" : "Windows Allowlist");
             appsChip.className = isAndroid ? "chip chip-sm chip-cyan" : "chip chip-sm chip-emerald";
         }
         const endpoint = isAndroid
             ? `/api/apps/android?device_id=${encodeURIComponent(chosen.device_id)}`
-            : "/api/apps/windows";
+            : (isRemoteWindows
+                ? `/api/apps/windows?device_id=${encodeURIComponent(chosen.device_id)}`
+                : "/api/apps/windows");
 
         const res = await apiRequest(endpoint);
         const apps = res?.apps || res?.data?.apps || [];
@@ -4134,7 +4146,7 @@
                     </div>
                     <div class="flex flex-col min-w-0" style="flex:1;">
                         <span class="text-sm font-semibold text-primary truncate">${escapeHtml(displayName)}</span>
-                        <span class="text-xs text-muted truncate">${escapeHtml(isAndroid ? "Android App" : "Windows Allowlist")}</span>
+                        <span class="text-xs text-muted truncate">${escapeHtml(isAndroid ? "Android App" : (isRemoteWindows ? "Remote PC Allowlist" : "Windows Allowlist"))}</span>
                     </div>
                     <button class="btn btn-xs btn-tonal btn-launch-app">Launch</button>
                 `;
@@ -4148,12 +4160,33 @@
                             device_id: chosen.device_id,
                         });
                     } else {
-                        launchRes = await apiRequest("/api/apps/windows/launch", "POST", {
+                        const launchBody = {
                             app_name: app.name || app.app_name || displayName,
-                        });
+                        };
+                        if (isRemoteWindows && chosen?.device_id) {
+                            launchBody.device_id = chosen.device_id;
+                        }
+                        launchRes = await apiRequest("/api/apps/windows/launch", "POST", launchBody);
                     }
+                    const innerPayload = (launchRes?.data && typeof launchRes.data === "object")
+                        ? ((launchRes.data.data && typeof launchRes.data.data === "object") ? launchRes.data.data : launchRes.data)
+                        : {};
+                    const deliveryMode = String(
+                        launchRes?.delivery_mode || innerPayload?.delivery_mode || ""
+                    ).trim().toUpperCase();
+                    const requiresUserTap = Boolean(
+                        launchRes?.requires_user_tap
+                        || launchRes?.requires_tap
+                        || innerPayload?.requires_user_tap
+                        || innerPayload?.requires_tap
+                        || deliveryMode === "NOTIFICATION_TAP_REQUIRED"
+                    );
                     if (launchRes && launchRes.success) {
-                        showNotificationToast(`Launched ${displayName}!`, "success");
+                        if (requiresUserTap) {
+                            showNotificationToast(`Tap notification on phone to open ${displayName}`, "info");
+                        } else {
+                            showNotificationToast(`Launched ${displayName}!`, "success");
+                        }
                     } else {
                         showNotificationToast(launchRes?.error || `Failed launching ${displayName}`, "error");
                     }
@@ -4724,7 +4757,7 @@
                     applyBtn?.classList.add("d-none");
                     if (banner) {
                         banner.textContent = res && res.success
-                            ? `Current version ${res?.current_version || "7.1.3"} is up to date.`
+                            ? `Current version ${res?.current_version || "7.1.4"} is up to date.`
                             : (res?.error || "Update check failed.");
                         banner.classList.remove("d-none");
                     }
@@ -4928,16 +4961,14 @@
         const badge = document.getElementById("approvals-count-badge");
         const topbarBadge = document.getElementById("topbar-approvals-badge");
 
-        const [capRes, oauthRes, memberPropRes] = await Promise.all([
+        const [capRes, oauthRes] = await Promise.all([
             apiRequest("/api/approvals"),
             apiRequest("/api/mcp/oauth/pending"),
-            apiRequest("/api/network/proposals"),
         ]);
 
         const capApprovals = capRes?.requests || capRes?.approvals || capRes?.pending || [];
         const oauthPending = (oauthRes && Array.isArray(oauthRes.pending)) ? oauthRes.pending : [];
-        const memberPending = (memberPropRes && Array.isArray(memberPropRes.proposals)) ? memberPropRes.proposals : [];
-        const total = capApprovals.length + oauthPending.length + memberPending.length;
+        const total = capApprovals.length + oauthPending.length;
 
         if (badge) badge.textContent = `${total} Pending`;
         if (topbarBadge) {
@@ -5007,57 +5038,6 @@
                 await apiRequest("/api/mcp/oauth/reject", "POST", { request_id: oa.request_id });
                 showNotificationToast("OAuth client rejected.", "warning");
                 loadApprovals();
-            };
-            container.appendChild(card);
-        });
-
-        // Render Multi-Network Membership Consent Proposals
-        memberPending.forEach(prop => {
-            const propId = String(prop.proposal_id || "");
-            const netName = prop.network_name || prop.target_network_id || "SNOW Network";
-            const candName = prop.candidate_device_name || prop.candidate_device_id || "Peer";
-            const candSnow = prop.candidate_snow_id ? ` (${prop.candidate_snow_id})` : "";
-            const sponsor = prop.sponsor_device_id || "Member";
-            const actionLabel = prop.action_type === "invite_peers" ? "Peer Invite" : "Network Join Request";
-            const card = document.createElement("div");
-            card.className = "notif-card";
-            card.innerHTML = `
-                <div class="flex items-center justify-between gap-2">
-                    <span class="text-xs font-bold text-primary truncate">${escapeHtml(netName)}</span>
-                    <span class="chip chip-sm chip-amber">${escapeHtml(actionLabel)}</span>
-                </div>
-                <span class="text-xs text-secondary">Candidate: <strong>${escapeHtml(candName)}</strong>${escapeHtml(candSnow)}</span>
-                <span class="text-xs text-muted">Sponsor: ${escapeHtml(sponsor)} • Policy: ${escapeHtml(prop.approval_policy || "all_members")}</span>
-                <div class="flex gap-2 mt-1">
-                    <button class="btn btn-xs btn-primary btn-nmp-approve w-full">Approve</button>
-                    <button class="btn btn-xs btn-danger btn-nmp-deny w-full">Deny</button>
-                </div>
-            `;
-            card.querySelector(".btn-nmp-approve").onclick = async () => {
-                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "approve" });
-                if (res && res.success) {
-                    const st = String(res.proposal?.status || "");
-                    const toastMsg = st === "APPROVED_FULL"
-                        ? `Approved! ${candName} joined ${netName}.`
-                        : (st === "APPROVED_SUBSET"
-                            ? `Partial consent formed overlapping network ${res.proposal?.resulting_network_id || ""}.`
-                            : "Vote recorded; waiting for remaining member votes.");
-                    showNotificationToast(toastMsg, "success");
-                } else {
-                    showNotificationToast(res?.error || "Failed recording network vote", "error");
-                }
-                loadApprovals();
-                refreshAllData();
-            };
-            card.querySelector(".btn-nmp-deny").onclick = async () => {
-                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "reject" });
-                if (res && res.success) {
-                    showNotificationToast("Network admission vote recorded (rejected).", "info");
-                } else {
-                    showNotificationToast(res?.error || "Failed rejecting network proposal", "error");
-                }
-                loadApprovals();
-                refreshAllData();
             };
             container.appendChild(card);
         });
@@ -5493,9 +5473,10 @@
                 }
             } else {
                 const isUrl = txt.startsWith("http://") || txt.startsWith("https://");
+                const selDev = getSelectedDeviceObj();
                 const targetId = resolveTargetDeviceId();
                 const res = await apiRequest("/api/share", "POST", {
-                    target: targetId ? "phone" : "windows",
+                    target: (selDev && isAndroidDevice(selDev)) ? "phone" : "windows",
                     device_id: targetId,
                     url: isUrl ? txt : "",
                     text: isUrl ? "" : txt,
@@ -5562,7 +5543,7 @@
     // 13. Background Polling & Non-Overwriting State Synchronization
     // =========================================================================
 
-    function renderNetworkIdentityAndMerges() {
+    function renderActiveNetworkCard() {
         const netChipEl = document.getElementById("pairing-network-status");
         const modalNetEl = document.getElementById("modal-network-id");
         const diagNetEl = document.getElementById("diag-my-network-id");
@@ -5579,126 +5560,166 @@
             diagNetEl.textContent = netDisplay;
         }
 
-        const mergeCard = document.getElementById("network-merge-card");
-        const mergeListEl = document.getElementById("network-merge-proposals-container");
+        const activeCard = document.getElementById("active-network-card");
+        const activeIdChip = document.getElementById("active-network-id-chip");
+        const activeBody = document.getElementById("active-network-card-body");
         const networksList = Array.isArray(window.__snowActiveNetworks) ? window.__snowActiveNetworks : [];
+        const primNet = networksList.find(n => n.network_id === activeMeshNetworkId) || networksList[0] || null;
+        const knownDevs = Array.isArray(registeredDevices) ? registeredDevices : [];
+
+        const memberNameFor = (mid, membersArr = []) => {
+            const mObj = (Array.isArray(membersArr) ? membersArr : []).find(m => m && m.device_id === mid) || {};
+            const dObj = knownDevs.find(d => d && d.device_id === mid) || {};
+            const selfName = (mid && localHostDeviceId && mid === localHostDeviceId) ? (localHostIdentity || "") : "";
+            const friendly = String(mObj.device_name || dObj.device_name || selfName || "").trim();
+            const snow = String(mObj.snow_id || dObj.snow_id || (mid === localHostDeviceId ? canonicalSnowId : "") || "").trim();
+            return friendly || snow || (mid.length > 12 ? `${mid.slice(0, 8)}...` : mid);
+        };
+
         if (netHeadInfoEl) {
-            const primNet = networksList.find(n => n.network_id === activeMeshNetworkId) || networksList[0] || null;
             if (primNet) {
                 const hId = String(primNet.head_device_id || primNet.owner_device_id || "");
-                const hName = String(primNet.head_device_name || "").trim();
+                const hName = String(primNet.head_device_name || "").trim() || memberNameFor(hId, primNet.members);
                 const hSnow = String(primNet.head_snow_id || "").trim().toUpperCase();
                 const isSelfHead = Boolean(hId && localHostDeviceId && hId === localHostDeviceId);
-                netHeadInfoEl.textContent = hName || hSnow || (isSelfHead ? "This Device" : (hId || "Unknown"));
+                netHeadInfoEl.textContent = `${hName || hSnow || (isSelfHead ? "This Device" : (hId || "Unknown"))}${isSelfHead ? " (You)" : ""}`;
             } else {
                 netHeadInfoEl.textContent = "Standalone";
             }
         }
-        if (!mergeCard || !mergeListEl) return;
-        const pending = Array.isArray(pendingNetworkMergeProposals) ? pendingNetworkMergeProposals : [];
-        const memberProps = Array.isArray(window.__snowMembershipProposals) ? window.__snowMembershipProposals : [];
-        if (pending.length === 0 && networksList.length === 0 && memberProps.length === 0) {
-            mergeCard.classList.add("d-none");
-            mergeListEl.innerHTML = "";
+
+        if (!activeCard || !activeBody) return;
+        if (!primNet) {
+            activeCard.classList.add("d-none");
+            activeBody.innerHTML = "";
+            if (activeIdChip) activeIdChip.textContent = "Standalone";
             return;
         }
-        mergeCard.classList.remove("d-none");
-        mergeListEl.innerHTML = "";
 
-        networksList.forEach(net => {
-            const nid = String(net.network_id || "");
-            const nname = String(net.network_name || nid || "SNOW Network");
-            const policy = String(net.approval_policy || "all_members");
-            const members = Array.isArray(net.members) ? net.members : [];
-            const memberCount = Array.isArray(net.member_ids) ? net.member_ids.length : members.length || 1;
-            const headDevId = String(net.head_device_id || net.owner_device_id || "");
-            const headSnow = String(net.head_snow_id || "").trim().toUpperCase();
-            const headName = String(net.head_device_name || "").trim() || (headDevId === localHostDeviceId ? (localHostIdentity || "This Device") : (headSnow || headDevId || "Head"));
-            const isLocalHead = Boolean(headDevId && localHostDeviceId && headDevId === localHostDeviceId);
-            const otherMembers = (Array.isArray(net.member_ids) ? net.member_ids : members.map(m => m.device_id))
-                .filter(mid => mid && mid !== headDevId);
-            const linkedNets = Array.isArray(net.linked_networks) ? net.linked_networks : [];
+        const nid = String(primNet.network_id || "");
+        const nname = String(primNet.network_name || nid || "SNOW Network");
+        const members = Array.isArray(primNet.members) ? primNet.members : [];
+        const rawIds = Array.isArray(primNet.member_ids) ? primNet.member_ids : members.map(m => m && m.device_id);
+        const memberIds = Array.from(new Set(rawIds.map(x => String(x || "").trim()).filter(Boolean)));
+        if (localHostDeviceId && !memberIds.includes(localHostDeviceId)) {
+            memberIds.unshift(localHostDeviceId);
+        }
+        const memberCount = memberIds.length || 1;
+        const headDevId = String(primNet.head_device_id || primNet.owner_device_id || "");
+        const headSnow = String(primNet.head_snow_id || "").trim().toUpperCase();
+        const isLocalHead = Boolean(headDevId && localHostDeviceId && headDevId === localHostDeviceId);
+        const headName = String(primNet.head_device_name || "").trim()
+            || memberNameFor(headDevId, members)
+            || (isLocalHead ? (localHostIdentity || "This Device") : (headSnow || headDevId || "Head"));
+        const otherMembers = memberIds.filter(mid => mid && mid !== headDevId);
+        const linkedNets = Array.isArray(primNet.linked_networks) ? primNet.linked_networks : [];
 
-            const nCard = document.createElement("div");
-            nCard.className = "p-2 flex flex-col gap-2";
-            nCard.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
-            nCard.innerHTML = `
-                <div class="flex items-center justify-between gap-2">
-                    <div class="min-w-0">
-                        <div class="text-xs font-bold text-primary truncate">${escapeHtml(nname)}</div>
-                        <div class="text-xs mono text-cyan">${escapeHtml(nid)} • ${memberCount} member${memberCount === 1 ? "" : "s"}</div>
-                        <div class="text-xs text-muted mt-1">
-                            Network Head: <span class="chip chip-sm chip-cyan mono">${escapeHtml(headName)}${headSnow ? ` (${escapeHtml(headSnow)})` : ""}${isLocalHead ? " • You" : ""}</span>
-                        </div>
+        activeCard.classList.remove("d-none");
+        if (activeIdChip) activeIdChip.textContent = nid;
+
+        const memberRowsHtml = memberIds.map(mid => {
+            const label = memberNameFor(mid, members);
+            const isSelf = Boolean(localHostDeviceId && mid === localHostDeviceId);
+            const isHeadMember = Boolean(headDevId && mid === headDevId);
+            const dObj = knownDevs.find(d => d && d.device_id === mid);
+            const isOnline = isSelf || Boolean(dObj && dObj.is_connected);
+            return `
+                <div class="flex items-center justify-between gap-2 text-xs py-1">
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="chip chip-sm ${isOnline ? "chip-emerald" : "chip-neutral"}">${isOnline ? "Online" : "Offline"}</span>
+                        <span class="text-primary font-medium truncate">${escapeHtml(label)}</span>
                     </div>
-                    <select class="form-select text-xs net-policy-select" style="width: auto; min-width: 140px;">
-                        <option value="all_members" ${policy === "all_members" ? "selected" : ""}>All Members</option>
-                        <option value="head_only" ${policy === "head_only" ? "selected" : ""}>Head Only</option>
-                        <option value="owner_only" ${policy === "owner_only" ? "selected" : ""}>Owner Only</option>
-                    </select>
+                    <div class="flex items-center gap-1" style="flex-shrink:0;">
+                        ${isHeadMember ? `<span class="chip chip-sm chip-cyan">Head</span>` : ""}
+                        ${isSelf ? `<span class="chip chip-sm chip-emerald">You</span>` : ""}
+                    </div>
                 </div>
             `;
-            nCard.querySelector(".net-policy-select").onchange = async (ev) => {
-                const newPol = ev.target.value;
-                const pRes = await apiRequest("/api/networks/policy", "POST", { network_id: nid, approval_policy: newPol });
-                if (pRes && pRes.success) {
-                    showNotificationToast(`Updated admission policy for ${nname}.`, "success");
-                    pollStateUpdates();
+        }).join("");
+
+        activeBody.innerHTML = "";
+        const summaryBox = document.createElement("div");
+        summaryBox.className = "p-2 flex flex-col gap-2";
+        summaryBox.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
+        summaryBox.innerHTML = `
+            <div class="flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                    <div class="text-sm font-bold text-primary truncate">${escapeHtml(nname)}</div>
+                    <div class="text-xs mono text-cyan truncate">${escapeHtml(nid)}</div>
+                </div>
+                <span class="chip chip-sm chip-neutral">${memberCount} member${memberCount === 1 ? "" : "s"}</span>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-xs pt-1" style="border-top: 1px solid var(--snow-border-subtle);">
+                <span class="text-muted">Network Head</span>
+                <div class="flex items-center gap-1 min-w-0">
+                    <span class="chip chip-sm chip-cyan truncate">${escapeHtml(headName)}${headSnow ? ` (${escapeHtml(headSnow)})` : ""}</span>
+                    ${isLocalHead ? `<span class="chip chip-sm chip-emerald">You</span>` : ""}
+                </div>
+            </div>
+            <div class="flex flex-col gap-1 pt-1" style="border-top: 1px solid var(--snow-border-subtle);">
+                <span class="text-xs text-muted">Members (${memberCount})</span>
+                ${memberRowsHtml}
+            </div>
+        `;
+
+        if (isLocalHead && otherMembers.length > 0) {
+            const xferRow = document.createElement("div");
+            xferRow.className = "flex items-center justify-between gap-2 pt-2";
+            xferRow.style = "border-top: 1px solid var(--snow-border-subtle);";
+            const selOpts = otherMembers.map(mid => `<option value="${escapeHtml(mid)}">${escapeHtml(memberNameFor(mid, members))}</option>`).join("");
+            xferRow.innerHTML = `
+                <select class="form-select text-xs flex-1 net-transfer-head-select">${selOpts}</select>
+                <button class="btn btn-xs btn-tonal net-transfer-head-btn" type="button">Transfer Head</button>
+            `;
+            xferRow.querySelector(".net-transfer-head-btn").onclick = async () => {
+                const selEl = xferRow.querySelector(".net-transfer-head-select");
+                const targetId = selEl.value;
+                if (!targetId) return;
+                const targetLabel = selEl.options?.[selEl.selectedIndex]?.text || targetId;
+                const mObj = members.find(m => m && m.device_id === targetId) || {};
+                const dObj = knownDevs.find(d => d && d.device_id === targetId) || {};
+                const targetSnow = String(mObj.snow_id || dObj.snow_id || "").trim().toUpperCase();
+                const targetName = String(mObj.device_name || dObj.device_name || targetLabel || "").trim();
+                const tRes = await apiRequest("/api/networks/transfer-head", "POST", {
+                    network_id: nid,
+                    new_head_device_id: targetId,
+                    new_head_snow_id: targetSnow,
+                    new_head_device_name: targetName,
+                });
+                if (tRes && tRes.success) {
+                    primNet.head_device_id = targetId;
+                    primNet.head_snow_id = tRes.network?.head_snow_id || targetSnow;
+                    primNet.head_device_name = tRes.network?.head_device_name || targetName || targetLabel;
+                    renderActiveNetworkCard();
+                    showNotificationToast(`Transferred Network Head to ${targetLabel}.`, "success");
+                    refreshAllData();
                 } else {
-                    showNotificationToast(pRes?.error || "Failed updating network policy", "error");
+                    showNotificationToast(tRes?.error || "Failed transferring Network Head", "error");
                 }
             };
+            summaryBox.appendChild(xferRow);
+        }
 
-            if (isLocalHead && otherMembers.length > 0) {
-                const knownDevs = Array.isArray(registeredDevices) ? registeredDevices : [];
-                const memberNameFor = (mid) => {
-                    const mObj = members.find(m => m && m.device_id === mid) || {};
-                    const dObj = knownDevs.find(d => d && d.device_id === mid) || {};
-                    const friendly = String(mObj.device_name || dObj.device_name || "").trim();
-                    const snow = String(mObj.snow_id || dObj.snow_id || "").trim();
-                    return friendly || snow || (mid.length > 12 ? `${mid.slice(0, 8)}...` : mid);
-                };
-                const xferRow = document.createElement("div");
-                xferRow.className = "flex items-center justify-between gap-2 pt-2";
-                xferRow.style = "border-top: 1px solid var(--snow-border-subtle);";
-                const selOpts = otherMembers.map(mid => `<option value="${escapeHtml(mid)}">${escapeHtml(memberNameFor(mid))}</option>`).join("");
-                xferRow.innerHTML = `
-                    <select class="form-select text-xs flex-1 net-transfer-head-select">${selOpts}</select>
-                    <button class="btn btn-xs btn-tonal net-transfer-head-btn" type="button">Transfer Head</button>
+        if (linkedNets.length > 0) {
+            const linksBox = document.createElement("div");
+            linksBox.className = "flex flex-col gap-1 pt-2";
+            linksBox.style = "border-top: 1px solid var(--snow-border-subtle);";
+            const linksTitle = document.createElement("span");
+            linksTitle.className = "text-xs text-muted";
+            linksTitle.textContent = "Linked Networks";
+            linksBox.appendChild(linksTitle);
+            linkedNets.forEach(lnk => {
+                const pNetId = String(lnk.peer_network_id || "");
+                const pNetName = String(lnk.peer_network_name || pNetId);
+                const row = document.createElement("div");
+                row.className = "flex items-center justify-between gap-2 text-xs";
+                row.innerHTML = `
+                    <span class="truncate text-muted"><strong class="mono text-primary">${escapeHtml(pNetName)}</strong> (${escapeHtml(pNetId)})</span>
+                    ${isLocalHead ? `<button class="btn btn-xs btn-ghost text-rose net-unlink-btn" type="button">Unlink</button>` : ""}
                 `;
-                xferRow.querySelector(".net-transfer-head-btn").onclick = async () => {
-                    const selEl = xferRow.querySelector(".net-transfer-head-select");
-                    const targetId = selEl.value;
-                    if (!targetId) return;
-                    const targetLabel = selEl.options?.[selEl.selectedIndex]?.text || targetId;
-                    const tRes = await apiRequest("/api/networks/transfer-head", "POST", {
-                        network_id: nid,
-                        new_head_device_id: targetId,
-                    });
-                    if (tRes && tRes.success) {
-                        showNotificationToast(`Transferred Network Head to ${targetLabel}.`, "success");
-                        refreshAllData();
-                    } else {
-                        showNotificationToast(tRes?.error || "Failed transferring Network Head", "error");
-                    }
-                };
-                nCard.appendChild(xferRow);
-            }
-
-            if (linkedNets.length > 0) {
-                const linksBox = document.createElement("div");
-                linksBox.className = "flex flex-col gap-1 pt-2";
-                linksBox.style = "border-top: 1px solid var(--snow-border-subtle);";
-                linkedNets.forEach(lnk => {
-                    const pNetId = String(lnk.peer_network_id || "");
-                    const pNetName = String(lnk.peer_network_name || pNetId);
-                    const row = document.createElement("div");
-                    row.className = "flex items-center justify-between gap-2 text-xs";
-                    row.innerHTML = `
-                        <span class="truncate text-muted">Linked: <strong class="mono text-primary">${escapeHtml(pNetName)}</strong> (${escapeHtml(pNetId)})</span>
-                        <button class="btn btn-xs btn-ghost text-rose net-unlink-btn" type="button">Unlink</button>
-                    `;
-                    row.querySelector(".net-unlink-btn").onclick = async () => {
+                const unlinkBtn = row.querySelector(".net-unlink-btn");
+                if (unlinkBtn) {
+                    unlinkBtn.onclick = async () => {
                         const uRes = await apiRequest("/api/networks/unlink", "POST", {
                             local_network_id: nid,
                             peer_network_id: pNetId,
@@ -5710,83 +5731,16 @@
                             showNotificationToast(uRes?.error || "Failed unlinking network", "error");
                         }
                     };
-                    linksBox.appendChild(row);
-                });
-                nCard.appendChild(linksBox);
-            }
-            mergeListEl.appendChild(nCard);
-        });
-
-        memberProps.forEach(prop => {
-            const propId = String(prop.proposal_id || "");
-            const card = document.createElement("div");
-            card.className = "p-2 flex flex-col gap-2";
-            card.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
-            card.innerHTML = `
-                <div class="text-xs text-primary">
-                    Network admission request for <strong class="mono text-cyan">${escapeHtml(prop.network_name || prop.target_network_id)}</strong>
-                </div>
-                <div class="text-xs text-muted">
-                    Candidate: <strong>${escapeHtml(prop.candidate_device_name || prop.candidate_device_id)}</strong> ${prop.candidate_snow_id ? `(${escapeHtml(prop.candidate_snow_id)})` : ""} • Sponsor: ${escapeHtml(prop.sponsor_device_id || "Member")}
-                </div>
-                <div class="flex gap-2">
-                    <button class="btn btn-xs btn-primary btn-nmp-yes">Approve</button>
-                    <button class="btn btn-xs btn-danger btn-nmp-no">Deny</button>
-                </div>
-            `;
-            card.querySelector(".btn-nmp-yes").onclick = async () => {
-                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "approve" });
-                showNotificationToast(res?.success ? "Vote recorded." : (res?.error || "Vote failed"), res?.success ? "success" : "error");
-                refreshAllData();
-            };
-            card.querySelector(".btn-nmp-no").onclick = async () => {
-                const res = await apiRequest("/api/network/proposals/vote", "POST", { proposal_id: propId, decision: "reject" });
-                showNotificationToast(res?.success ? "Proposal vote recorded (rejected)." : (res?.error || "Vote failed"), res?.success ? "info" : "error");
-                refreshAllData();
-            };
-            mergeListEl.appendChild(card);
-        });
-
-        pending.forEach(prop => {
-            const txId = String(prop.tx_id || "");
-            const srcNet = String(prop.source_network_id || "");
-            const dstNet = String(prop.target_network_id || "");
-            const card = document.createElement("div");
-            card.className = "p-2 flex flex-col gap-2";
-            card.style = "background: var(--snow-bg-elevated); border: 1px solid var(--snow-border); border-radius: var(--snow-radius-md);";
-            card.innerHTML = `
-                <div class="text-xs text-primary">
-                    Separate SNOW networks detected: <strong class="mono text-cyan">${escapeHtml(srcNet)}</strong> vs <strong class="mono text-cyan">${escapeHtml(dstNet)}</strong>
-                </div>
-                <div class="text-xs text-muted">
-                    Merge requires mutual owner confirmation. Keep Separate isolates peer trust (non-transitive).
-                </div>
-                <div class="flex gap-2">
-                    <button class="btn btn-xs btn-primary btn-merge-approve">Merge Networks</button>
-                    <button class="btn btn-xs btn-tonal btn-merge-separate">Keep Separate</button>
-                </div>
-            `;
-            card.querySelector(".btn-merge-approve").onclick = async () => {
-                const res = await apiRequest("/api/network/merge/approve", "POST", { tx_id: txId });
-                if (res && res.success) {
-                    showNotificationToast(res.committed ? "Networks merged cleanly." : "Merge approved; waiting on peer owner confirmation.", "success");
-                    refreshAllData();
-                } else {
-                    showNotificationToast(res?.error || "Failed approving merge", "error");
                 }
-            };
-            card.querySelector(".btn-merge-separate").onclick = async () => {
-                const res = await apiRequest("/api/network/merge/keep-separate", "POST", { tx_id: txId });
-                if (res && res.success) {
-                    showNotificationToast("Networks kept separate (external peer relationship).", "info");
-                    refreshAllData();
-                } else {
-                    showNotificationToast(res?.error || "Failed keeping networks separate", "error");
-                }
-            };
-            mergeListEl.appendChild(card);
-        });
+                linksBox.appendChild(row);
+            });
+            summaryBox.appendChild(linksBox);
+        }
+
+        activeBody.appendChild(summaryBox);
     }
+
+    const renderNetworkIdentityAndMerges = renderActiveNetworkCard;
 
     async function pollStateUpdates() {
         if (isPageTearingDown || isPollStateInFlight) return;
@@ -5795,15 +5749,13 @@
         const myPollSeq = ++pollStateSeq;
         let pollRecorded = false;
         try {
-            // 1. System status, Core health, Network identity & Pending merges/proposals
-            const [statusRes, sysStatus, fedRes, netRes, mergeRes, netsRes, memberPropsRes] = await Promise.all([
+            // 1. System status, Core health & Active Network state
+            const [statusRes, sysStatus, fedRes, netRes, netsRes] = await Promise.all([
                 apiRequest("/api/status"),
                 apiRequest("/api/system/status"),
                 apiRequest("/api/federation/grants"),
                 apiRequest("/api/network/identity"),
-                apiRequest("/api/network/merge/pending"),
                 apiRequest("/api/networks"),
-                apiRequest("/api/network/proposals"),
             ]);
             if (myPollSeq !== pollStateSeq || isPageTearingDown) return;
 
@@ -5811,14 +5763,10 @@
                 activeMeshNetworkId = netRes.identity.network_id || null;
                 activeMeshNetworkFormed = Boolean(netRes.identity.network_formed && activeMeshNetworkId);
             }
-            if (mergeRes && mergeRes.success && Array.isArray(mergeRes.proposals)) {
-                pendingNetworkMergeProposals = mergeRes.proposals;
-            } else {
-                pendingNetworkMergeProposals = [];
-            }
+            pendingNetworkMergeProposals = [];
             window.__snowActiveNetworks = (netsRes && netsRes.success && Array.isArray(netsRes.networks)) ? netsRes.networks : [];
-            window.__snowMembershipProposals = (memberPropsRes && memberPropsRes.success && Array.isArray(memberPropsRes.proposals)) ? memberPropsRes.proposals : [];
-            renderNetworkIdentityAndMerges();
+            window.__snowMembershipProposals = [];
+            renderActiveNetworkCard();
 
             const statusOk = Boolean(statusRes && statusRes.success && (statusRes.daemon_online ?? true));
             if (statusRes && statusRes.success) {

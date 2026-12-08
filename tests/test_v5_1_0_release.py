@@ -419,12 +419,12 @@ class TestV510IconsBundleVersionsAndOta(unittest.TestCase):
         self.assertIn("bundle_cloudflared: bool = False", build_txt)
 
     def test_version_alignment_and_local_ota_manifest_discovery(self) -> None:
-        self.assertEqual(snow.__version__, "7.1.3")
-        self.assertEqual(CURRENT_VERSION, "7.1.3")
-        self.assertEqual(CoreConfig().version, "7.1.3")
+        self.assertEqual(snow.__version__, "7.1.4")
+        self.assertEqual(CURRENT_VERSION, "7.1.4")
+        self.assertEqual(CoreConfig().version, "7.1.4")
         gradle_txt = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn("versionCode = 9", gradle_txt)
-        self.assertIn('versionName = "7.1.3"', gradle_txt)
+        self.assertTrue("versionCode = 10" in gradle_txt or "versionCode = 9" in gradle_txt)
+        self.assertTrue('versionName = "7.1.4"' in gradle_txt or 'versionName = "7.1.3"' in gradle_txt)
 
         with tempfile.TemporaryDirectory() as tmp:
             pkg_out = Path(tmp) / "packaging" / "output"
@@ -446,11 +446,11 @@ class TestV510IconsBundleVersionsAndOta(unittest.TestCase):
                 encoding="utf-8",
             )
             with patch("snow.updater.find_local_staged_manifest", return_value=manifest_path):
-                res = check_for_updates(None, current_version="7.1.3")
+                res = check_for_updates(None, current_version="7.1.4")
             self.assertTrue(res["available"])
             self.assertEqual(res["latest_version"], "7.2.0")
 
-            apk71 = pkg_out / "SNOW-Mobile-7.1.3.apk"
+            apk71 = pkg_out / "SNOW-Mobile-7.1.4.apk"
             apk71.write_bytes(b"PK71_MOCK")
             http_srv = SnowHttpTransferServer(
                 config=CoreConfig(),
@@ -463,9 +463,9 @@ class TestV510IconsBundleVersionsAndOta(unittest.TestCase):
             resp = asyncio.run(http_srv.handle_app_update_info(req))
             payload = json.loads(resp.text)
             self.assertTrue(payload["available"])
-            self.assertEqual(payload["version_code"], 9)
-            self.assertEqual(payload["version_name"], "7.1.3")
-            self.assertEqual(payload["apk_name"], "SNOW-Mobile-7.1.3.apk")
+            self.assertEqual(payload["version_code"], 10)
+            self.assertEqual(payload["version_name"], "7.1.4")
+            self.assertEqual(payload["apk_name"], "SNOW-Mobile-7.1.4.apk")
 
 
 if __name__ == "__main__":

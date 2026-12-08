@@ -19,8 +19,19 @@ class MediaControlHandler(private val context: Context) {
         private const val TAG = "MediaControlHandler"
     }
 
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     internal var keyDispatcherOverride: ((keyCode: Int, actionName: String) -> Map<String, Any?>)? = null
+
+    internal fun resolveAudioManager(): AudioManager? {
+        val appCtx = try {
+            context.applicationContext ?: context
+        } catch (_: Throwable) {
+            context
+        }
+        return appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    internal fun resolveUiFlags(): Int =
+        if (ClipboardHandler.isAppInForeground) AudioManager.FLAG_SHOW_UI else 0
 
     fun handleMediaControl(action: String?, value: Number? = null): Map<String, Any?> {
         if (action.isNullOrBlank()) {
@@ -76,7 +87,7 @@ class MediaControlHandler(private val context: Context) {
             keyDispatcherOverride?.let { return it.invoke(keyCode, canonical) }
         }
 
-        val am = audioManager
+        val am = resolveAudioManager()
         if (am == null) {
             return mapOf(
                 "status" to "error",
@@ -88,10 +99,11 @@ class MediaControlHandler(private val context: Context) {
             return dispatchKeyEvent(keyCode, canonical)
         }
 
+        val uiFlags = resolveUiFlags()
         return when (canonical) {
             "volume_up", "vol_up" -> {
                 try {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, uiFlags)
                     mapOf("status" to "success", "action" to canonical, "platform" to "android")
                 } catch (e: Exception) {
                     mapOf("status" to "error", "error" to (e.message ?: "Failed raising volume"))
@@ -99,7 +111,7 @@ class MediaControlHandler(private val context: Context) {
             }
             "volume_down", "vol_down" -> {
                 try {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, uiFlags)
                     mapOf("status" to "success", "action" to canonical, "platform" to "android")
                 } catch (e: Exception) {
                     mapOf("status" to "error", "error" to (e.message ?: "Failed lowering volume"))
@@ -110,7 +122,7 @@ class MediaControlHandler(private val context: Context) {
                 try {
                     val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                     val targetIndex = kotlin.math.round((bounded * maxVol) / 100.0).toInt().coerceIn(0, maxVol)
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, AudioManager.FLAG_SHOW_UI)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, uiFlags)
                     mapOf(
                         "status" to "success",
                         "action" to "volume_set",
@@ -123,7 +135,7 @@ class MediaControlHandler(private val context: Context) {
             }
             "mute", "unmute", "toggle_mute", "volume_mute" -> {
                 try {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, uiFlags)
                     mapOf("status" to "success", "action" to canonical, "platform" to "android")
                 } catch (e: Exception) {
                     mapOf("status" to "error", "error" to (e.message ?: "Failed toggling mute"))
@@ -140,7 +152,7 @@ class MediaControlHandler(private val context: Context) {
     }
 
     private fun dispatchKeyEvent(keyCode: Int, actionName: String): Map<String, Any?> {
-        val am = audioManager ?: return mapOf("status" to "error", "error" to "AudioManager unavailable.")
+        val am = resolveAudioManager() ?: return mapOf("status" to "error", "error" to "AudioManager unavailable.")
         return try {
             val eventTime = SystemClock.uptimeMillis()
             val down = KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0)

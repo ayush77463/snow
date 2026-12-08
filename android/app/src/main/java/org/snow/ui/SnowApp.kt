@@ -186,7 +186,6 @@ fun SnowApp(
     // Approvals & Multi-network consent state (observed directly from shared repository StateFlow)
     val pendingApprovalsList by repository.pendingApprovals.collectAsState()
     val networksList by repository.networksState.collectAsState()
-    val membershipProposalsList by repository.pendingMembershipProposals.collectAsState()
     val selectedPairingMode by repository.selectedPairingMode.collectAsState()
 
     // Federation grants state
@@ -694,20 +693,6 @@ fun SnowApp(
                             },
                             networks = networksList,
                             localDeviceId = repository.identity.deviceId,
-                            onUpdateNetworkPolicy = { netId, policy ->
-                                repository.setNetworkApprovalPolicy(netId, policy) { _, msg ->
-                                    if (!msg.isNullOrBlank()) {
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            },
-                            onProposeNetworkMember = { netId, devId ->
-                                repository.createMembershipProposal(netId, devId) { _, msg ->
-                                    if (!msg.isNullOrBlank()) {
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            },
                             onTransferNetworkHead = { netId, targetDevId ->
                                 repository.transferNetworkHead(netId, targetDevId) { _, msg ->
                                     if (!msg.isNullOrBlank()) {
@@ -861,7 +846,12 @@ fun SnowApp(
                             },
                             onLaunchPeerApp = { target, friendlyName ->
                                 repository.launchPeerApp(target = target, targetDeviceId = activeTargetId) { success, err ->
-                                    Toast.makeText(context, if (success) "Launched $friendlyName" else "Launch failed: $err", Toast.LENGTH_SHORT).show()
+                                    val toastMsg = if (success) {
+                                        err?.takeIf { it.isNotBlank() } ?: "Launched $friendlyName"
+                                    } else {
+                                        "Launch failed: $err"
+                                    }
+                                    Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
                                 }
                             },
                             isScreenSharing = isScreenSharing,
@@ -1028,7 +1018,7 @@ fun SnowApp(
                                 repository.checkAppUpdate { info ->
                                     isCheckingUpdate = false
                                     updateInfo = info
-                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.3 • Up to date"
+                                    appUpdateStatusText = if (info?.available == true) "Update available: v${info.versionName}" else "v7.1.4 • Up to date"
                                 }
                             },
                             updateStatusText = appUpdateStatusText,
@@ -1109,15 +1099,7 @@ fun SnowApp(
                     onResolveApproval = { reqId, decision ->
                         repository.resolveApproval(reqId, decision) { }
                     },
-                    initialTab = approvalsInitialTab,
-                    membershipProposals = membershipProposalsList,
-                    onVoteMembershipProposal = { propId, approve ->
-                        repository.voteMembershipProposal(propId, approve) { _, msg ->
-                            if (!msg.isNullOrBlank()) {
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
+                    initialTab = approvalsInitialTab
                 )
 
                 if (showShareDialog) {

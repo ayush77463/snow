@@ -8,10 +8,11 @@ token-based session authentication, and remote capability execution.
 import asyncio
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import logging
 import ssl
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 import websockets
 from websockets.asyncio.client import ClientConnection, connect as ws_connect
@@ -64,6 +65,9 @@ class SnowPeerClient:
         identity: Optional[DeviceIdentity] = None,
         expected_fingerprint: Optional[str] = None,
         use_tls: bool = True,
+        request_handler: Optional[
+            Callable[[SnowMessage, str], Awaitable[Optional[SnowMessage]] | Optional[SnowMessage]]
+        ] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -74,6 +78,7 @@ class SnowPeerClient:
             else None
         )
         self.use_tls = use_tls
+        self.request_handler = request_handler
 
         self._ws: Optional[ClientConnection] = None
         self._receive_task: Optional[asyncio.Task] = None
@@ -301,6 +306,9 @@ class SnowPeerClient:
                 data = response.payload.get("data", {}) if response.payload else {}
                 self._session_id = data.get("session_id")
                 self._auth_token = auth_token
+                resolved_remote_id = data.get("server_device_id") or data.get("device_id")
+                self._remote_device_id = resolved_remote_id
+                self._remote_device_name = data.get("device_name")
                 raw_manifest = data.get("manifest")
                 if raw_manifest and isinstance(raw_manifest, dict):
                     try:
@@ -322,7 +330,8 @@ class SnowPeerClient:
                 return PeerConnectionResult(
                     success=True,
                     status="AUTHENTICATED",
-                    remote_device_id=data.get("device_id"),
+                    remote_device_id=resolved_remote_id,
+                    remote_device_name=self._remote_device_name,
                     session_id=self._session_id,
                     auth_token=self._auth_token,
                     cert_fingerprint=self._connected_fingerprint,
@@ -369,6 +378,9 @@ class SnowPeerClient:
                         fut = self._pending_requests[corr_id]
                         if not fut.done():
                             fut.set_result(msg)
+                elif msg.type == MessageType.REQUEST:
+                    if self.request_handler is not None:
+                        asyncio.create_task(self._dispatch_incoming_request(msg))
                 elif msg.type == MessageType.HEARTBEAT:
                     ack = SnowMessage.create_heartbeat_ack(correlation_id=msg.id)
                     await self._ws.send(ack.to_json())
@@ -383,6 +395,30 @@ class SnowPeerClient:
                 if not fut.done():
                     fut.set_exception(ConnectionResetError("Peer connection closed"))
             self._pending_requests.clear()
+
+    async def _dispatch_incoming_request(self, msg: SnowMessage) -> None:
+        """Dispatch an incoming peer REQUEST over an outbound SnowPeerClient session."""
+        if self.request_handler is None or not self._ws:
+            return
+        remote_id = str(self._remote_device_id or "").strip()
+        try:
+            if inspect.iscoroutinefunction(self.request_handler):
+                resp = await self.request_handler(msg, remote_id)
+            else:
+                res = self.request_handler(msg, remote_id)
+                resp = await res if inspect.isawaitable(res) else res
+        except Exception as exc:
+            logger.warning("PeerClient request handler error for action '%s': %s", msg.action, exc)
+            resp = SnowMessage.create_error(
+                code=ErrorCode.INTERNAL_ERROR,
+                message=str(exc),
+                correlation_id=msg.id,
+            )
+        if resp is not None and self._ws and self._is_connected:
+            try:
+                await self._ws.send(resp.to_json())
+            except Exception as exc:
+                logger.debug("Failed sending PeerClient response to [%s]: %s", remote_id, exc)
 
     async def send_message(self, message: SnowMessage, timeout: float = 30.0) -> SnowMessage:
         """Send a SnowMessage to peer and await correlated response."""

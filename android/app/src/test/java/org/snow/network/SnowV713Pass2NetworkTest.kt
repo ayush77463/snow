@@ -491,8 +491,8 @@ class SnowV713Pass2NetworkTest {
     @Test
     fun fix3and4_connectSheet2OptionToggleDevicesHeadUiAndVersionCode9() {
         val gradle = resolveModuleFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 9"))
-        assertTrue(gradle.contains("versionName = \"7.1.3\""))
+        assertTrue(gradle.contains("versionCode = 10"))
+        assertTrue(gradle.contains("versionName = \"7.1.4\""))
 
         val connectSrc = resolveModuleFile("src/main/java/org/snow/ui/connect/SnowConnectSheet.kt").readText()
         assertTrue(connectSrc.contains("\"Pair Device\""))
@@ -503,6 +503,7 @@ class SnowV713Pass2NetworkTest {
         val devicesSrc = resolveModuleFile("src/main/java/org/snow/ui/devices/DevicesScreen.kt").readText()
         assertTrue(devicesSrc.contains("Transfer Head"))
         assertTrue(devicesSrc.contains("\"Unlink\""))
-        assertTrue(devicesSrc.contains("Head Only"))
+        assertTrue(devicesSrc.contains("\"Active Network\""))
+        assertFalse(devicesSrc.contains("All Vote"))
     }
 }

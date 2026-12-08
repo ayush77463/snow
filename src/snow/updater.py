@@ -32,7 +32,7 @@ ALLOWED_STATIC_EXTENSIONS = {
 }
 REQUIRED_UI_ASSETS = ("index.html", "app.js", "app.css", "tokens.css", "theme-init.js")
 DEFAULT_OVERRIDE_DIR = Path.home() / ".snow" / "web_override"
-CURRENT_VERSION = "7.1.3"
+CURRENT_VERSION = "7.1.4"
 
 
 def find_local_staged_manifest() -> Optional[Path]:

@@ -149,6 +149,9 @@ class AndroidPeerHostServer @JvmOverloads constructor(
     var peerDownloadStager: ((peerDeviceId: String, data: Map<String, Any?>) -> Pair<Map<String, Any?>?, SnowError?>)? = null
 
     @Volatile
+    var clipboardStageHandler: ((peerDeviceId: String, data: Map<String, Any?>) -> Pair<Map<String, Any?>?, SnowError?>)? = null
+
+    @Volatile
     var clipboardBufferListProvider: ((limit: Int) -> List<Map<String, Any?>>)? = null
 
     @Volatile
@@ -1246,10 +1249,16 @@ class AndroidPeerHostServer @JvmOverloads constructor(
                             }
                         }
                         val peerHost = conn.remoteSocketAddress?.address?.hostAddress ?: "127.0.0.1"
-                        val (resMap, err) = if ((relayAction == "desktop_file_stage_download" || relayAction == "file_stage_download") && peerDownloadStager != null) {
-                            peerDownloadStager!!.invoke(callerId ?: localDeviceId, rawRelayData)
-                        } else {
-                            dispatcher.dispatch(relayAction, rawRelayData, peerHost, defaultMediaPort)
+                        val (resMap, err) = when {
+                            (relayAction == "desktop_file_stage_download" || relayAction == "file_stage_download") && peerDownloadStager != null -> {
+                                peerDownloadStager!!.invoke(callerId ?: localDeviceId, rawRelayData)
+                            }
+                            relayAction == "clipboard_buffer_apply" && clipboardStageHandler != null -> {
+                                clipboardStageHandler!!.invoke(callerId ?: localDeviceId, rawRelayData)
+                            }
+                            else -> {
+                                dispatcher.dispatch(relayAction, rawRelayData, peerHost, defaultMediaPort)
+                            }
                         }
                         if (err != null) {
                             conn.send(JsonSerialization.toJson(SnowMessage.createError(err.code, err.message, message.id)))
@@ -1287,6 +1296,9 @@ class AndroidPeerHostServer @JvmOverloads constructor(
                     when {
                         (action == "desktop_file_stage_download" || action == "file_stage_download") && peerDownloadStager != null -> {
                             peerDownloadStager!!.invoke(callerId ?: localDeviceId, data)
+                        }
+                        action == "clipboard_buffer_apply" && clipboardStageHandler != null -> {
+                            clipboardStageHandler!!.invoke(callerId ?: localDeviceId, data)
                         }
                         action == "clipboard_buffer_list" -> {
                             val limit = (data["limit"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 25
@@ -1337,7 +1349,9 @@ class AndroidPeerHostServer @JvmOverloads constructor(
                                 serverHost = peerHost,
                                 defaultTransferPort = defaultMediaPort
                             )
-                            if (dispatched.second == null && (action == "clipboard_push" || action == "desktop_clipboard_set")) {
+                            if (dispatched.second == null && (action == "clipboard_push" || action == "desktop_clipboard_set") &&
+                                dispatched.first?.get("ignored_duplicate") != true
+                            ) {
                                 onInboundClipboardUpdate?.invoke(callerId ?: localDeviceId, action, data)
                             }
                             dispatched

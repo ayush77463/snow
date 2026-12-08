@@ -1,6 +1,6 @@
 # SNOW AI Assistant Hosting & Integration Guide
 
-Applies to `v7.1.0` on branch `master_snow`. Windows exposes 70 MCP tools (`FastMCP` stdio + local `RemoteMcpGateway`), and Android natively exposes 65 tools (`AndroidMcpResponder`).
+Applies to `v7.1.4` on branch `master_snow`. Windows exposes 70 MCP tools (`FastMCP` stdio + local `RemoteMcpGateway`), and Android natively exposes 65 tools (`AndroidMcpResponder`).
 
 ---
 
@@ -70,7 +70,7 @@ Manual `.venv` example:
 }
 ```
 
-Manual installed Windows example (`SNOW-Setup-7.1.0.exe`):
+Manual installed Windows example (`SNOW-Setup-7.1.4.exe`):
 
 ```json
 {
